@@ -1,0 +1,284 @@
+#!/usr/bin/env alien-run
+;;; examples/tomli_pilot/run_pilot.aln -- End-to-end piecemeal migration pilot on hukkin/tomli.
+;;; Builds Slice 1 (leaf scanners) and Slice 2 (coalesced whole-doc tape parser), verifies
+;;; unittest + BurntSushi corpus counts programmatically, and runs official + scaled benchmarks.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_bench :as bnc)
+(import tomli_c_extra :as tce)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m or fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Returns inline Python harness that runs hukkin/tomli unittest + BurntSushi fast-path audit.
+(def- patch-and-test-script () -> str
+  (cat
+    "import json, os, sys, unittest\n"
+    "tomli_root, slice_dir, mode, out_json = sys.argv[1:5]\n"
+    "sys.path.insert(0, slice_dir)\n"
+    "sys.path.insert(0, os.path.join(tomli_root, 'src'))\n"
+    "import tomli._parser as tp\n"
+    "import tomli\n"
+    "orig_loads = tp.loads\n"
+    "if mode == 'slice1':\n"
+    "    import tomli_scanners as ts\n"
+    "    _orig_skip_chars = tp.skip_chars\n"
+    "    _orig_skip_comment = tp.skip_comment\n"
+    "    _orig_skip_cws = tp.skip_comments_and_array_ws\n"
+    "    _orig_parse_lit = tp.parse_literal_str\n"
+    "    _orig_parse_basic = tp.parse_basic_str\n"
+    "    def skip_chars_s1(src, pos, chars):\n"
+    "        if src.isascii():\n"
+    "            if chars is tp.TOML_WS: return ts.skip_ws(src, pos)\n"
+    "            if chars is tp.TOML_WS_AND_NEWLINE: return ts.skip_ws_nl(src, pos)\n"
+    "            if chars is tp.BARE_KEY_CHARS: return ts.skip_bare_key(src, pos)\n"
+    "        return _orig_skip_chars(src, pos, chars)\n"
+    "    def skip_comment_s1(src, pos):\n"
+    "        if src.isascii():\n"
+    "            r = ts.skip_comment(src, pos)\n"
+    "            if r >= 0: return r\n"
+    "            ep = -r - 1\n"
+    "            raise tp.TOMLDecodeError(f'Found invalid character {src[ep]!r}', src, ep)\n"
+    "        return _orig_skip_comment(src, pos)\n"
+    "    def skip_cws_s1(src, pos):\n"
+    "        if src.isascii():\n"
+    "            r = ts.skip_comments_and_array_ws(src, pos)\n"
+    "            if r >= 0: return r\n"
+    "            ep = -r - 1\n"
+    "            raise tp.TOMLDecodeError(f'Found invalid character {src[ep]!r}', src, ep)\n"
+    "        return _orig_skip_cws(src, pos)\n"
+    "    def parse_lit_s1(src, pos):\n"
+    "        if src.isascii():\n"
+    "            st = pos + 1\n"
+    "            r = ts.scan_literal_str(src, st)\n"
+    "            if r >= 0: return r + 1, src[st:r]\n"
+    "        return _orig_parse_lit(src, pos)\n"
+    "    def parse_basic_s1(src, pos, *, multiline):\n"
+    "        if (not multiline) and src.isascii():\n"
+    "            r = ts.scan_basic_str_plain(src, pos)\n"
+    "            if r >= 0: return r + 1, src[pos:r]\n"
+    "        return _orig_parse_basic(src, pos, multiline=multiline)\n"
+    "    tp.skip_chars = skip_chars_s1\n"
+    "    tp.skip_comment = skip_comment_s1\n"
+    "    tp.skip_comments_and_array_ws = skip_cws_s1\n"
+    "    tp.parse_literal_str = parse_lit_s1\n"
+    "    tp.parse_basic_str = parse_basic_s1\n"
+    "elif mode == 'slice2':\n"
+    "    import tomli_tape as tt\n"
+    "    def _fb_loads(s, pf): return orig_loads(s, parse_float=pf)\n"
+    "    def loads_s2(__s, *, parse_float=float): return tt.loads_fast(__s, parse_float, _fb_loads)\n"
+    "    tp.loads = loads_s2\n"
+    "    tomli.loads = loads_s2\n"
+    "loader = unittest.TestLoader()\n"
+    "suite = loader.discover(os.path.join(tomli_root, 'tests'), top_level_dir=tomli_root)\n"
+    "runner = unittest.TextTestRunner(verbosity=1)\n"
+    "res = runner.run(suite)\n"
+    "if res.testsRun <= 0 or not res.wasSuccessful(): sys.exit(1)\n"
+    "info = {'tests_run': res.testsRun, 'skipped': len(res.skipped), 'passed': res.testsRun - len(res.skipped)}\n"
+    "if mode == 'slice2':\n"
+    "    valid_native = valid_fb = inv_fb = inv_utf8_skip = inv_false_accept = inv_unexpected = 0\n"
+    "    data_dir = os.path.join(tomli_root, 'tests', 'data')\n"
+    "    for kind in ('valid', 'invalid'):\n"
+    "        kdir = os.path.join(data_dir, kind)\n"
+    "        if not os.path.isdir(kdir): sys.exit(4)\n"
+    "        for dp, _, fs in os.walk(kdir):\n"
+    "            for fn in sorted(fs):\n"
+    "                if not fn.endswith('.toml'): continue\n"
+    "                try: raw = open(os.path.join(dp, fn), 'rb').read().decode('utf-8')\n"
+    "                except UnicodeDecodeError:\n"
+    "                    if kind == 'valid': sys.exit(5)\n"
+    "                    inv_utf8_skip += 1\n"
+    "                    continue\n"
+    "                hit = [False]\n"
+    "                def spy_fb(s, pf): hit[0] = True; return orig_loads(s, parse_float=pf)\n"
+    "                if kind == 'valid':\n"
+    "                    got = tt.loads_fast(raw, float, spy_fb)\n"
+    "                    exp = orig_loads(raw)\n"
+    "                    if repr(got) != repr(exp): sys.exit(2)\n"
+    "                    if hit[0]: valid_fb += 1\n"
+    "                    else: valid_native += 1\n"
+    "                else:\n"
+    "                    try:\n"
+    "                        tt.loads_fast(raw, float, spy_fb)\n"
+    "                        inv_false_accept += 1\n"
+    "                    except tomli.TOMLDecodeError:\n"
+    "                        if hit[0]: inv_fb += 1\n"
+    "                        else: inv_unexpected += 1\n"
+    "                    except Exception:\n"
+    "                        inv_unexpected += 1\n"
+    "    if (valid_native + valid_fb) == 0 or inv_fb == 0 or inv_false_accept != 0 or inv_unexpected != 0: sys.exit(3)\n"
+    "    info.update({'valid_native': valid_native, 'valid_fallback': valid_fb, 'invalid_fallback_rejected': inv_fb, 'invalid_utf8_skipped': inv_utf8_skip})\n"
+    "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+    "    json.dump(info, fh)\n"))
+
+;; Returns inline Python setup code using JSON-encoded paths (no raw string interpolation).
+(def- bench-setup-code ((tomli-root str) (s1-dir str) (s2-dir str) (n-sections i64)) -> str
+  (let ((cfg-j (j/encode (put (put (put (put (make-map)
+                               "tomli_root" tomli-root)
+                               "s1_dir" s1-dir)
+                               "s2_dir" s2-dir)
+                               "n_sections" n-sections))))
+    (cat
+      "import json, os, sys\n"
+      "_cfg = json.loads(" (j/encode cfg-j) ")\n"
+      "sys.path.insert(0, _cfg['s1_dir'])\n"
+      "sys.path.insert(0, _cfg['s2_dir'])\n"
+      "sys.path.insert(0, os.path.join(_cfg['tomli_root'], 'src'))\n"
+      "import tomli._parser as tp\n"
+      "import tomli_scanners as ts\n"
+      "import tomli_tape as tt\n"
+      "if _cfg['n_sections'] <= 0:\n"
+      "    doc = open(os.path.join(_cfg['tomli_root'], 'benchmark', 'data.toml'), 'r', encoding='utf-8').read()\n"
+      "else:\n"
+      "    doc = '\\n'.join(\n"
+      "        f'[service_{k}]\\nname = \"svc-{k}\"\\nport = {8000 + k}\\nenabled = true\\nratio = 0.{(k % 89) + 10}\\n'\n"
+      "        f'tags = [\"prod\", \"tier-{k % 4}\", \"zone-{k % 3}\"]\\nmeta = {{owner = \"team-{k % 7}\", rev = {k}}}\\n'\n"
+      "        f'updated = 2026-12-27T12:00:{k % 60:02d}Z\\n'\n"
+      "        for k in range(_cfg['n_sections'])\n"
+      "    )\n"
+      "orig_loads = tp.loads\n"
+      "orig_skip_chars = tp.skip_chars\n"
+      "orig_skip_comment = tp.skip_comment\n"
+      "orig_skip_cws = tp.skip_comments_and_array_ws\n"
+      "orig_parse_lit = tp.parse_literal_str\n"
+      "orig_parse_basic = tp.parse_basic_str\n"
+      "def run_baseline():\n"
+      "    tp.skip_chars = orig_skip_chars\n"
+      "    tp.skip_comment = orig_skip_comment\n"
+      "    tp.skip_comments_and_array_ws = orig_skip_cws\n"
+      "    tp.parse_literal_str = orig_parse_lit\n"
+      "    tp.parse_basic_str = orig_parse_basic\n"
+      "    return orig_loads(doc)\n"
+      "def skip_chars_s1(src, pos, chars):\n"
+      "    if src.isascii():\n"
+      "        if chars is tp.TOML_WS: return ts.skip_ws(src, pos)\n"
+      "        if chars is tp.TOML_WS_AND_NEWLINE: return ts.skip_ws_nl(src, pos)\n"
+      "        if chars is tp.BARE_KEY_CHARS: return ts.skip_bare_key(src, pos)\n"
+      "    return orig_skip_chars(src, pos, chars)\n"
+      "def skip_comment_s1(src, pos):\n"
+      "    if src.isascii():\n"
+      "        r = ts.skip_comment(src, pos)\n"
+      "        if r >= 0: return r\n"
+      "        ep = -r - 1\n"
+      "        raise tp.TOMLDecodeError(f'Found invalid character {src[ep]!r}', src, ep)\n"
+      "    return orig_skip_comment(src, pos)\n"
+      "def skip_cws_s1(src, pos):\n"
+      "    if src.isascii():\n"
+      "        r = ts.skip_comments_and_array_ws(src, pos)\n"
+      "        if r >= 0: return r\n"
+      "        ep = -r - 1\n"
+      "        raise tp.TOMLDecodeError(f'Found invalid character {src[ep]!r}', src, ep)\n"
+      "    return orig_skip_cws(src, pos)\n"
+      "def parse_lit_s1(src, pos):\n"
+      "    if src.isascii():\n"
+      "        st = pos + 1\n"
+      "        r = ts.scan_literal_str(src, st)\n"
+      "        if r >= 0: return r + 1, src[st:r]\n"
+      "    return orig_parse_lit(src, pos)\n"
+      "def parse_basic_s1(src, pos, *, multiline):\n"
+      "    if (not multiline) and src.isascii():\n"
+      "        r = ts.scan_basic_str_plain(src, pos)\n"
+      "        if r >= 0: return r + 1, src[pos:r]\n"
+      "    return orig_parse_basic(src, pos, multiline=multiline)\n"
+      "def run_slice1():\n"
+      "    tp.skip_chars = skip_chars_s1\n"
+      "    tp.skip_comment = skip_comment_s1\n"
+      "    tp.skip_comments_and_array_ws = skip_cws_s1\n"
+      "    tp.parse_literal_str = parse_lit_s1\n"
+      "    tp.parse_basic_str = parse_basic_s1\n"
+      "    return orig_loads(doc)\n"
+      "def _fb(s, pf): return orig_loads(s, parse_float=pf)\n"
+      "def run_slice2():\n"
+      "    return tt.loads_fast(doc, float, _fb)\n")))
+
+;; Runs the complete hukkin/tomli piecemeal migration pilot and prints verified counts + scorecard.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (tomli-dir (flag-or m "--tomli-dir" ""))
+         (out-dir (flag-or m "--out" ""))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (py (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+         (cc (flag-or m "--cc" (sh/getenv-or "CC" "cc")))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/tomli_pilot")))
+    (if (or (fx= (len tomli-dir) 0) (fx= (len out-dir) 0))
+      (progn
+        (print-err "Usage: run_pilot.aln --tomli-dir <path> --out <dir> [--alien-dir <dir>] [--python <py>] [--cc <cc>]")
+        1)
+      (let* ((s1-out (sh/path-join out-dir "slice1"))
+             (s2-out (sh/path-join out-dir "slice2"))
+             (_mk1 (sh/mkdir-p s1-out))
+             (_mk2 (sh/mkdir-p s2-out))
+             (wmat (sh/write-atomic (sh/path-join s2-out "tomli_materializer.inc")
+                                    (tce/emit-tomli-materializer-c) nil)))
+        (if (not wmat)
+          (progn (print-err (cat "Failed to write tomli_materializer.inc into " s2-out)) 1)
+          (let ((b1 (bld/build-slice (sh/path-join pilot-dir "slice1.sexp") s1-out adir py cc))
+                (b2 (bld/build-slice (sh/path-join pilot-dir "slice2.sexp") s2-out adir py cc)))
+            (cond
+              ((not (at b1 0)) (progn (print-err (cat "Slice 1 build failed: " (at b1 1))) 1))
+              ((not (at b2 0)) (progn (print-err (cat "Slice 2 build failed: " (at b2 1))) 1))
+              (t
+               (let* ((i1 (at b1 2)) (i2 (at b2 2))
+                      (j1-p (sh/path-join out-dir "s1_tests.json"))
+                      (j2-p (sh/path-join out-dir "s2_tests.json"))
+                      (_p0 (write-stdout
+                             (cat "[OK] Built Slice 1: obj=" (str (j/jget-int i1 "obj_bytes" 0))
+                                  " B, so=" (str (j/jget-int i1 "so_bytes" 0)) " B\n"
+                                  "[OK] Built Slice 2: obj=" (str (j/jget-int i2 "obj_bytes" 0))
+                                  " B, so=" (str (j/jget-int i2 "so_bytes" 0)) " B\n\n")))
+                      (t1 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s1-out "slice1" j1-p) ""))
+                      (t2 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s2-out "slice2" j2-p) "")))
+                 (cond
+                   ((not (fx= (at t1 0) 0))
+                    (progn (print-err (cat "Slice 1 hukkin/tomli unittest FAILED:\n" (at t1 2))) 1))
+                   ((not (fx= (at t2 0) 0))
+                    (progn (print-err (cat "Slice 2 hukkin/tomli unittest FAILED:\n" (at t2 2))) 1))
+                   (t
+                    (let* ((c2 (cdr (j/decode (sh/read-file-or j2-p "{}"))))
+                           (_pt (write-stdout
+                                  (cat "[OK] hukkin/tomli unittest passed: "
+                                       (str (j/jget-int c2 "passed" 0)) " passed, "
+                                       (str (j/jget-int c2 "skipped" 0)) " skipped ("
+                                       (str (j/jget-int c2 "tests_run" 0)) " discovered)\n"
+                                       "[OK] BurntSushi audit (Slice 2): "
+                                       (str (j/jget-int c2 "valid_native" 0)) " valid native ("
+                                       (str (j/jget-int c2 "valid_fallback" 0)) " fallbacks), "
+                                       (str (j/jget-int c2 "invalid_fallback_rejected" 0)) " invalid UTF-8 rejected via fallback, "
+                                       (str (j/jget-int c2 "invalid_utf8_skipped" 0)) " non-UTF-8 skipped\n\n")))
+                           (setup-off (bench-setup-code tomli-dir s1-out s2-out 0))
+                           (setup-400 (bench-setup-code tomli-dir s1-out s2-out 400))
+                           (r1 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice1()" 9 100 "tomli Slice 1 (Leaf Scanners, 4 KB official data.toml)"))
+                           (r2 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice2()" 9 100 "tomli Slice 2 (Coalesced Tape Parser, 4 KB official data.toml)"))
+                           (r3 (bnc/run-ab-bench "python" py "" setup-400 "run_baseline()" "run_slice2()" 7 25 "tomli Slice 2 (Coalesced Tape Parser, 400-section scaled doc)")))
+                      (if (or (not (at r1 0)) (not (at r2 0)) (not (at r3 0)))
+                        (progn (print-err (cat "Bench failed: " (at r1 1) " " (at r2 1) " " (at r3 1))) 1)
+                        (let* ((d1 (at r1 2)) (d2 (at r2 2)) (d3 (at r3 2))
+                               (w1 (sh/write-atomic (sh/path-join out-dir "slice1_bench.json") (cat (j/encode-pretty d1) "\n") nil))
+                               (w2 (sh/write-atomic (sh/path-join out-dir "slice2_bench.json") (cat (j/encode-pretty d2) "\n") nil))
+                               (w3 (sh/write-atomic (sh/path-join out-dir "slice2_400_bench.json") (cat (j/encode-pretty d3) "\n") nil)))
+                          (if (not (and w1 w2 w3))
+                            (progn (print-err (cat "failed to write benchmark receipt JSON files into " out-dir)) 1)
+                            (progn
+                              (write-stdout (bnc/format-bench-report d1))
+                              (write-stdout "\n")
+                              (write-stdout (bnc/format-bench-report d2))
+                              (write-stdout "\n")
+                              (write-stdout (bnc/format-bench-report d3))
+                              (write-stdout "\n")
+                              (write-stdout (bnc/format-cumulative-scorecard (list d1 d2 d3)))
+                              0))))))))))))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

@@ -1,0 +1,356 @@
+#!/usr/bin/env alien-run
+;;; tests/run_tests.aln -- End-to-end Pure-Alien test suite for alien-migrate.
+;;; Covers spec validation, scan, alien-s and alien-lib CPython C-API builds, buffer format checks,
+;;; readability rendering, fail-closed verify/build/cli gates, bench, and tomli pilot hardening.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_spec :as sp)
+(import am_render :as rnd)
+(import am_build :as bld)
+(import am_scan :as scn)
+(import am_verify :as vrf)
+(import am_bench :as bnc)
+(import tomli_c_extra :as tce)
+
+;; Asserts cond is truthy, printing [FAIL] and returning nil on failure.
+(def- chk ((ok bool) (label str)) -> bool !io
+  (if ok
+    (progn (write-stdout (cat "[PASS] " label "\n")) t)
+    (progn (print-err (cat "[FAIL] " label)) nil)))
+
+;; Tests am_spec manifest parser on valid and fail-closed invalid cases.
+(def- test-spec-parser () -> bool (!io !try)
+  (let* ((good "(migrate-slice (name \"demo\") (target python) (mode alien-s) (source \"x.als\") (exports (fn \"f\" (params (a i64) (b bytes)) (return i64))))")
+         (bad-tgt "(migrate-slice (name \"demo\") (target rust) (mode alien-s) (source \"x.als\") (exports (fn \"f\" (params (a i64)) (return i64))))")
+         (bad-id "(migrate-slice (name \"_bad\") (target python) (mode alien-s) (source \"x.als\") (exports (fn \"f\" (params (a i64)) (return i64))))")
+         (bad-kw "(migrate-slice (name \"demo\") (target python) (mode alien-s) (source \"x.als\") (exports (fn \"class\" (c-name \"f\") (params (a i64)) (return i64))))")
+         (bad-dup "(migrate-slice (name \"demo\") (target python) (mode alien-s) (source \"x.als\") (exports (fn \"f\" (params (a i64) (a i64)) (return i64))))")
+         (bad-gil "(migrate-slice (name \"demo\") (target python) (mode alien-s) (source \"x.als\") (exports (fn \"f\" (params (a mut-bytes)) (return i64) (gil-release t))))")
+         (bad-env "(migrate-slice (name \"demo\") (target python) (mode alien-s) (source \"x.als\") (fallback-env \"BAD\\\"INJ\") (exports (fn \"f\" (params (a i64)) (return i64))))")
+         (r1 (sp/parse-slice-spec good))
+         (r2 (sp/parse-slice-spec bad-tgt))
+         (r3 (sp/parse-slice-spec bad-id))
+         (r4 (sp/parse-slice-spec bad-kw))
+         (r5 (sp/parse-slice-spec bad-dup))
+         (r6 (sp/parse-slice-spec bad-gil))
+         (r7 (sp/parse-slice-spec bad-env)))
+    (and (chk (and (at r1 0) (not (sp/fnspec-gil-release (car (sp/slicespec-exports (at r1 1))))))
+              "spec: valid manifest defaults gil-release to nil")
+         (chk (and (not (at r2 0)) (s/contains (at r2 2) "planned")) "spec: planned target fails closed")
+         (chk (not (at r3 0)) "spec: leading-underscore identifier rejected")
+         (chk (not (at r4 0)) "spec: Python keyword fn name rejected")
+         (chk (not (at r5 0)) "spec: duplicate parameter name rejected")
+         (chk (not (at r6 0)) "spec: gil-release with mut-bytes rejected")
+         (chk (not (at r7 0)) "spec: invalid fallback-env rejected"))))
+
+;; Tests profile-guided seam scanner including workload stdout isolation and missing repo fail-closed.
+(def- test-scan ((py str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((rdir (sh/path-join tmp "scan_repo"))
+         (_mk (sh/mkdir-p rdir))
+         (pyf (sh/path-join rdir "work.py"))
+         (_wf (sh/write-atomic pyf
+                (cat "def tiny_leaf(x):\n"
+                     "    return (x * 3 + 1) & 255\n\n"
+                     "def hot_loop(n):\n"
+                     "    acc = 0\n"
+                     "    for i in range(n):\n"
+                     "        acc += tiny_leaf(i)\n"
+                     "    return acc\n")
+                nil))
+         (sr (scn/run-scan "python" py rdir "import work; print('noisy stdout'); work.hot_loop(6000)" rdir))
+         (bad-t (scn/run-scan "go" py rdir "pass" rdir))
+         (bad-r (scn/run-scan "python" py (sh/path-join tmp "no_such_repo") "pass" rdir)))
+    (and (chk (at sr 0) "scan: succeeds even when workload prints to stdout")
+         (chk (s/contains (scn/format-scan-report (at sr 2)) "tiny_leaf") "scan: report includes chatty leaf")
+         (chk (s/contains (scn/format-scan-report (at sr 2)) "hot_loop") "scan: report includes coarse loop")
+         (chk (not (at bad-t 0)) "scan: unimplemented target fails closed")
+         (chk (not (at bad-r 0)) "scan: missing repo directory fails closed"))))
+
+;; Writes pure-Python reference modules (clean, buggy, partial, and neg-zero) into ref-dir.
+(def- write-ref-modules ((ref-dir str)) -> bool (!fs !try)
+  (let* ((_mk (sh/mkdir-p ref-dir))
+         (ms-ok (sh/write-atomic (sh/path-join ref-dir "math_stats_ref.py")
+                  (cat "def sum_bytes(buf):\n"
+                       "    return sum(buf)\n\n"
+                       "def count_byte(buf, target):\n"
+                       "    return sum(1 for b in buf if b == target)\n\n"
+                       "def dot_f64(a, b):\n"
+                       "    lim = min(len(a), len(b))\n"
+                       "    acc = 0.0\n"
+                       "    for i in range(lim):\n"
+                       "        acc += a[i] * b[i]\n"
+                       "    return acc\n\n"
+                       "def saxpy_inplace(alpha, x, y):\n"
+                       "    if len(x) != len(y):\n"
+                       "        raise ValueError('length mismatch')\n"
+                       "    for i in range(len(x)):\n"
+                       "        y[i] = alpha * x[i] + y[i]\n"
+                       "    return len(x)\n")
+                  nil))
+         (ms-bad (sh/write-atomic (sh/path-join ref-dir "math_stats_buggy.py")
+                   (cat "def sum_bytes(buf): return sum(buf) + 1\n"
+                        "def count_byte(buf, t): return 0\n"
+                        "def dot_f64(a, b): return 0.0\n"
+                        "def saxpy_inplace(alpha, x, y): return 0\n")
+                   nil))
+         (ms-miss (sh/write-atomic (sh/path-join ref-dir "math_stats_missing.py")
+                    "def only_one(): return 1\n" nil))
+         (tc-ok (sh/write-atomic (sh/path-join ref-dir "text_codec_ref.py")
+                  (cat "def count_lines_view(buf):\n"
+                       "    return buf.count(10)\n\n"
+                       "def hash_bytes_view(buf):\n"
+                       "    h = 146959810393466560\n"
+                       "    mask = (1 << 60) - 1\n"
+                       "    for b in buf:\n"
+                       "        h = ((h ^ b) * 1099511628211) & mask\n"
+                       "    return h\n\n"
+                       "def clamp_val(x, lo, hi):\n"
+                       "    x, lo, hi = int(x), int(lo), int(hi)\n"
+                       "    if lo > hi:\n"
+                       "        raise RuntimeError('lo > hi')\n"
+                       "    if x < lo: return lo\n"
+                       "    if x > hi: return hi\n"
+                       "    return x\n")
+                  nil)))
+    (and ms-ok ms-bad ms-miss tc-ok)))
+
+;; Tests math_stats (.als alien-s): build, format validation, diff-fuzz fail-closed, and bench receipt.
+(def- test-math-stats ((adir str) (py str) (cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((out (sh/path-join tmp "out_math"))
+         (spec-p "examples/math_stats/migrate.sexp")
+         (br (bld/build-slice spec-p out adir py cc)))
+    (if (not (chk (at br 0) "math_stats (alien-s): build + --verify-ir + RTLD_NOW smoke import"))
+      nil
+      (let* ((sp-r (sp/parse-slice-spec (sh/read-file-or spec-p "")))
+             (spec (at sp-r 1))
+             (vr-ok (vrf/run-diff-fuzz py spec out ref-dir "math_stats_ref" 80))
+             (vr-bad (vrf/run-diff-fuzz py spec out ref-dir "math_stats_buggy" 10))
+             (vr-miss (vrf/run-diff-fuzz py spec out ref-dir "math_stats_missing" 10))
+             (vr-self (vrf/run-diff-fuzz py spec out out "math_stats" 10))
+             (fmt-chk (sh/exec-cmd (list py "-c"
+                        (cat "import array, sys; sys.path.insert(0, sys.argv[1]); import math_stats as m\n"
+                             "d = array.array('d', [1.5, 2.5]); mv = memoryview(d)\n"
+                             "assert m.dot_f64(mv, mv) == 8.5\n"
+                             "q = array.array('q', [1, 2])\n"
+                             "try:\n"
+                             "    m.dot_f64(q, q)\n"
+                             "    raise AssertionError('accepted int64 as float64')\n"
+                             "except ValueError:\n"
+                             "    pass\n"
+                             "try:\n"
+                             "    m.sum_bytes(memoryview(b'A').cast('B', shape=[]))\n"
+                             "    raise AssertionError('accepted 0-D buffer')\n"
+                             "except ValueError:\n"
+                             "    pass\n"
+                             "print('FMT_OK')\n")
+                        out) ""))
+             (bench-r (bnc/run-ab-bench "python" py (cat out ":" ref-dir)
+                        "import array, math_stats, math_stats_ref; a = array.array('d', [float(i % 17) for i in range(4096)]); b = array.array('d', [float((i * 3) % 13) for i in range(4096)])"
+                        "math_stats_ref.dot_f64(a, b)"
+                        "math_stats.dot_f64(a, b)"
+                        3 10 "math_stats dot_f64"))
+             (j1 (sh/path-join tmp "bench1.json"))
+             (_w1 (if (at bench-r 0) (sh/write-atomic j1 (cat (j/encode-pretty (at bench-r 2)) "\n") nil) nil)))
+        (and (chk (at vr-ok 0) "math_stats: differential fuzz 0 mismatches (incl. OverflowError parity)")
+             (chk (not (at vr-bad 0)) "math_stats: planted-bug negative control caught")
+             (chk (not (at vr-miss 0)) "math_stats: missing ref exports fail closed")
+             (chk (not (at vr-self 0)) "math_stats: self-comparison refused fail-closed")
+             (chk (and (fx= (at fmt-chk 0) 0) (s/contains (at fmt-chk 1) "FMT_OK"))
+                  "math_stats: buffer rejects array('q') as float64 and accepts memoryview(array('d'))")
+             (chk (and (at bench-r 0) (f64> (j/jget-f64 (at bench-r 2) "baseline_median_ms" 0.0) 0.0))
+                  "math_stats: interleaved A/B bench produces valid receipt"))))))
+
+;; Tests text_codec (.aln alien-lib): build, alien-render --lang py, diff-fuzz, and bench receipt.
+(def- test-text-codec ((adir str) (py str) (cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((out (sh/path-join tmp "out_codec"))
+         (spec-p "examples/text_codec/migrate.sexp")
+         (br (bld/build-slice spec-p out adir py cc)))
+    (if (not (chk (at br 0) "text_codec (alien-lib): build + native alien-render --lang py + smoke import"))
+      nil
+      (let* ((sp-r (sp/parse-slice-spec (sh/read-file-or spec-p "")))
+             (spec (at sp-r 1))
+             (vr (vrf/run-diff-fuzz py spec out ref-dir "text_codec_ref" 80))
+             (ren-txt (sh/read-file-or (sh/path-join out "text_codec.render.py") ""))
+             (bench-r (bnc/run-ab-bench "python" py (cat out ":" ref-dir)
+                        "import text_codec, text_codec_ref; buf = b'line one\\nline two\\n' * 1024"
+                        "text_codec_ref.hash_bytes_view(buf)"
+                        "text_codec.hash_bytes_view(buf)"
+                        3 8 "text_codec hash_bytes_view"))
+             (j2 (sh/path-join tmp "bench2.json"))
+             (_w2 (if (at bench-r 0) (sh/write-atomic j2 (cat (j/encode-pretty (at bench-r 2)) "\n") nil) nil)))
+        (and (chk (at vr 0) "text_codec: differential fuzz 0 mismatches (incl. RuntimeError parity)")
+             (chk (s/contains ren-txt "def count_lines_view") "text_codec: alien-render --lang py output present")
+             (chk (and (at bench-r 0) (f64> (j/jget-f64 (at bench-r 2) "baseline_median_ms" 0.0) 0.0))
+                  "text_codec: interleaved A/B bench produces valid receipt"))))))
+
+;; Tests Alien-S Python renderer soundness: scoping, parallel let, builtin/helper non-shadowing, local-buf, INT64_MIN/-1.
+(def- test-render-soundness ((py str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((src (cat "(def h ((x i64)) -> i64 (return (+ x 1)))\n"
+                   "(def use-len ((s (slice u8)) (len i64) (load-u64 i64)) -> i64\n"
+                   "  (return (+ (len s) (+ len load-u64))))\n"
+                   "(def else ((foo! i64) (foo-mut i64)) -> i64\n"
+                   "  (let ((foo! foo-mut) (foo-mut foo!))\n"
+                   "    (let* ((h i64 (/ foo! 2)))\n"
+                   "      (if (> foo-mut 0)\n"
+                   "        (progn (local-buf tmp 8) (put! tmp 0 1) (return (h (at tmp 0))))\n"
+                   "        (progn (local-buf tmp 8) (put! tmp 0 2)\n"
+                   "          (let* ((y i64 (cond ((= foo-mut 0) (at tmp 0)))))\n"
+                   "            (cond (else (return y)))))))))\n"))
+         (rr (rnd/render-als-to-py src))
+         (view (if (at rr 0) (at rr 1) ""))
+         (pr (sh/exec-cmd (list py "-c"
+                (cat "import sys; src = sys.stdin.read(); ns = {}; exec(compile(src, '<r>', 'exec'), ns)\n"
+                     "assert ns['trunc_div']((1<<63)-1, 1) == (1<<63)-1\n"
+                     "assert ns['trunc_div'](-(1<<63), -1) == -(1<<63)\n"
+                     "assert ns['trunc_rem'](-(1<<63), -1) == 0\n"
+                     "assert ns['trunc_div'](-7, 2) == -3\n"
+                     "assert ns['trunc_rem']((1<<62)-1, 10) == 3\n"
+                     "assert ns['use_len'](b'abc', 4, 5) == 12\n"
+                     "assert ns['else_kw'](0, 6) == 2\n"
+                     "assert ns['else_kw'](5, 0) == 2\n"))
+                view)))
+    (and (chk (and (at rr 0) (fx= (at pr 0) 0)) "render: parallel let, builtin/helper non-shadowing, local-buf rename, INT64_MIN/-1")
+         (chk (s/contains view "def else_kw(") "render: escapes Python keyword 'else'")
+         (chk (s/contains view "trunc_div(") "render: preserves exact integer truncating division")
+         (chk (s/contains view "tmp_s1[0]") "render: threads renamed local-buf into subsequent statements")
+         (chk (s/contains view "else None") "render: preserves non-else final cond test"))))
+
+;; Tests tomli pilot Slices 1 & 2 offline including 250-deep 1 MiB thread stack, parse_float, and surrogates.
+(def- test-tomli-pilot-offline ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((s1-out (sh/path-join tmp "tomli_s1"))
+         (s2-out (sh/path-join tmp "tomli_s2"))
+         (_mk2 (sh/mkdir-p s2-out))
+         (_wm (sh/write-atomic (sh/path-join s2-out "tomli_materializer.inc")
+                               (tce/emit-tomli-materializer-c) nil))
+         (b1 (bld/build-slice "examples/tomli_pilot/slice1.sexp" s1-out adir py cc))
+         (b2 (bld/build-slice "examples/tomli_pilot/slice2.sexp" s2-out adir py cc))
+         (py-chk
+           (cat "import sys, threading, tomllib\n"
+                "sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2])\n"
+                "import tomli_scanners as ts, tomli_tape as tt\n"
+                "assert ts.skip_ws('  \\tabc', 0) == 3\n"
+                "assert ts.skip_bare_key('foo_bar-1 = 2', 0) == 9\n"
+                "assert ts.skip_comment('# bad' + chr(1) + '\\n', 0) < 0\n"
+                "valid_docs = [\n"
+                "    'title = \"TOML\"\\r\\n[owner]\\r\\nname = \"Alien\"\\r\\nports = [8000, 8001, 8002]\\r\\n',\n"
+                "    'a.b.c = 42\\nhex = 0xdead_beef\\nbig = 999999999999999999999999\\n',\n"
+                "    'f1 = 3.14_15\\nf2 = -inf\\nf3 = nan\\nd = 2026-12-27\\ndt = 2026-12-27T21:05:31.123456+02:30\\n',\n"
+                "    'ml1 = \"\"\"\\nline1 \\\\\\n  line2\"\"\"\"\\nml2 = ' + chr(39)*3 + '\\nraw \\\\n text' + chr(39)*5 + '\\n',\n"
+                "    'esc = \"\\\\b\\\\t\\\\n\\\\f\\\\r\\\\\"\\\\\\\\\\\\u00e9\\\\U0001f680\"\\n[[items]]\\nid = 1\\n[[items]]\\nid = 2\\n',\n"
+                "    '.'.join(f'k{i}' for i in range(70)) + ' = 9\\n',\n"
+                "]\n"
+                "def fail_fb(s, pf): raise AssertionError('unexpected fallback on valid TOML')\n"
+                "for doc in valid_docs:\n"
+                "    assert repr(tt.loads_fast(doc, float, fail_fb)) == repr(tomllib.loads(doc))\n"
+                "# Custom parse_float must execute strictly once (never replayed on fallback)\n"
+                "calls = [0]\n"
+                "def cnt_pf(s): calls[0] += 1; return float(s)\n"
+                "out_pf = tt.loads_fast('f = 1.5\\n', cnt_pf, lambda s, pf: tomllib.loads(s, parse_float=pf))\n"
+                "assert out_pf == {'f': 1.5} and calls[0] == 1\n"
+                "# Lone surrogate routes cleanly to fallback without UnicodeEncodeError\n"
+                "surr = 'a = \"' + chr(0xd800) + '\"'\n"
+                "assert tt.loads_fast(surr, float, lambda s, pf: tomllib.loads(s, parse_float=pf)) == tomllib.loads(surr)\n"
+                "# 250-deep nested inline tables must never segfault on a 1 MiB worker thread stack\n"
+                "res_deep = [None]\n"
+                "def run_deep():\n"
+                "    sys.setrecursionlimit(4000)\n"
+                "    doc = 'k=' + ('{x=' * 250) + '0' + ('}' * 250)\n"
+                "    res_deep[0] = tt.loads_fast(doc, float, lambda s, pf: tomllib.loads(s, parse_float=pf))\n"
+                "threading.stack_size(1 << 20)\n"
+                "th = threading.Thread(target=run_deep); th.start(); th.join()\n"
+                "assert isinstance(res_deep[0], dict) and 'k' in res_deep[0]\n"
+                "# Invalid TOML must never be false-accepted\n"
+                "for bad in ['k = \"\"\"t\\\\ \"\"\"\\n', 'a = 1\\na = 2\\n', '[a]\\nb = 1\\n[a]\\nc = 2\\n', 'k = 01\\n']:\n"
+                "    hit = [False]\n"
+                "    def rej_fb(s, pf): hit[0] = True; raise ValueError('rejected')\n"
+                "    try:\n"
+                "        tt.loads_fast(bad, float, rej_fb)\n"
+                "        raise AssertionError('false accept')\n"
+                "    except ValueError:\n"
+                "        assert hit[0]\n"
+                "print('TOMLI_OFFLINE_OK')\n")))
+    (if (not (and (chk (at b1 0) "tomli_pilot Slice 1: build + --verify-ir")
+                  (chk (at b2 0) "tomli_pilot Slice 2: build + --verify-ir + py-sig stub")))
+      nil
+      (let* ((pr (sh/exec-cmd (list py "-c" py-chk s1-out s2-out) ""))
+             (stub (sh/read-file-or (sh/path-join s2-out "tomli_tape.pyi") "")))
+        (and (chk (s/contains stub "dict[str, Any]") "tomli_pilot Slice 2: custom-c .pyi uses explicit py-sig")
+             (chk (and (fx= (at pr 0) 0) (s/contains (at pr 1) "TOMLI_OFFLINE_OK"))
+                  "tomli_pilot offline: 70-part keys, 250-deep 1 MiB thread, parse_float, surrogates, invalid rejects"))))))
+
+;; Tests CLI fail-closed gates: unknown flags, invalid null scorecard JSON, and valid scorecard combine.
+(def- test-cli-gates ((adir str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((arun (sh/path-join adir "build/alien-run"))
+         (alib (sh/path-join adir "lib"))
+         (ins (cat (sh/path-join tmp "bench1.json") "," (sh/path-join tmp "bench2.json")))
+         (bad-j (sh/path-join tmp "null.json"))
+         (neg-j (sh/path-join tmp "neg.json"))
+         (con-j (sh/path-join tmp "contra.json"))
+         (ovf-j (sh/path-join tmp "ovf.json"))
+         (und-j (sh/path-join tmp "und.json"))
+         (fast-j (sh/path-join tmp "fast.json"))
+         (_wn (sh/write-atomic bad-j "null\n" nil))
+         (_wneg (sh/write-atomic neg-j "{\"label\":\"x\",\"speedup_x\":-10,\"baseline_median_ms\":-5,\"alien_median_ms\":0}\n" nil))
+         (_wcon (sh/write-atomic con-j "{\"label\":\"x\",\"speedup_x\":1.0,\"baseline_median_ms\":100.0,\"alien_median_ms\":1.0,\"wall_reduction_pct\":120.0}\n" nil))
+         (_wovf (sh/write-atomic ovf-j "{\"label\":\"x\",\"speedup_x\":1.0,\"baseline_median_ms\":1e200,\"alien_median_ms\":1e-200}\n" nil))
+         (_wund (sh/write-atomic und-j "{\"label\":\"x\",\"speedup_x\":0.0001,\"baseline_median_ms\":1e-200,\"alien_median_ms\":1e200}\n" nil))
+         (bfast (bnc/run-ab-bench "python" (sh/getenv-or "PYTHON3" "python3") "" "" "1" "abs(-1)" 5 500 "sub-us"))
+         (_wf (if (at bfast 0) (sh/write-atomic fast-j (cat (j/encode-pretty (at bfast 2)) "\n") nil) nil))
+         (r-ok (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                  "src/cli.aln" "scorecard" "--inputs" ins) ""))
+         (r-fast (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                    "src/cli.aln" "scorecard" "--inputs" fast-j) ""))
+         (r-bad (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" bad-j) ""))
+         (r-neg (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" neg-j) ""))
+         (r-con (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" con-j) ""))
+         (r-ovf (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" ovf-j) ""))
+         (r-und (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" und-j) ""))
+         (r-dup (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--inputs" ins "--inputs" ins) ""))
+         (r-ali (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "verify" "--spec" "a" "--out" "b" "--ref" "m1" "--py-ref" "m2") ""))
+         (r-unk (sh/exec-cmd (list arun "--lib-dir" alib "--lib-dir" "src"
+                                   "src/cli.aln" "scorecard" "--bogus" "1") "")))
+    (and (chk (and (fx= (at r-ok 0) 0)
+                   (s/contains (at r-ok 1) "Cumulative Migration Scorecard")
+                   (s/contains (at r-ok 1) "math_stats dot_f64"))
+              "cli scorecard: combines multi-slice benchmark receipts")
+         (chk (fx= (at r-fast 0) 0) "cli scorecard: accepts genuine sub-microsecond bench receipts")
+         (chk (not (fx= (at r-bad 0) 0)) "cli scorecard: rejects null/malformed receipt JSON")
+         (chk (not (fx= (at r-neg 0) 0)) "cli scorecard: rejects negative/zero impossible receipt values")
+         (chk (not (fx= (at r-con 0) 0)) "cli scorecard: rejects contradictory speedup/wall_reduction receipts")
+         (chk (not (fx= (at r-ovf 0) 0)) "cli scorecard: rejects ratio-overflow (1e200/1e-200) receipts")
+         (chk (not (fx= (at r-und 0) 0)) "cli scorecard: rejects ratio-underflow (1e-200/1e200) receipts")
+         (chk (fx= (at r-dup 0) 2) "cli: rejects duplicate flags with exit code 2")
+         (chk (fx= (at r-ali 0) 2) "cli: rejects conflicting alias flags with exit code 2")
+         (chk (fx= (at r-unk 0) 2) "cli: rejects unknown flag with exit code 2"))))
+
+;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
+         (py (sh/getenv-or "PYTHON3" "python3"))
+         (cc (sh/getenv-or "CC" "cc"))
+         (tmp (sh/mktemp-dir "alien-migrate-test-"))
+         (ref-dir (sh/path-join tmp "py_refs"))
+         (_wr (write-ref-modules ref-dir))
+         (ok1 (test-spec-parser))
+         (ok2 (test-scan py tmp))
+         (ok3 (test-math-stats adir py cc tmp ref-dir))
+         (ok4 (test-text-codec adir py cc tmp ref-dir))
+         (ok5 (test-render-soundness py))
+         (ok6 (test-tomli-pilot-offline adir py cc tmp))
+         (ok7 (test-cli-gates adir tmp))
+         (_rm (sh/rm-rf tmp)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
+      (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
+      (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

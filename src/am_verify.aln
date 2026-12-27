@@ -1,0 +1,247 @@
+;;; src/am_verify.aln -- Differential equivalence and semantic-cliff verification engine.
+;;; Tests target repo suites under fallback vs Alien and fuzzes host/Alien semantic boundaries fail-closed.
+(module am_verify
+  (export run-diff-fuzz run-suite-parity)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+
+  ;; Serializes a ParamSpec list into a JSON array of type strings for the fuzzer driver.
+  (def- params-types-vec ((ps (list sp/ParamSpec)) (acc (vec any))) -> (vec any)
+    (if (null ps)
+      acc
+      (params-types-vec (cdr ps) (vec-push acc (sp/paramspec-ty (car ps))))))
+
+  ;; Serializes all FnSpec entries into a JSON array of {name, params, ret, custom_c} descriptors.
+  (def- exports-json-vec ((fs (list sp/FnSpec)) (acc (vec any))) -> (vec any)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (m (put (put (put (put (make-map)
+                       "name" (sp/fnspec-host-name f))
+                       "params" (params-types-vec (sp/fnspec-params f) (vec)))
+                       "ret" (sp/fnspec-ret f))
+                       "custom_c" (sp/fnspec-custom-c f))))
+        (exports-json-vec (cdr fs) (vec-push acc m)))))
+
+  ;; Returns part 1 of the inline Python semantic-cliff differential fuzzer script (stdlib only).
+  (def- fuzz-script-p1 () -> str
+    (cat
+      "import array, importlib, importlib.machinery, importlib.util, json, os, random, struct, sys\n"
+      "alien_dir, alien_mod_name, ref_dir, ref_mod_name, mode, desc_json, n_rand_s, fb_env, out_json = sys.argv[1:10]\n"
+      "n_rand = int(n_rand_s)\n"
+      "if fb_env: os.environ.pop(fb_env, None)\n"
+      "alien_dir_abs = os.path.abspath(alien_dir) if alien_dir else ''\n"
+      "alien_py = os.path.join(alien_dir_abs, alien_mod_name + '.py')\n"
+      "if not (alien_dir_abs and os.path.isdir(alien_dir_abs) and os.path.isfile(alien_py)):\n"
+      "    raise SystemExit(f'Alien slice module not found at expected path: {alien_py}')\n"
+      "def load_file_mod(d_abs, py_file, alias):\n"
+      "    sys.path.insert(0, d_abs)\n"
+      "    spec = importlib.util.spec_from_file_location(alias, py_file)\n"
+      "    mod = importlib.util.module_from_spec(spec)\n"
+      "    sys.modules[alias] = mod\n"
+      "    spec.loader.exec_module(mod)\n"
+      "    return mod\n"
+      "mod_aln = load_file_mod(alien_dir_abs, alien_py, '_am_target_' + alien_mod_name)\n"
+      "if ref_dir:\n"
+      "    ref_dir_abs = os.path.abspath(ref_dir)\n"
+      "    ref_py = os.path.join(ref_dir_abs, ref_mod_name + '.py')\n"
+      "    if os.path.isfile(ref_py):\n"
+      "        mod_ref = load_file_mod(ref_dir_abs, ref_py, '_am_ref_' + ref_mod_name)\n"
+      "    else:\n"
+      "        sys.path.insert(0, ref_dir_abs)\n"
+      "        mod_ref = importlib.import_module(ref_mod_name)\n"
+      "else:\n"
+      "    mod_ref = importlib.import_module(ref_mod_name)\n"
+      "backend = getattr(mod_aln, 'BACKEND', 'unknown')\n"
+      "if backend != 'alien':\n"
+      "    raise SystemExit(f'verify refused non-alien backend: {backend!r}')\n"
+      "impl_mod = getattr(mod_aln, '_impl', None)\n"
+      "impl_file = os.path.realpath(getattr(impl_mod, '__file__', '') or '')\n"
+      "impl_loader = getattr(impl_mod, '__loader__', None)\n"
+      "alien_dir_real = os.path.realpath(alien_dir_abs)\n"
+      "if not isinstance(impl_loader, importlib.machinery.ExtensionFileLoader):\n"
+      "    raise SystemExit(f'verify refused non-native backend implementation: {impl_file!r} ({type(impl_loader).__name__})')\n"
+      "if not (impl_file and impl_file.startswith(alien_dir_real + os.sep) and any(impl_file.endswith(s) for s in importlib.machinery.EXTENSION_SUFFIXES)):\n"
+      "    raise SystemExit(f'verify refused native binary outside --out dir: {impl_file!r} not in {alien_dir_real!r}')\n"
+      "af = os.path.realpath(getattr(mod_aln, '__file__', '') or '')\n"
+      "rf = os.path.realpath(getattr(mod_ref, '__file__', '') or '')\n"
+      "if af and rf and af == rf:\n"
+      "    raise SystemExit(f'verify refused self-comparison on identical file: {af}')\n"
+      "fns = json.loads(desc_json)\n"
+      "if not fns:\n"
+      "    raise SystemExit('verify requires at least one exported function')\n"
+      "for fd in fns:\n"
+      "    if fd.get('custom_c'):\n"
+      "        raise SystemExit(f\"verify cannot auto-fuzz custom-c export '{fd['name']}'; provide domain test harness\")\n"
+      "rng = random.Random(20261227)\n"))
+
+  ;; Returns part 2 of the inline Python semantic-cliff differential fuzzer script.
+  (def- fuzz-script-p2 () -> str
+    (cat
+      "def out_of_domain(ty, v):\n"
+      "    if not isinstance(v, int): return False\n"
+      "    if ty == 'i64' and mode == 'alien-lib': return v < -(1<<60) or v >= (1<<60)\n"
+      "    if ty in ('i64', 'int'): return v < -(1<<63) or v >= (1<<63)\n"
+      "    if ty == 'u64': return v < 0 or v >= (1<<64)\n"
+      "    return False\n"
+      "def edge_pool(ty):\n"
+      "    if ty in ('i64', 'int'):\n"
+      "        return [0, 1, -1, False, True, 42, -42, (1<<31)-1, -(1<<31), (1<<60)-1, -(1<<60), (1<<63)-1, -(1<<63), (1<<63), -(1<<63)-1, 1<<100]\n"
+      "    if ty == 'u64':\n"
+      "        return [0, 1, False, True, 255, (1<<32)-1, (1<<60)-1, (1<<64)-1, -1, 1<<64, 1<<100]\n"
+      "    if ty == 'f64':\n"
+      "        return [0.0, -0.0, 1.0, -1.0, 0.5, 1e-12, 1e12, float('nan'), float('-nan'), float('inf'), float('-inf')]\n"
+      "    if ty == 'bool':\n"
+      "        return [False, True, 0, 1, '', 'x', b'', b'x']\n"
+      "    if ty == 'bytes':\n"
+      "        return [b'', b'\\x00', b'a', b'hello world\\n', bytes(range(256)), b'\\x00\\xff\\x7f\\x80' * 17]\n"
+      "    if ty == 'mut-bytes':\n"
+      "        return [bytearray(b''), bytearray(b'abc'), bytearray(range(64))]\n"
+      "    if ty == 'str':\n"
+      "        return ['', 'a', 'hello\\t\\n', 'cafe\\u00e9', '\\u4e2d\\u6587', '\\U0001f680ascii', '0' * 65]\n"
+      "    if ty in ('f64-slice', 'mut-f64-slice'):\n"
+      "        return [array.array('d', []), array.array('d', [0.0, -0.0]), array.array('d', [-1.5, 0.0, 2.25, 100.0]), array.array('d', [float('nan'), float('inf')])]\n"
+      "    if ty in ('i64-slice', 'mut-i64-slice'):\n"
+      "        return [array.array('q', []), array.array('q', [0]), array.array('q', [-5, 0, 7, 1024])]\n"
+      "    return [0]\n"
+      "def rand_val(ty):\n"
+      "    if ty in ('i64', 'int'): return rng.randint(-100000, 100000)\n"
+      "    if ty == 'u64': return rng.randint(0, 100000)\n"
+      "    if ty == 'f64': return rng.uniform(-1000.0, 1000.0)\n"
+      "    if ty == 'bool': return rng.choice([False, True])\n"
+      "    if ty == 'bytes': return rng.randbytes(rng.randint(0, 512))\n"
+      "    if ty == 'mut-bytes': return bytearray(rng.randbytes(rng.randint(0, 256)))\n"
+      "    if ty == 'str':\n"
+      "        alphabet = 'abcXYZ0123 \\t\\n#\"\\'=_-\\u00e9\\u4e2d'\n"
+      "        return ''.join(rng.choice(alphabet) for _ in range(rng.randint(0, 128)))\n"
+      "    if ty in ('f64-slice', 'mut-f64-slice'):\n"
+      "        return array.array('d', [rng.uniform(-50.0, 50.0) for _ in range(rng.randint(0, 64))])\n"
+      "    if ty in ('i64-slice', 'mut-i64-slice'):\n"
+      "        return array.array('q', [rng.randint(-1000, 1000) for _ in range(rng.randint(0, 64))])\n"
+      "    return 0\n"
+      "def clone_arg(v):\n"
+      "    if isinstance(v, bytearray): return bytearray(v)\n"
+      "    if isinstance(v, array.array): return array.array(v.typecode, v)\n"
+      "    return v\n"
+      "def same_val(a, b):\n"
+      "    if type(a) is not type(b): return False\n"
+      "    if type(a) is float:\n"
+      "        return struct.pack('<d', a) == struct.pack('<d', b)\n"
+      "    return a == b\n"))
+
+  ;; Returns part 3 of the inline Python semantic-cliff differential fuzzer script.
+  (def- fuzz-script-p3 () -> str
+    (cat
+      "total = 0\n"
+      "domain_rejected = 0\n"
+      "mismatches = []\n"
+      "for fd in fns:\n"
+      "    nm = fd['name']\n"
+      "    if not hasattr(mod_aln, nm):\n"
+      "        raise SystemExit(f'Alien module missing exported function: {nm}')\n"
+      "    if not hasattr(mod_ref, nm):\n"
+      "        raise SystemExit(f'Reference module missing exported function: {nm}')\n"
+      "    fa = getattr(mod_aln, nm)\n"
+      "    fr = getattr(mod_ref, nm)\n"
+      "    if fa is fr:\n"
+      "        raise SystemExit(f'verify refused self-comparison on identical callable: {nm}')\n"
+      "    ptys = fd['params']\n"
+      "    cases = []\n"
+      "    if not ptys:\n"
+      "        cases.append([])\n"
+      "    else:\n"
+      "        pools = [edge_pool(t) for t in ptys]\n"
+      "        max_p = max(len(p) for p in pools)\n"
+      "        for k in range(max_p):\n"
+      "            cases.append([pools[j][k % len(pools[j])] for j in range(len(ptys))])\n"
+      "        if len(ptys) >= 2:\n"
+      "            for k in range(max_p):\n"
+      "                cases.append([pools[j][(k + j * 3 + 1) % len(pools[j])] for j in range(len(ptys))])\n"
+      "        for _ in range(n_rand):\n"
+      "            cases.append([rand_val(t) for t in ptys])\n"
+      "    for args in cases:\n"
+      "        total += 1\n"
+      "        a_args = [clone_arg(x) for x in args]\n"
+      "        if any(out_of_domain(ptys[j], a_args[j]) for j in range(len(ptys))):\n"
+      "            ea = None\n"
+      "            try: fa(*a_args)\n"
+      "            except Exception as ex: ea = type(ex)\n"
+      "            if ea is OverflowError: domain_rejected += 1\n"
+      "            else: mismatches.append({'fn': nm, 'kind': 'domain', 'expected': 'OverflowError', 'alien': ea.__qualname__ if ea else None})\n"
+      "            if len(mismatches) >= 10: break\n"
+      "            continue\n"
+      "        r_args = [clone_arg(x) for x in args]\n"
+      "        ea = er = None\n"
+      "        ra = rr = None\n"
+      "        try: ra = fa(*a_args)\n"
+      "        except Exception as ex: ea = type(ex)\n"
+      "        try: rr = fr(*r_args)\n"
+      "        except Exception as ex: er = type(ex)\n"
+        "        if ea is not er:\n"
+      "            mismatches.append({'fn': nm, 'kind': 'exc', 'alien': f'{ea.__module__}.{ea.__qualname__}' if ea else None, 'ref': f'{er.__module__}.{er.__qualname__}' if er else None})\n"
+      "        else:\n"
+      "            if ea is None and not same_val(ra, rr):\n"
+      "                mismatches.append({'fn': nm, 'kind': 'ret', 'alien': repr(ra)[:80], 'ref': repr(rr)[:80]})\n"
+      "            else:\n"
+      "                for j, ty in enumerate(ptys):\n"
+      "                    if ty.startswith('mut-'):\n"
+      "                        la, lr = list(a_args[j]), list(r_args[j])\n"
+      "                        if len(la) != len(lr) or any(not same_val(x, y) for x, y in zip(la, lr)):\n"
+      "                            mismatches.append({'fn': nm, 'kind': 'mut-arg', 'idx': j})\n"
+      "        if len(mismatches) >= 10: break\n"
+      "if total == 0:\n"
+      "    raise SystemExit('verify ran 0 test cases')\n"
+      "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+      "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend}, fh)\n"))
+
+  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module.
+  (def run-diff-fuzz ((py-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
+                      (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
+           (py-mod (sp/slicespec-host-module spec))
+           (mode (sp/slicespec-mode spec))
+           (fb-env (sp/slicespec-fallback-env spec))
+           (tmp (sh/mktemp-dir "am-verify-"))
+           (out-j (sh/path-join tmp "verify.json"))
+           (script (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3)))
+           (r (sh/exec-cmd
+                (list py-bin "-c" script
+                      alien-dir py-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
+                ""))
+           (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+           (_rm (sh/rm-rf tmp)))
+      (if (not (fx= (at r 0) 0))
+        (vec nil (cat "differential fuzz driver failed: " (s/trim (at r 2))) (map))
+        (let ((dec (j/decode (s/trim raw-j))))
+          (if (not (eq (car dec) 'ok))
+            (vec nil "failed to decode differential fuzz JSON" (map))
+            (let* ((m (cdr dec))
+                   (mm (j/jget-int m "mismatches" 1))
+                   (tot (j/jget-int m "total" 0))
+                   (bk (j/jget-str m "backend" "")))
+              (cond
+                ((not (equal bk "alien"))
+                 (vec nil (cat "verification refused non-alien backend: " bk) m))
+                ((fx<= tot 0)
+                 (vec nil "differential verification executed 0 test cases" m))
+                ((fx= mm 0)
+                 (vec t "ok" m))
+                (t
+                 (vec nil (cat "differential verification found " (str mm) " mismatch(es)") m)))))))))
+
+  ;; Runs a target repo's test command under both fallback=1 (baseline) and fallback=0 (Alien) modes.
+  (def run-suite-parity ((work-dir str) (fallback-env str) (test-argv (list (? str)))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((r-py (sh/exec-in-dir work-dir (list (cons fallback-env "1")) test-argv ""))
+           (r-al (sh/exec-in-dir work-dir (list (cons fallback-env "0")) test-argv ""))
+           (ok (and (fx= (at r-py 0) 0) (fx= (at r-al 0) 0)))
+           (info (put (put (put (put (make-map)
+                   "baseline_rc" (at r-py 0))
+                   "alien_rc" (at r-al 0))
+                   "baseline_tail" (s/trim (at r-py 2)))
+                   "alien_tail" (s/trim (at r-al 2)))))
+      (if ok
+        (vec t "ok" info)
+        (vec nil (cat "suite parity failed (baseline_rc=" (str (at r-py 0))
+                      ", alien_rc=" (str (at r-al 0)) ")") info)))))

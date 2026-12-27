@@ -1,0 +1,204 @@
+;;; src/am_scan.aln -- Target-dispatched profile-guided seam discovery (Python first target).
+;;; Uses single-pass scope-aware Python AST analysis + cProfile with an isolated receipt channel.
+(module am_scan
+  (export run-scan format-scan-report)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Appends a forward list of string fragments into one !strbuf in O(N).
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Concatenates a reversed list of string fragments in O(N).
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 256)))
+
+  ;; Returns part 1 of the inline Python profiler and scope-aware O(N) AST seam scanner.
+  (def- scan-script-p1 () -> str
+    (cat
+      "import ast, cProfile, json, os, pstats, sys, time\n"
+      "repo, workload, pypath, out_json = sys.argv[1:5]\n"
+      "repo = os.path.abspath(repo)\n"
+      "if not os.path.isdir(repo):\n"
+      "    raise SystemExit(f'scan repo directory not found: {repo}')\n"
+      "if pypath:\n"
+      "    for p in reversed(pypath.split(os.pathsep)):\n"
+      "        if p:\n"
+      "            sys.path.insert(0, os.path.abspath(p))\n"
+      "ast_info = {}\n"
+      "class FnVisitor(ast.NodeVisitor):\n"
+      "    def __init__(self, fp):\n"
+      "        self.fp = fp\n"
+      "        self.stack = []\n"
+      "    def _visit_fn(self, node, is_async):\n"
+      "        nparams = len(node.args.args) + len(node.args.kwonlyargs)\n"
+      "        typed = sum(1 for a in node.args.args if a.annotation is not None)\n"
+      "        loc = (getattr(node, 'end_lineno', node.lineno) or node.lineno) - node.lineno + 1\n"
+      "        rec = {'loc': loc, 'nparams': nparams, 'typed_params': typed,\n"
+      "               'has_loop': False, 'has_yield': False, 'is_async': is_async, 'has_dynamic': False}\n"
+      "        ast_info[(self.fp, node.lineno, node.name)] = rec\n"
+      "        if node.decorator_list:\n"
+      "            ast_info[(self.fp, node.decorator_list[0].lineno, node.name)] = rec\n"
+      "        self.stack.append(rec)\n"
+      "        for stmt in node.body:\n"
+      "            self.visit(stmt)\n"
+      "        self.stack.pop()\n"
+      "    def visit_FunctionDef(self, node): self._visit_fn(node, False)\n"
+      "    def visit_AsyncFunctionDef(self, node): self._visit_fn(node, True)\n"
+      "    def visit_For(self, node):\n"
+      "        if self.stack: self.stack[-1]['has_loop'] = True\n"
+      "        self.generic_visit(node)\n"
+      "    def visit_AsyncFor(self, node):\n"
+      "        if self.stack: self.stack[-1]['has_loop'] = True\n"
+      "        self.generic_visit(node)\n"
+      "    def visit_While(self, node):\n"
+      "        if self.stack: self.stack[-1]['has_loop'] = True\n"
+      "        self.generic_visit(node)\n"
+      "    def visit_Yield(self, node):\n"
+      "        if self.stack: self.stack[-1]['has_yield'] = True\n"
+      "        self.generic_visit(node)\n"
+      "    def visit_YieldFrom(self, node):\n"
+      "        if self.stack: self.stack[-1]['has_yield'] = True\n"
+      "        self.generic_visit(node)\n"
+      "    def visit_Call(self, node):\n"
+      "        if self.stack and isinstance(node.func, ast.Name) and node.func.id in ('eval', 'exec', 'getattr', 'setattr'):\n"
+      "            self.stack[-1]['has_dynamic'] = True\n"
+      "        self.generic_visit(node)\n"))
+
+  ;; Returns part 2 of the inline Python profiler and seam ranking script.
+  (def- scan-script-p2 () -> str
+    (cat
+      "for root, dirs, files in os.walk(repo):\n"
+      "    dirs[:] = [d for d in dirs if d not in ('.git', '__pycache__', '.venv', 'venv', 'build', 'dist')]\n"
+      "    for fn in files:\n"
+      "        if not fn.endswith('.py'): continue\n"
+      "        fp = os.path.abspath(os.path.join(root, fn))\n"
+      "        try:\n"
+      "            tree = ast.parse(open(fp, 'r', encoding='utf-8').read(), filename=fp)\n"
+      "            FnVisitor(fp).visit(tree)\n"
+      "        except Exception:\n"
+      "            continue\n"
+      "pr = cProfile.Profile(timer=time.process_time)\n"
+      "ns = {'__name__': '__main__'}\n"
+      "pr.enable()\n"
+      "exec(compile(workload, '<alien-migrate-workload>', 'exec'), ns)\n"
+      "pr.disable()\n"
+      "st = pstats.Stats(pr)\n"
+      "repo_self_total = 0.0\n"
+      "native_self_total = 0.0\n"
+      "total_calls = 0\n"
+      "rows = []\n"
+      "for (fn, line, name), (cc, nc, tt, ct, callers) in st.stats.items():\n"
+      "    total_calls += nc\n"
+      "    ap = os.path.abspath(fn) if fn and not fn.startswith('<') and fn != '~' else ''\n"
+      "    if ap and (ap == repo or ap.startswith(repo + os.sep)):\n"
+      "        repo_self_total += tt\n"
+      "        rel = os.path.relpath(ap, repo)\n"
+      "        ai = ast_info.get((ap, line, name), {'loc': 0, 'nparams': 0, 'typed_params': 0, 'has_loop': False, 'has_yield': False, 'is_async': False, 'has_dynamic': False})\n"
+      "        ns_per_call = (tt * 1e9 / nc) if nc > 0 else 0.0\n"
+      "        cum_ns_per_call = (ct * 1e9 / nc) if nc > 0 else 0.0\n"
+      "        chatty = (nc >= 200 and ns_per_call < 4000.0)\n"
+      "        grade = 'A'\n"
+      "        if ai['is_async'] or ai['has_yield'] or ai['has_dynamic']: grade = 'D'\n"
+      "        elif chatty: grade = 'C'\n"
+      "        elif not ai['has_loop'] and ns_per_call < 5000.0: grade = 'B'\n"
+      "        rows.append({\n"
+      "            'file': rel, 'line': line, 'name': name, 'ncalls': nc,\n"
+      "            'self_ms': round(tt * 1e3, 4), 'cum_ms': round(ct * 1e3, 4),\n"
+      "            'ns_per_call': round(ns_per_call, 1), 'cum_ns_per_call': round(cum_ns_per_call, 1),\n"
+      "            'loc': ai['loc'], 'has_loop': ai['has_loop'], 'chatty': chatty, 'grade': grade,\n"
+      "            'advice': ('chatty leaf: coalesce with caller loop' if chatty else ('coarse hot seam: strong slice candidate' if ct * 1e3 >= 0.5 and grade in ('A', 'B') else 'secondary candidate')),\n"
+      "        })\n"
+      "    elif fn == '~':\n"
+      "        native_self_total += tt\n"
+      "rows.sort(key=lambda r: (-r['self_ms'], -r['cum_ms'], r['name']))\n"
+      "coalesce = sorted([r for r in rows if not r['name'].startswith('<') and r['cum_ms'] > 0 and r['cum_ns_per_call'] >= 10000.0 and r['grade'] != 'D'], key=lambda r: (-r['cum_ms'], r['ncalls']))[:5]\n"
+      "for r in rows:\n"
+      "    r['pct_repo_self'] = round((100.0 * (r['self_ms'] / 1e3) / repo_self_total), 2) if repo_self_total > 0 else 0.0\n"
+      "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+      "    json.dump({\n"
+      "        'target': 'python', 'repo': repo, 'total_calls': total_calls,\n"
+      "        'repo_self_ms': round(repo_self_total * 1e3, 3),\n"
+      "        'native_self_ms': round(native_self_total * 1e3, 3),\n"
+      "        'candidates': rows[:15], 'coalesce_seams': coalesce,\n"
+      "    }, fh)\n"))
+
+  ;; Runs profile-guided seam discovery for target over repo-dir using workload snippet.
+  (def run-scan ((target str) (py-bin str) (repo-dir str) (workload str) (pypath str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (cond
+      ((not (or (equal target "python") (equal target "py")))
+       (vec nil (cat "scan target '" target "' is planned; python is the first implemented target") (map)))
+      ((not (sh/dir-p repo-dir))
+       (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
+      (t
+       (let* ((tmp (sh/mktemp-dir "am-scan-"))
+              (out-j (sh/path-join tmp "scan.json"))
+              (r (sh/exec-cmd (list py-bin "-c" (cat (scan-script-p1) (scan-script-p2))
+                                    repo-dir workload pypath out-j) ""))
+              (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+              (_rm (sh/rm-rf tmp)))
+         (if (not (fx= (at r 0) 0))
+           (vec nil (cat "scan failed: " (s/trim (at r 2))) (map))
+           (let ((dec (j/decode (s/trim raw-j))))
+             (if (not (eq (car dec) 'ok))
+               (vec nil "failed to decode scan JSON output" (map))
+               (vec t "ok" (cdr dec)))))))))
+
+  ;; Formats candidate rows into crisp bullet items.
+  (def- fmt-candidate-rows ((rows (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let* ((r (at rows i))
+             (nm (j/jget-str r "name" ""))
+             (fl (j/jget-str r "file" ""))
+             (ln (j/jget-int r "line" 0))
+             (nc (j/jget-int r "ncalls" 0))
+             (sm (j/jget-f64 r "self_ms" 0.0))
+             (cm (j/jget-f64 r "cum_ms" 0.0))
+             (pct (j/jget-f64 r "pct_repo_self" 0.0))
+             (npc (j/jget-f64 r "ns_per_call" 0.0))
+             (gr (j/jget-str r "grade" "?"))
+             (adv (j/jget-str r "advice" ""))
+             (line-s (cat "- [" gr "] " nm " (" fl ":" (str ln) ")\n"
+                          "  - Self CPU: " (s/fmt-f64-2 sm) " ms (" (s/fmt-f64-1 pct) "% of repo self time)\n"
+                          "  - Inclusive CPU: " (s/fmt-f64-2 cm) " ms across " (str nc)
+                          " calls (" (s/fmt-f64-1 npc) " ns/call self)\n"
+                          "  - Seam guidance: " adv "\n")))
+        (fmt-candidate-rows rows (fx+ i 1) n (cons line-s acc)))))
+
+  ;; Formats coarse-grain coalescing seam recommendations into bullet items.
+  (def- fmt-coalesce-rows ((rows (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let* ((r (at rows i))
+             (nm (j/jget-str r "name" ""))
+             (fl (j/jget-str r "file" ""))
+             (nc (j/jget-int r "ncalls" 0))
+             (cm (j/jget-f64 r "cum_ms" 0.0))
+             (cnpc (j/jget-f64 r "cum_ns_per_call" 0.0))
+             (line-s (cat "- " nm " (" fl "): " (s/fmt-f64-2 cm) " ms inclusive across "
+                          (str nc) " calls (" (s/fmt-f64-1 cnpc) " ns/call)\n")))
+        (fmt-coalesce-rows rows (fx+ i 1) n (cons line-s acc)))))
+
+  ;; Formats decoded scan JSON map into a clean ASCII bullet report.
+  (def format-scan-report ((m (map str any))) -> str
+    (let* ((tgt (j/jget-str m "target" "python"))
+           (repo (j/jget-str m "repo" ""))
+           (tc (j/jget-int m "total_calls" 0))
+           (rsm (j/jget-f64 m "repo_self_ms" 0.0))
+           (nsm (j/jget-f64 m "native_self_ms" 0.0))
+           (cands (j/jget-vec m "candidates" (vec)))
+           (coals (j/jget-vec m "coalesce_seams" (vec)))
+           (a1 (list (cat "=== alien-migrate Seam Scan (target=" tgt ") ===\n"
+                          "- Target repo: " repo "\n"
+                          "- Total profiled calls: " (str tc) "\n"
+                          "- Repo host-language self time: " (s/fmt-f64-2 rsm) " ms\n"
+                          "- External/builtin C self time: " (s/fmt-f64-2 nsm) " ms\n\n"
+                          "Top Migration Candidates (by self CPU):\n")))
+           (a2 (fmt-candidate-rows cands 0 (len cands) a1))
+           (a3 (cons "\nRecommended Coarse Coalescing Seams (lowest FFI overhead):\n" a2))
+           (a4 (fmt-coalesce-rows coals 0 (len coals) a3)))
+      (concat-rev a4))))

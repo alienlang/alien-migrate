@@ -1,0 +1,400 @@
+;;; src/am_spec.aln -- Target-agnostic S-expression migration slice manifest parser and validator.
+;;; Pure rules (--caps none + !try for parse-lisp): validates migrate.sexp specs fail-closed before codegen.
+(module am_spec
+  (export
+    ParamSpec make-ParamSpec paramspec-name paramspec-ty
+    FnSpec make-FnSpec fnspec-host-name fnspec-c-name fnspec-params fnspec-ret
+    fnspec-gil-release fnspec-err-exc fnspec-doc fnspec-custom-c fnspec-py-sig
+    SliceSpec make-SliceSpec slicespec-name slicespec-target slicespec-mode slicespec-source
+    slicespec-host-module slicespec-fallback-module slicespec-fallback-env
+    slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-c-extra
+    slicespec-exports
+    valid-c-ident-p valid-env-ident-p valid-dotted-mod-p valid-target-p supported-target-p
+    valid-param-type-p valid-ret-type-p parse-slice-spec)
+  (import str :as s)
+
+  ;; One exported function parameter mapping a host-language argument to an Alien C-ABI parameter.
+  (struct ParamSpec
+    (name str)
+    (ty str))
+
+  ;; One exported function specification inside a migration slice.
+  (struct FnSpec
+    (host-name str)
+    (c-name str)
+    (params (list ParamSpec))
+    (ret str)
+    (gil-release bool)
+    (err-exc str)
+    (doc str)
+    (custom-c str)
+    (py-sig str))
+
+  ;; Complete validated migration slice manifest parsed from migrate.sexp.
+  (struct SliceSpec
+    (name str)
+    (target str)
+    (mode str)
+    (source str)
+    (host-module str)
+    (fallback-module str)
+    (fallback-env str)
+    (allow-fp-simd bool)
+    (opt str)
+    (verify-ir bool)
+    (c-extra str)
+    (exports (list FnSpec)))
+
+  ;; True when byte b is an ASCII letter [A-Za-z] or underscore '_'.
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; True when byte b is an ASCII alphanumeric [A-Za-z0-9] or underscore '_'.
+  (def- ident-cont-p ((b i64)) -> bool
+    (or (ident-start-p b) (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Scans s0[i..n) verifying every byte is an ASCII identifier continuation byte.
+  (def- ident-cont-loop ((s0 str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ident-cont-p (at s0 i)) (ident-cont-loop s0 (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when s0 is a Python keyword (hard or soft) that cannot be used unescaped.
+  (def- py-kw-p ((s0 str)) -> bool
+    (or (equal s0 "False") (equal s0 "None") (equal s0 "True")
+        (equal s0 "and") (equal s0 "as") (equal s0 "assert") (equal s0 "async")
+        (equal s0 "await") (equal s0 "break") (equal s0 "class") (equal s0 "continue")
+        (equal s0 "def") (equal s0 "del") (equal s0 "elif") (equal s0 "else")
+        (equal s0 "except") (equal s0 "finally") (equal s0 "for") (equal s0 "from")
+        (equal s0 "global") (equal s0 "if") (equal s0 "import") (equal s0 "in")
+        (equal s0 "is") (equal s0 "lambda") (equal s0 "nonlocal") (equal s0 "not")
+        (equal s0 "or") (equal s0 "pass") (equal s0 "raise") (equal s0 "return")
+        (equal s0 "try") (equal s0 "while") (equal s0 "with") (equal s0 "yield")
+        (equal s0 "match") (equal s0 "case")))
+
+  ;; True when s0 is a C keyword that cannot be used as a C symbol or parameter name.
+  (def- c-kw-p ((s0 str)) -> bool
+    (or (equal s0 "auto") (equal s0 "char") (equal s0 "const") (equal s0 "default")
+        (equal s0 "do") (equal s0 "double") (equal s0 "enum") (equal s0 "extern")
+        (equal s0 "float") (equal s0 "goto") (equal s0 "int") (equal s0 "long")
+        (equal s0 "register") (equal s0 "restrict") (equal s0 "short") (equal s0 "signed")
+        (equal s0 "sizeof") (equal s0 "static") (equal s0 "struct") (equal s0 "switch")
+        (equal s0 "typedef") (equal s0 "union") (equal s0 "unsigned") (equal s0 "void")
+        (equal s0 "volatile") (equal s0 "inline") (equal s0 "bool")))
+
+  ;; True when s0 is a valid non-keyword ASCII C/host identifier without leading underscore.
+  (def valid-c-ident-p ((s0 str)) -> bool
+    (let ((n (len s0)))
+      (and (fx> n 0)
+           (not (fx= (at s0 0) 95))
+           (ident-start-p (at s0 0))
+           (ident-cont-loop s0 1 n)
+           (not (py-kw-p s0))
+           (not (c-kw-p s0)))))
+
+  ;; True when s0 is a valid POSIX/Python environment variable name [A-Za-z_][A-Za-z0-9_]*.
+  (def valid-env-ident-p ((s0 str)) -> bool
+    (let ((n (len s0)))
+      (and (fx> n 0)
+           (ident-start-p (at s0 0))
+           (ident-cont-loop s0 1 n))))
+
+  ;; Verifies every dot-separated component of a Python module path is a valid non-keyword identifier.
+  (def- dotted-parts-ok-p ((ps (list str))) -> bool
+    (cond
+      ((null ps) t)
+      (t
+       (let* ((seg (car ps))
+              (n (len seg)))
+         (and (fx> n 0)
+              (ident-start-p (at seg 0))
+              (ident-cont-loop seg 1 n)
+              (not (py-kw-p seg))
+              (dotted-parts-ok-p (cdr ps)))))))
+
+  ;; True when s0 is empty or a valid dotted Python module path (for example "pkg._sub").
+  (def valid-dotted-mod-p ((s0 str)) -> bool
+    (if (fx= (len s0) 0)
+      t
+      (dotted-parts-ok-p (s/split-char s0 46))))
+
+  ;; True when s0 is a recognized host target language in the alien-migrate architecture.
+  (def valid-target-p ((s0 str)) -> bool
+    (or (equal s0 "python") (equal s0 "py")
+        (equal s0 "ts") (equal s0 "js") (equal s0 "go")
+        (equal s0 "rust") (equal s0 "cpp") (equal s0 "swift") (equal s0 "kotlin")))
+
+  ;; True when s0 has an implemented end-to-end bridge/scan/verify backend today (python is target #1).
+  (def supported-target-p ((s0 str)) -> bool
+    (or (equal s0 "python") (equal s0 "py")))
+
+  ;; Canonicalizes short target aliases (for example "py" -> "python").
+  (def- canon-target ((s0 str)) -> str
+    (if (equal s0 "py") "python" s0))
+
+  ;; True when s0 is a supported parameter type name in migrate.sexp.
+  (def valid-param-type-p ((s0 str)) -> bool
+    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64") (equal s0 "f64") (equal s0 "bool")
+        (equal s0 "bytes") (equal s0 "mut-bytes") (equal s0 "str")
+        (equal s0 "f64-slice") (equal s0 "mut-f64-slice")
+        (equal s0 "i64-slice") (equal s0 "mut-i64-slice")))
+
+  ;; True when parameter type ty is a writable mutable buffer slice.
+  (def- mut-param-p ((ty str)) -> bool
+    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+
+  ;; True when any parameter in ps is a writable mutable buffer slice.
+  (def- has-mut-param-p ((ps (list ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((mut-param-p (paramspec-ty (car ps))) t)
+      (t (has-mut-param-p (cdr ps)))))
+
+  ;; True when s0 is a supported return type name in migrate.sexp.
+  (def valid-ret-type-p ((s0 str)) -> bool
+    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64") (equal s0 "f64")
+        (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")))
+
+  ;; True when s0 is a supported optimization flag (-O0, -O1, -O2, -Os).
+  (def- valid-opt-p ((s0 str)) -> bool
+    (or (equal s0 "-O0") (equal s0 "-O1") (equal s0 "-O2") (equal s0 "-Os")))
+
+  ;; True when s0 is a supported host exception short name for err-i64 returns.
+  (def- valid-exc-p ((s0 str)) -> bool
+    (or (equal s0 "") (equal s0 "ValueError") (equal s0 "RuntimeError")
+        (equal s0 "TypeError") (equal s0 "OverflowError") (equal s0 "IndexError")))
+
+  ;; Converts an S-expression symbol or string atom into its string spelling, or "".
+  (def- atom->str ((x any)) -> str
+    (cond ((stringp x) x) ((symbolp x) (str x)) (t "")))
+
+  ;; Converts an S-expression boolean atom (t/true vs nil/false) into #(ok val).
+  (def- parse-bool-atom ((x any)) -> (vec any)
+    (cond
+      ((or (eq x t) (eq x 'true)) (vec t t))
+      ((or (null x) (eq x 'false)) (vec t nil))
+      (t (vec nil nil))))
+
+  ;; Parses a `(params (p1 ty1) ...)` parameter list with O(1) map duplicate detection.
+  (def- parse-params-loop ((xs any) (seen (map str bool)) (acc (list ParamSpec))) -> (vec any)
+    (cond
+      ((null xs) (vec t (reverse acc) ""))
+      ((not (pairp xs)) (vec nil nil "params must be a proper list"))
+      (t
+       (let ((item (car xs)))
+         (if (or (not (pairp item)) (not (pairp (cdr item))) (not (null (cdr (cdr item)))))
+           (vec nil nil "each param must have shape (name type)")
+           (let ((pnm (atom->str (car item)))
+                 (pty (atom->str (car (cdr item)))))
+             (cond
+               ((not (valid-c-ident-p pnm))
+                (vec nil nil (cat "invalid parameter identifier: " pnm)))
+               ((get seen pnm)
+                (vec nil nil (cat "duplicate parameter name: " pnm)))
+               ((not (valid-param-type-p pty))
+                (vec nil nil (cat "unsupported parameter type: " pty)))
+               (t
+                (parse-params-loop (cdr xs) (put seen pnm t)
+                  (cons (make-ParamSpec pnm pty) acc))))))))))
+
+  ;; True when py-sig contains no newlines or control characters that could break .pyi syntax.
+  (def- safe-line-p ((s0 str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      (t (let ((b (at s0 i)))
+           (if (and (fx>= b 32) (fx<= b 126))
+             (safe-line-p s0 (fx+ i 1) n)
+             nil)))))
+
+  ;; Parses clauses inside one `(fn "host_name" ...)` declaration fail-closed on duplicates.
+  (def- parse-fn-clauses ((h-nm str) (cs any) (seen (map str bool)) (c-nm str)
+                          (ps (list ParamSpec)) (ret str) (gil bool) (exc str)
+                          (doc str) (cust str) (psig str)) -> (vec any)
+    (cond
+      ((null cs)
+       (cond
+         ((not (valid-c-ident-p h-nm)) (vec nil nil (cat "invalid host fn name: " h-nm)))
+         ((not (valid-c-ident-p c-nm)) (vec nil nil (cat "invalid C export name: " c-nm)))
+         ((and (fx> (len cust) 0) (not (valid-c-ident-p cust)))
+          (vec nil nil (cat "invalid custom-c identifier: " cust)))
+         ((not (valid-ret-type-p ret)) (vec nil nil (cat "unsupported return type: " ret)))
+         ((not (valid-exc-p exc)) (vec nil nil (cat "unsupported err-exc: " exc)))
+         ((and gil (has-mut-param-p ps))
+          (vec nil nil (cat "gil-release cannot be enabled with mutable buffer params in " h-nm)))
+         ((not (safe-line-p psig 0 (len psig)))
+          (vec nil nil (cat "py-sig must be single-line printable ASCII in " h-nm)))
+         (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig) ""))))
+      ((not (pairp cs)) (vec nil nil "malformed fn clause list"))
+      (t
+       (let ((cl (car cs)))
+         (if (not (pairp cl))
+           (vec nil nil "fn clause must be a list")
+           (let* ((k (car cl)) (ks (str k)) (v (cdr cl)))
+             (if (get seen ks)
+               (vec nil nil (cat "duplicate fn clause: " ks))
+               (let ((seen2 (put seen ks t)))
+                 (cond
+                   ((eq k 'c-name)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 (atom->str (car v)) ps ret gil exc doc cust psig)
+                      (vec nil nil "c-name expects one argument")))
+                   ((eq k 'params)
+                    (let ((pr (parse-params-loop v (make-map) nil)))
+                      (if (at pr 0)
+                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm (at pr 1) ret gil exc doc cust psig)
+                        pr)))
+                   ((eq k 'return)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps (atom->str (car v)) gil exc doc cust psig)
+                      (vec nil nil "return expects one type argument")))
+                   ((eq k 'gil-release)
+                    (if (and (pairp v) (null (cdr v)))
+                      (let ((br (parse-bool-atom (car v))))
+                        (if (at br 0)
+                          (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret (at br 1) exc doc cust psig)
+                          (vec nil nil "gil-release expects boolean t/nil")))
+                      (vec nil nil "gil-release expects one argument")))
+                   ((eq k 'err-exc)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil (atom->str (car v)) doc cust psig)
+                      (vec nil nil "err-exc expects one argument")))
+                   ((eq k 'doc)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig)
+                      (vec nil nil "doc expects one string argument")))
+                   ((eq k 'custom-c)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig)
+                      (vec nil nil "custom-c expects one string argument")))
+                   ((eq k 'py-sig)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v))
+                      (vec nil nil "py-sig expects one string argument")))
+                   (t (vec nil nil (cat "unknown fn clause: " ks))))))))))))
+
+  ;; Parses an `(exports (fn ...) ...)` list with O(1) map duplicate detection.
+  (def- parse-exports-loop ((xs any) (seen (map str bool)) (acc (list FnSpec))) -> (vec any)
+    (cond
+      ((null xs) (vec t (reverse acc) ""))
+      ((not (pairp xs)) (vec nil nil "exports must be a proper list"))
+      (t
+       (let ((f (car xs)))
+         (if (or (not (pairp f)) (not (eq (car f) 'fn)) (not (pairp (cdr f))))
+           (vec nil nil "each export must start with (fn \"name\" ...)")
+           (let* ((hnm (atom->str (car (cdr f))))
+                  (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "")))
+             (cond
+               ((not (at fr 0)) fr)
+               ((get seen hnm)
+                (vec nil nil (cat "duplicate exported fn name: " hnm)))
+               (t (parse-exports-loop (cdr xs) (put seen hnm t) (cons (at fr 1) acc))))))))))
+
+  ;; Parses top-level clauses of `(migrate-slice ...)` fail-closed on duplicates and bad identifiers.
+  (def- parse-slice-clauses ((cs any) (seen (map str bool)) (nm str) (tgt str) (mode str) (src str)
+                             (hmod str) (fbm str) (fbe str) (fpsimd bool) (opt str) (vir bool)
+                             (cex str) (exps (list FnSpec))) -> (vec any)
+    (cond
+      ((null cs)
+       (let ((eff-tgt (canon-target tgt))
+             (eff-hmod (if (fx> (len hmod) 0) hmod nm)))
+         (cond
+           ((not (valid-c-ident-p nm)) (vec nil nil (cat "invalid slice name: " nm)))
+           ((not (valid-target-p eff-tgt)) (vec nil nil (cat "unknown target language: " tgt)))
+           ((not (supported-target-p eff-tgt))
+            (vec nil nil (cat "target '" eff-tgt "' is planned; python is the first implemented target")))
+           ((not (or (equal mode "alien-s") (equal mode "alien-lib")))
+            (vec nil nil (cat "mode must be alien-s or alien-lib, got: " mode)))
+           ((fx= (len src) 0) (vec nil nil "missing required (source \"...\") clause"))
+           ((not (valid-c-ident-p eff-hmod)) (vec nil nil (cat "invalid host-module: " eff-hmod)))
+           ((not (valid-dotted-mod-p fbm)) (vec nil nil (cat "invalid fallback-module: " fbm)))
+           ((not (valid-env-ident-p fbe)) (vec nil nil (cat "invalid fallback-env: " fbe)))
+           ((not (valid-opt-p opt)) (vec nil nil (cat "invalid opt level: " opt)))
+           ((null exps) (vec nil nil "exports must contain at least one (fn ...)"))
+           (t (vec t (make-SliceSpec nm eff-tgt mode src eff-hmod fbm fbe fpsimd opt vir cex exps) "")))))
+      ((not (pairp cs)) (vec nil nil "malformed migrate-slice body"))
+      (t
+       (let ((cl (car cs)))
+         (if (not (pairp cl))
+           (vec nil nil "slice clause must be a list")
+           (let* ((k (car cl))
+                  (ks (if (eq k 'python-module) "host-module" (str k)))
+                  (v (cdr cl)))
+             (if (get seen ks)
+               (vec nil nil (cat "duplicate slice clause: " ks))
+               (let ((seen2 (put seen ks t)))
+                 (cond
+                   ((eq k 'name)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 (atom->str (car v)) tgt mode src hmod fbm fbe fpsimd opt vir cex exps)
+                      (vec nil nil "name expects one argument")))
+                   ((eq k 'target)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm (atom->str (car v)) mode src hmod fbm fbe fpsimd opt vir cex exps)
+                      (vec nil nil "target expects one argument")))
+                   ((eq k 'mode)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt (atom->str (car v)) src hmod fbm fbe fpsimd opt vir cex exps)
+                      (vec nil nil "mode expects one argument")))
+                   ((eq k 'source)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode (car v) hmod fbm fbe fpsimd opt vir cex exps)
+                      (vec nil nil "source expects one string argument")))
+                   ((or (eq k 'host-module) (eq k 'python-module))
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src (atom->str (car v)) fbm fbe fpsimd opt vir cex exps)
+                      (vec nil nil "host-module expects one argument")))
+                   ((eq k 'fallback-module)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod (car v) fbe fpsimd opt vir cex exps)
+                      (vec nil nil "fallback-module expects one string argument")))
+                   ((eq k 'fallback-env)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm (car v) fpsimd opt vir cex exps)
+                      (vec nil nil "fallback-env expects one string argument")))
+                   ((eq k 'allow-fp-simd)
+                    (if (and (pairp v) (null (cdr v)))
+                      (let ((br (parse-bool-atom (car v))))
+                        (if (at br 0)
+                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe (at br 1) opt vir cex exps)
+                          (vec nil nil "allow-fp-simd expects boolean t/nil")))
+                      (vec nil nil "allow-fp-simd expects one argument")))
+                   ((eq k 'opt)
+                    (if (and (pairp v) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd (atom->str (car v)) vir cex exps)
+                      (vec nil nil "opt expects one argument")))
+                   ((eq k 'verify-ir)
+                    (if (and (pairp v) (null (cdr v)))
+                      (let ((br (parse-bool-atom (car v))))
+                        (if (at br 0)
+                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt (at br 1) cex exps)
+                          (vec nil nil "verify-ir expects boolean t/nil")))
+                      (vec nil nil "verify-ir expects one argument")))
+                   ((eq k 'c-extra)
+                    (if (and (pairp v) (stringp (car v)) (null (cdr v)))
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir (car v) exps)
+                      (vec nil nil "c-extra expects one string argument")))
+                   ((eq k 'exports)
+                    (let ((er (parse-exports-loop v (make-map) nil)))
+                      (if (at er 0)
+                        (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir cex (at er 1))
+                        er)))
+                   (t (vec nil nil (cat "unknown slice clause: " ks))))))))))))
+
+  ;; Parses a migrate.sexp manifest string into #(ok SliceSpec err-msg).
+  (def parse-slice-spec ((txt str)) -> (vec any) !try
+    (if (fx= (len (s/trim txt)) 0)
+      (vec nil nil "empty migrate manifest")
+      (let ((pr (xa-try (lambda () (parse-lisp txt)))))
+        (cond
+          ((not (eq (at pr 0) 'ok)) (vec nil nil "syntax error in migrate manifest"))
+          ((or (not (pairp (at pr 1))) (not (null (cdr (at pr 1)))))
+           (vec nil nil "manifest must contain exactly one (migrate-slice ...) form"))
+          (t
+           (let ((form (car (at pr 1))))
+             (if (and (pairp form) (eq (car form) 'migrate-slice))
+               (parse-slice-clauses (cdr form) (make-map) "" "python" "alien-s" "" "" ""
+                 "ALIEN_MIGRATE_FALLBACK" nil "-O2" t "" nil)
+               (vec nil nil "manifest top-level form must be (migrate-slice ...)")))))))))

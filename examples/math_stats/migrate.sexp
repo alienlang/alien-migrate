@@ -1,0 +1,36 @@
+(migrate-slice
+  (name "math_stats")
+  (target python)
+  (mode alien-s)
+  (source "stats_s.als")
+  (host-module "math_stats")
+  (fallback-env "ALIEN_MIGRATE_FALLBACK")
+  (allow-fp-simd t)
+  (opt "-O2")
+  (verify-ir t)
+  (exports
+    (fn "sum_bytes"
+      (c-name "sum_bytes")
+      (params (buf bytes))
+      (return i64)
+      (gil-release t)
+      (doc "Sum unsigned bytes in a buffer with zero copy (GIL released on immutable bytes)."))
+    (fn "count_byte"
+      (c-name "count_byte")
+      (params (buf bytes) (target i64))
+      (return i64)
+      (gil-release t)
+      (doc "Count occurrences of target byte in buf."))
+    (fn "dot_f64"
+      (c-name "dot_f64")
+      (params (a f64-slice) (b f64-slice))
+      (return f64)
+      (gil-release t)
+      (doc "Compute float64 dot product across two C-contiguous float64 buffers."))
+    (fn "saxpy_inplace"
+      (c-name "saxpy_inplace")
+      (params (alpha f64) (x f64-slice) (y mut-f64-slice))
+      (return err-i64)
+      (err-exc "ValueError")
+      (gil-release nil)
+      (doc "Update y[i] = alpha * x[i] + y[i] in place; raises ValueError on mismatched lengths."))))

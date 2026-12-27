@@ -1,0 +1,191 @@
+;;; src/am_build.aln -- Target-dispatched slice builder (Python first target).
+;;; Compiles Alien .o/.h, generates native bridge + drop-in wrapper + stubs + readability view.
+(module am_build
+  (export detect-python-config build-slice)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+  (import am_py_bridge :as pyb)
+  (import am_render :as rnd)
+
+  ;; Queries target Python interpreter for include dir and native extension suffix.
+  (def detect-python-config ((py-bin str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((code "import json, sys, sysconfig; print(json.dumps({'inc': sysconfig.get_path('include'), 'ext': sysconfig.get_config_var('EXT_SUFFIX') or '.so', 'ver': sys.version.split()[0]}))")
+           (r (sh/exec-cmd (list py-bin "-c" code) "")))
+      (if (not (fx= (at r 0) 0))
+        (vec nil "" "" "" (cat "failed to probe python3: " (at r 2)))
+        (let ((dec (j/decode (s/trim (at r 1)))))
+          (if (not (eq (car dec) 'ok))
+            (vec nil "" "" "" "failed to decode python sysconfig JSON")
+            (let ((m (cdr dec)))
+              (vec t (j/jget-str m "inc" "") (j/jget-str m "ext" ".so")
+                   (j/jget-str m "ver" "") "")))))))
+
+  ;; Resolves a path relative to base-dir unless rel is already absolute.
+  (def- resolve-rel ((base-dir str) (rel str)) -> str
+    (if (and (fx> (len rel) 0) (fx= (at rel 0) 47))
+      rel
+      (sh/path-join base-dir rel)))
+
+  ;; Validates Python syntax and bytecode compilation of path using compile(..., 'exec').
+  (def- check-py-syntax ((py-bin str) (path str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((r (sh/exec-cmd (list py-bin "-c"
+               "import sys; src = open(sys.argv[1], 'r', encoding='utf-8').read(); compile(src, sys.argv[1], 'exec')"
+               path) "")))
+      (if (fx= (at r 0) 0)
+        (vec t "")
+        (vec nil (cat "Python compile check failed for " path ": " (at r 2))))))
+
+  ;; Smoke-imports the native _<slice>_alien extension with RTLD_NOW and requires wrapper BACKEND == "alien".
+  (def- smoke-import-ext ((py-bin str) (out-dir str) (nm str) (py-mod str)
+                          (fb-env str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((ext-mod (cat "_" nm "_alien"))
+           (code (cat "import os, sys\n"
+                      "os.environ.pop(sys.argv[4], None)\n"
+                      "if hasattr(os, 'RTLD_NOW') and hasattr(sys, 'setdlopenflags'):\n"
+                      "    sys.setdlopenflags(os.RTLD_NOW | getattr(os, 'RTLD_LOCAL', 0))\n"
+                      "sys.path.insert(0, sys.argv[1])\n"
+                      "__import__(sys.argv[2])\n"
+                      "m = __import__(sys.argv[3])\n"
+                      "if getattr(m, 'BACKEND', None) != 'alien':\n"
+                      "    raise RuntimeError('expected BACKEND=alien, got ' + repr(getattr(m, 'BACKEND', None)))\n"
+                      "print(m.BACKEND)\n"))
+           (r (sh/exec-cmd (list py-bin "-c" code out-dir ext-mod py-mod fb-env) "")))
+      (if (fx= (at r 0) 0)
+        (vec t (s/trim (at r 1)))
+        (vec nil (cat "native smoke import failed for " ext-mod "/" py-mod ": " (at r 2))))))
+
+  ;; Loads optional c-extra include text fail-closed if the declared file does not exist.
+  (def- load-c-extra ((spec-dir str) (out-dir str) (cex-rel str)) -> (vec any) (!fs-ro !try)
+    (if (fx= (len cex-rel) 0)
+      (vec t "" "")
+      (let ((p1 (resolve-rel spec-dir cex-rel))
+            (p2 (sh/path-join out-dir cex-rel)))
+        (cond
+          ((sh/file-p p1) (vec t (sh/read-file-or p1 "") ""))
+          ((sh/file-p p2) (vec t (sh/read-file-or p2 "") ""))
+          (t (vec nil "" (cat "c-extra file not found: " p1)))))))
+
+  ;; Builds Alien compiler argv for a Typed Alien-S (.als) slice.
+  (def- alien-s-argv ((alien-bin str) (spec sp/SliceSpec) (src-path str)
+                      (obj-path str) (hdr-path str)) -> (list (? str))
+    (let* ((a1 (list alien-bin "--alien-s" "--target" "x86-64-none"
+                     (sp/slicespec-opt spec) "--hidden" "--header-size-t"))
+           (a2 (if (sp/slicespec-allow-fp-simd spec) (append a1 (list "--allow-fp-simd")) a1))
+           (a3 (if (sp/slicespec-verify-ir spec) (append a2 (list "--verify-ir")) a2)))
+      (append a3 (list "--file" src-path "--out-obj" obj-path "--emit-header" hdr-path))))
+
+  ;; Builds Alien compiler argv for a hosted Pure-Alien (.aln) --lib slice.
+  (def- alien-lib-argv ((alien-bin str) (alien-lib-dir str) (spec sp/SliceSpec) (src-path str)
+                        (obj-path str) (hdr-path str)) -> (list (? str))
+    (let ((pfx (cat (sp/slicespec-name spec) "_")))
+      (list alien-bin "--lib" "--strict-c-abi" "--lib-tc=r15" "--hidden"
+            "--lib-prefix" pfx (sp/slicespec-opt spec)
+            "--lib-dir" alien-lib-dir
+            "--file" src-path "--out-obj" obj-path "--emit-header" hdr-path)))
+
+  ;; Writes generated bridge files, compiles .so, renders Python view, and smoke-imports native extension.
+  (def- link-and-verify-py ((spec sp/SliceSpec) (src-path str) (out-dir str) (render-bin str)
+                            (py-bin str) (cc-bin str) (py-inc str) (py-ext str) (py-ver str)
+                            (obj-path str) (hdr-name str) (cex-txt str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((nm (sp/slicespec-name spec))
+           (mode (sp/slicespec-mode spec))
+           (py-mod (sp/slicespec-host-module spec))
+           (c-path (sh/path-join out-dir (cat nm "_pybridge.c")))
+           (so-path (sh/path-join out-dir (cat "_" nm "_alien" py-ext)))
+           (py-path (sh/path-join out-dir (cat py-mod ".py")))
+           (pyi-path (sh/path-join out-dir (cat py-mod ".pyi")))
+           (ren-path (sh/path-join out-dir (cat py-mod ".render.py")))
+           (rcpt-path (sh/path-join out-dir "build_receipt.json"))
+           (wc (sh/write-atomic c-path (pyb/emit-c-bridge spec hdr-name cex-txt) nil))
+           (wp (sh/write-atomic py-path (pyb/emit-py-wrapper spec) nil))
+           (wi (sh/write-atomic pyi-path (pyb/emit-pyi-stub spec) nil)))
+      (if (not (and wc wp wi))
+        (vec nil (cat "failed to write generated Python bridge files into " out-dir) (map))
+        (let* ((cc-base (list cc-bin "-O3" "-fPIC" "-shared"
+                              "-Wall" "-Wextra" "-Wno-unused-parameter"
+                              "-Werror=incompatible-pointer-types"
+                              (cat "-I" py-inc) (cat "-I" out-dir)
+                              c-path obj-path "-o" so-path))
+               (cc-argv (if (equal mode "alien-lib") (append cc-base (list "-pthread")) cc-base))
+               (cr (sh/exec-cmd cc-argv "")))
+          (if (not (fx= (at cr 0) 0))
+            (vec nil (cat "C bridge link failed: " (at cr 2)) (map))
+            (let* ((rr (rnd/render-file-for-target src-path "python" render-bin))
+                   (wr (if (at rr 0) (sh/write-atomic ren-path (at rr 1) nil) nil))
+                   (chk-py (check-py-syntax py-bin py-path))
+                   (chk-pyi (check-py-syntax py-bin pyi-path))
+                   (chk-ren (cond
+                              ((not (at rr 0)) (vec nil (at rr 2)))
+                              ((not wr) (vec nil (cat "failed to write render view: " ren-path)))
+                              (t (check-py-syntax py-bin ren-path))))
+                   (smk (smoke-import-ext py-bin out-dir nm py-mod (sp/slicespec-fallback-env spec))))
+              (cond
+                ((not (at chk-py 0)) (vec nil (at chk-py 1) (map)))
+                ((not (at chk-pyi 0)) (vec nil (at chk-pyi 1) (map)))
+                ((not (at chk-ren 0)) (vec nil (at chk-ren 1) (map)))
+                ((not (at smk 0)) (vec nil (at smk 1) (map)))
+                (t
+                 (let* ((info (put (put (put (put (put (put (put (put (put (make-map)
+                                "slice" nm)
+                                "target" "python")
+                                "mode" mode)
+                                "host_module" py-mod)
+                                "python_version" py-ver)
+                                "obj_bytes" (sh/file-size obj-path))
+                                "so_bytes" (sh/file-size so-path))
+                                "backend" (at smk 1))
+                                "render_view" ren-path))
+                        (wrc (sh/write-atomic rcpt-path (cat (j/encode-pretty info) "\n") nil)))
+                   (if wrc
+                     (vec t "ok" info)
+                     (vec nil (cat "failed to write build receipt: " rcpt-path) (map))))))))))))
+
+  ;; Compiles a Python-target slice into .o, .h, CPython .so, .py, .pyi, .render.py, and receipt JSON.
+  (def- build-python-slice ((spec sp/SliceSpec) (spec-dir str) (out-dir str) (alien-dir str)
+                            (py-bin str) (cc-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((src-path (resolve-rel spec-dir (sp/slicespec-source spec)))
+           (nm (sp/slicespec-name spec))
+           (mode (sp/slicespec-mode spec))
+           (alien-bin (sh/path-join alien-dir "build/alien"))
+           (render-bin (sh/path-join alien-dir "build/alien-render"))
+           (alien-lib (sh/path-join alien-dir "lib"))
+           (pycfg (detect-python-config py-bin))
+           (cexr (load-c-extra spec-dir out-dir (sp/slicespec-c-extra spec))))
+      (cond
+        ((not (sh/file-p src-path))
+         (vec nil (cat "Alien source not found: " src-path) (map)))
+        ((not (sh/exec-p alien-bin))
+         (vec nil (cat "alien compiler CLI not executable: " alien-bin) (map)))
+        ((not (at pycfg 0))
+         (vec nil (at pycfg 4) (map)))
+        ((not (at cexr 0))
+         (vec nil (at cexr 2) (map)))
+        (t
+         (let* ((_mk (sh/mkdir-p out-dir))
+                (obj-path (sh/path-join out-dir (cat nm ".o")))
+                (hdr-name (cat nm ".h"))
+                (hdr-path (sh/path-join out-dir hdr-name))
+                (a-argv (if (equal mode "alien-s")
+                          (alien-s-argv alien-bin spec src-path obj-path hdr-path)
+                          (alien-lib-argv alien-bin alien-lib spec src-path obj-path hdr-path)))
+                (ar (sh/exec-cmd a-argv "")))
+           (if (not (fx= (at ar 0) 0))
+             (vec nil (cat "alien compile failed: " (at ar 1) " " (at ar 2)) (map))
+             (link-and-verify-py spec src-path out-dir render-bin py-bin cc-bin
+               (at pycfg 1) (at pycfg 2) (at pycfg 3) obj-path hdr-name (at cexr 1))))))))
+
+  ;; Dispatches migrate.sexp slice build to the configured host target backend.
+  (def build-slice ((spec-path str) (out-dir str) (alien-dir str) (py-bin str) (cc-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (if (not (sh/file-p spec-path))
+      (vec nil (cat "manifest not found: " spec-path) (map))
+      (let* ((raw (sh/read-file-or spec-path ""))
+             (pr (sp/parse-slice-spec raw)))
+        (if (not (at pr 0))
+          (vec nil (cat "manifest parse error: " (at pr 2)) (map))
+          (let* ((spec (at pr 1))
+                 (tgt (sp/slicespec-target spec)))
+            (if (equal tgt "python")
+              (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin cc-bin)
+              (vec nil (cat "unsupported build target: " tgt) (map)))))))))
