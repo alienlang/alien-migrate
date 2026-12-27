@@ -1,0 +1,222 @@
+;;; src/am_bench.aln -- Honest end-to-end interleaved A/B benchmarking and cumulative gain scorecards.
+;;; Isolates baseline vs Alien namespaces and receipt I/O, leading reports with relative gains (Nx, %).
+(module am_bench
+  (export run-ab-bench format-bench-report format-cumulative-scorecard)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Appends a forward list of string fragments into one !strbuf in O(N).
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Concatenates a reversed list of string fragments in O(N).
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 256)))
+
+  ;; Returns the inline Python interleaved A/B benchmark script with isolated namespaces and JSON file.
+  (def- bench-python-script () -> str
+    (cat
+      "import cProfile, json, math, os, pstats, statistics, struct, sys, time, tracemalloc\n"
+      "pypath, setup_code, py_stmt, alien_stmt, rounds_s, inner_s, label, out_json = sys.argv[1:9]\n"
+      "rounds = int(rounds_s)\n"
+      "inner = int(inner_s)\n"
+      "if pypath:\n"
+      "    for p in reversed(pypath.split(os.pathsep)):\n"
+      "        if p: sys.path.insert(0, os.path.abspath(p))\n"
+      "def has_nan(x):\n"
+      "    if type(x) is float: return math.isnan(x)\n"
+      "    if isinstance(x, (tuple, frozenset)): return any(has_nan(e) for e in x)\n"
+      "    return False\n"
+      "def key_sig(k):\n"
+      "    if type(k) is float:\n"
+      "        return (float, struct.pack('<d', k))\n"
+      "    if isinstance(k, tuple):\n"
+      "        return (type(k), tuple(key_sig(x) for x in k))\n"
+      "    if isinstance(k, frozenset):\n"
+      "        return (type(k), frozenset(key_sig(x) for x in k))\n"
+      "    return (type(k), k)\n"
+      "def match_items(a_list, b_list, pred):\n"
+      "    n = len(a_list)\n"
+      "    if n != len(b_list): return False\n"
+      "    match_l, match_r = [-1] * n, [-1] * n\n"
+      "    for u in range(n):\n"
+      "        parent = [-1] * n\n"
+      "        q, head, found_v = [u], 0, -1\n"
+      "        while head < len(q) and found_v == -1:\n"
+      "            cur = q[head]; head += 1\n"
+      "            for v in range(n):\n"
+      "                if parent[v] == -1 and pred(a_list[cur], b_list[v]):\n"
+      "                    parent[v] = cur\n"
+      "                    if match_r[v] == -1:\n"
+      "                        found_v = v; break\n"
+      "                    q.append(match_r[v])\n"
+      "        if found_v == -1: return False\n"
+      "        v = found_v\n"
+      "        while v != -1:\n"
+      "            pu = parent[v]\n"
+      "            pv = match_l[pu]\n"
+      "            match_l[pu] = v; match_r[v] = pu; v = pv\n"
+      "    return True\n"
+      "def same_val(a, b):\n"
+      "    if type(a) is not type(b): return False\n"
+      "    if type(a) is float:\n"
+      "        if math.isnan(a) and math.isnan(b): return True\n"
+      "        return struct.pack('<d', a) == struct.pack('<d', b)\n"
+      "    if isinstance(a, dict):\n"
+      "        if len(a) != len(b): return False\n"
+      "        an, af = [], {}\n"
+      "        for k, v in a.items():\n"
+      "            if has_nan(k): an.append((k, v))\n"
+      "            else: af[key_sig(k)] = v\n"
+      "        bn, bf = [], {}\n"
+      "        for k, v in b.items():\n"
+      "            if has_nan(k): bn.append((k, v))\n"
+      "            else: bf[key_sig(k)] = v\n"
+      "        if len(af) != len(bf) or len(an) != len(bn): return False\n"
+      "        if not all(k in bf and same_val(v, bf[k]) for k, v in af.items()): return False\n"
+      "        return match_items(an, bn, lambda p, q: same_val(p[0], q[0]) and same_val(p[1], q[1]))\n"
+      "    if isinstance(a, frozenset):\n"
+      "        if len(a) != len(b): return False\n"
+      "        an, af = [], set()\n"
+      "        for x in a:\n"
+      "            if has_nan(x): an.append(x)\n"
+      "            else: af.add(key_sig(x))\n"
+      "        bn, bf = [], set()\n"
+      "        for x in b:\n"
+      "            if has_nan(x): bn.append(x)\n"
+      "            else: bf.add(key_sig(x))\n"
+      "        return af == bf and match_items(an, bn, same_val)\n"
+      "    if isinstance(a, (list, tuple)):\n"
+      "        return len(a) == len(b) and all(same_val(x, y) for x, y in zip(a, b))\n"
+      "    return a == b\n"
+      "ns_py, ns_al = {}, {}\n"
+      "c_setup = compile(setup_code, '<bench-setup>', 'exec')\n"
+      "exec(c_setup, ns_py)\n"
+      "exec(c_setup, ns_al)\n"
+      "c_py = compile(py_stmt, '<bench-py>', 'eval')\n"
+      "c_al = compile(alien_stmt, '<bench-alien>', 'eval')\n"
+      "r_py = eval(c_py, ns_py)\n"
+      "r_al = eval(c_al, ns_al)\n"
+      "if not same_val(r_py, r_al):\n"
+      "    raise SystemExit(f'parity mismatch before timing: baseline={r_py!r} alien={r_al!r}')\n"
+      "for _ in range(max(1, min(3, inner))):\n"
+      "    eval(c_py, ns_py); eval(c_al, ns_al)\n"
+      "def time_one(code, ns):\n"
+      "    t0 = time.perf_counter()\n"
+      "    for _ in range(inner):\n"
+      "        eval(code, ns)\n"
+      "    return (time.perf_counter() - t0) * 1e3 / inner\n"
+      "py_ms, al_ms = [], []\n"
+      "for r in range(rounds):\n"
+      "    if r % 2 == 0:\n"
+      "        py_ms.append(time_one(c_py, ns_py)); al_ms.append(time_one(c_al, ns_al))\n"
+      "    else:\n"
+      "        al_ms.append(time_one(c_al, ns_al)); py_ms.append(time_one(c_py, ns_py))\n"
+      "def measure_mem_calls(code, ns):\n"
+      "    tracemalloc.start()\n"
+      "    eval(code, ns)\n"
+      "    _, peak = tracemalloc.get_traced_memory()\n"
+      "    tracemalloc.stop()\n"
+      "    pr = cProfile.Profile()\n"
+      "    pr.enable()\n"
+      "    eval(code, ns)\n"
+      "    pr.disable()\n"
+      "    nc = sum(v[1] for v in pstats.Stats(pr).stats.values())\n"
+      "    return peak, nc\n"
+      "py_peak, py_calls = measure_mem_calls(c_py, ns_py)\n"
+      "al_peak, al_calls = measure_mem_calls(c_al, ns_al)\n"
+      "med_py = statistics.median(py_ms)\n"
+      "med_al = statistics.median(al_ms)\n"
+      "speedup = (med_py / med_al) if med_al > 0 else 0.0\n"
+      "pct_faster = ((med_py - med_al) / med_py * 100.0) if med_py > 0 else 0.0\n"
+      "call_red_pct = ((py_calls - al_calls) / py_calls * 100.0) if py_calls > 0 else 0.0\n"
+      "mem_red_pct = ((py_peak - al_peak) / py_peak * 100.0) if py_peak > 0 else 0.0\n"
+      "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+      "    json.dump({\n"
+      "        'target': 'python', 'label': label, 'rounds': rounds, 'inner': inner,\n"
+      "        'baseline_median_ms': med_py, 'alien_median_ms': med_al,\n"
+      "        'speedup_x': round(speedup, 6), 'wall_reduction_pct': round(pct_faster, 4),\n"
+      "        'baseline_peak_bytes': py_peak, 'alien_peak_bytes': al_peak, 'mem_reduction_pct': round(mem_red_pct, 2),\n"
+      "        'baseline_calls': py_calls, 'alien_calls': al_calls, 'call_reduction_pct': round(call_red_pct, 2),\n"
+      "    }, fh)\n"))
+
+  ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark and returns #(ok msg json-map).
+  (def run-ab-bench ((target str) (py-bin str) (pypath str) (setup-code str)
+                     (base-stmt str) (alien-stmt str) (rounds i64) (inner i64) (label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (if (not (or (equal target "python") (equal target "py")))
+      (vec nil (cat "bench target '" target "' is planned; python is the first implemented target") (map))
+      (let* ((tmp (sh/mktemp-dir "am-bench-"))
+             (out-j (sh/path-join tmp "bench.json"))
+             (r (sh/exec-cmd
+                  (list py-bin "-c" (bench-python-script)
+                        pypath setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
+                  ""))
+             (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+             (_rm (sh/rm-rf tmp)))
+        (if (not (fx= (at r 0) 0))
+          (vec nil (cat "benchmark failed: " (s/trim (at r 2))) (map))
+          (let ((dec (j/decode (s/trim raw-j))))
+            (if (not (eq (car dec) 'ok))
+              (vec nil "failed to decode benchmark JSON" (map))
+              (vec t "ok" (cdr dec))))))))
+
+  ;; Formats a signed reduction percentage with honest direction wording (fewer vs more).
+  (def- fmt-dir-pct ((pct f64) (noun str)) -> str
+    (if (not (f64< pct 0.0))
+      (cat (s/fmt-f64-1 pct) "% fewer " noun)
+      (cat (s/fmt-f64-1 (f64- 0.0 pct)) "% more " noun)))
+
+  ;; Formats a signed wall-time delta honestly as less vs more wall time.
+  (def- fmt-wall-pct ((pct f64)) -> str
+    (if (f64< pct 0.0)
+      (cat (s/fmt-f64-1 (f64- 0.0 pct)) "% more wall time")
+      (cat (s/fmt-f64-1 pct) "% less wall time")))
+
+  ;; Formats one A/B benchmark result map leading with At-a-Glance relative gains.
+  (def format-bench-report ((m (map str any))) -> str
+    (let* ((lbl (j/jget-str m "label" "slice"))
+           (sx (j/jget-f64 m "speedup_x" 0.0))
+           (wp (j/jget-f64 m "wall_reduction_pct" 0.0))
+           (pm (j/jget-f64 m "baseline_median_ms" 0.0))
+           (am (j/jget-f64 m "alien_median_ms" 0.0))
+           (pc (j/jget-int m "baseline_calls" 0))
+           (ac (j/jget-int m "alien_calls" 0))
+           (cp (j/jget-f64 m "call_reduction_pct" 0.0))
+           (pb (j/jget-int m "baseline_peak_bytes" 0))
+           (ab (j/jget-int m "alien_peak_bytes" 0))
+           (mp (j/jget-f64 m "mem_reduction_pct" 0.0))
+           (rds (j/jget-int m "rounds" 0))
+           (inn (j/jget-int m "inner" 0)))
+      (cat "=== At a Glance: " lbl " ===\n"
+           "- End-to-end speedup: " (s/fmt-f64-2 sx) "x (" (fmt-wall-pct wp) ")\n"
+           "- Host call delta: " (fmt-dir-pct cp "calls") " (" (str pc) " -> " (str ac) " calls/iter)\n"
+           "- Peak host heap delta: " (fmt-dir-pct mp "bytes") " (" (str pb) " B -> " (str ab) " B via tracemalloc)\n"
+           "- Interleaved medians (" (str rds) " rounds x " (str inn) " iters): "
+           (s/fmt-f64-2 pm) " ms baseline vs " (s/fmt-f64-2 am) " ms Alien native bridge\n")))
+
+  ;; Formats a list of decoded slice benchmark maps into a cumulative bullet scorecard.
+  (def- fmt-scorecard-loop ((ms (list any)) (idx i64) (acc (list str))) -> (list str)
+    (if (null ms)
+      acc
+      (let* ((m (car ms))
+             (lbl (j/jget-str m "label" (cat "slice-" (str idx))))
+             (sx (j/jget-f64 m "speedup_x" 0.0))
+             (wp (j/jget-f64 m "wall_reduction_pct" 0.0))
+             (pm (j/jget-f64 m "baseline_median_ms" 0.0))
+             (am (j/jget-f64 m "alien_median_ms" 0.0))
+             (pc (j/jget-int m "baseline_calls" 0))
+             (ac (j/jget-int m "alien_calls" 0))
+             (cp (j/jget-f64 m "call_reduction_pct" 0.0))
+             (sp-dir (if (f64< sx 1.0) "x (slower; " "x faster ("))
+             (ln (cat "- Slice " (str idx) " (" lbl "): " (s/fmt-f64-2 sx) sp-dir
+                      (fmt-wall-pct wp) "; " (s/fmt-f64-2 pm) " ms -> "
+                      (s/fmt-f64-2 am) " ms; " (fmt-dir-pct cp "host calls") ": "
+                      (str pc) " -> " (str ac) ")\n")))
+        (fmt-scorecard-loop (cdr ms) (fx+ idx 1) (cons ln acc)))))
+
+  ;; Formats multiple slice JSON results into a cumulative At-a-Glance migration scorecard.
+  (def format-cumulative-scorecard ((ms (list any))) -> str
+    (concat-rev (fmt-scorecard-loop ms 1 (list "=== Cumulative Migration Scorecard (At a Glance) ===\n")))))

@@ -1,0 +1,36 @@
+;;; examples/text_codec/codec.aln -- Hosted Pure-Alien (.aln) --lib slice with export-c.
+;;; Demonstrates native alien-render --lang py readability views on hosted .aln code.
+
+;; Tail-recursive line counter scanning a zero-copy borrowed c-bytes-view slice.
+(def- count-lines-loop ((buf mut-bytes) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-lines-loop buf (fx+ i 1) n
+      (if (fx= (mut-bytes-u8-at buf i) 10) (fx+ acc 1) acc))))
+
+;; Counts newline bytes (0x0A) in a zero-copy borrowed byte buffer.
+(def count-lines-view ((buf mut-bytes)) -> i64
+  (count-lines-loop buf 0 (mut-bytes-len buf) 0))
+
+;; Tail-recursive FNV-1a-style 60-bit non-negative hash over a borrowed byte buffer.
+(def- hash-bytes-loop ((buf mut-bytes) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (let ((mixed (fxand (fx* (fxxor h (mut-bytes-u8-at buf i)) 1099511628211) 1152921504606846975)))
+      (hash-bytes-loop buf (fx+ i 1) n mixed))))
+
+;; Computes a deterministic 60-bit byte-buffer hash with zero copy.
+(def hash-bytes-view ((buf mut-bytes)) -> i64
+  (hash-bytes-loop buf 0 (mut-bytes-len buf) 146959810393466560))
+
+;; Clamps an exact integer into [lo, hi] (errors if lo > hi).
+(def clamp-val ((x int) (lo int) (hi int)) -> int
+  (cond
+    ((> lo hi) (error "clamp_val: lo must be <= hi"))
+    ((< x lo) lo)
+    ((> x hi) hi)
+    (t x)))
+
+(export-c "count_lines_view" count-lines-view ((buf c-bytes-view)) -> i64)
+(export-c "hash_bytes_view" hash-bytes-view ((buf c-bytes-view)) -> i64)
+(export-c "clamp_val" clamp-val ((x i64) (lo i64) (hi i64)) -> i64)

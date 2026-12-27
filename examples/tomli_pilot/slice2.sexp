@@ -1,0 +1,25 @@
+(migrate-slice
+  (name "tomli_tape")
+  (target python)
+  (mode alien-s)
+  (source "tomli_tape.als")
+  (host-module "tomli_tape")
+  (fallback-env "ALIEN_MIGRATE_FALLBACK")
+  (opt "-O2")
+  (verify-ir t)
+  (c-extra "tomli_materializer.inc")
+  (exports
+    (fn "lex_toml_tape"
+      (c-name "lex_toml_tape")
+      (params (src bytes) (tape mut-bytes) (stk mut-bytes))
+      (return i64)
+      (gil-release nil)
+      (doc "Lex a full UTF-8 TOML document into a flat 16-byte event tape with zero GC."))
+    (fn "loads_fast"
+      (c-name "lex_toml_tape")
+      (custom-c "py_loads_fast")
+      (params (src str))
+      (return i64)
+      (gil-release nil)
+      (py-sig "(s: str, parse_float: Callable[[str], Any], fallback: Callable[[str, Any], dict[str, Any]], /) -> dict[str, Any]")
+      (doc "Coalesced single-crossing TOML 1.0/1.1 parser backed by Typed Alien-S event tape."))))

@@ -1,0 +1,523 @@
+;;; src/am_render.aln -- Target-language readability view renderer for .aln and .als slices.
+;;; Preserves lexical shadowing, cond tests, exact integer trunc_div/rem, and collision-free Python names.
+(module am_render
+  (export render-als-to-py render-file-for-target build-review-report)
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Appends a forward list of string fragments into one !strbuf in O(N).
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Concatenates a reversed list of string fragments in O(N).
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 256)))
+
+  ;; True when byte b is an ASCII letter or digit or underscore.
+  (def- id-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Converts an Alien identifier into a readable base Python identifier.
+  (def- py-ident-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (py-ident-loop s0 (fx+ i 1) n
+          (cond
+            ((or (id-alnum-p b) (fx= b 95)) (strbuf-push-byte! sb b))
+            ((fx= b 45) (strbuf-push-byte! sb 95))
+            ((fx= b 47) (strbuf-push-str! sb "_sl_"))
+            ((fx= b 33) (strbuf-push-str! sb "_mut"))
+            ((fx= b 63) (strbuf-push-str! sb "_p"))
+            ((fx= b 62) (strbuf-push-str! sb "_to_"))
+            (t (strbuf-push-str! sb (cat "_c" (str b) "_"))))))))
+
+  ;; True when id is a Python 3.12+ hard or soft keyword.
+  (def- py-kw-p ((id str)) -> bool
+    (or (equal id "False") (equal id "None") (equal id "True")
+        (equal id "and") (equal id "as") (equal id "assert") (equal id "async")
+        (equal id "await") (equal id "break") (equal id "class") (equal id "continue")
+        (equal id "def") (equal id "del") (equal id "elif") (equal id "else")
+        (equal id "except") (equal id "finally") (equal id "for") (equal id "from")
+        (equal id "global") (equal id "if") (equal id "import") (equal id "in")
+        (equal id "is") (equal id "lambda") (equal id "nonlocal") (equal id "not")
+        (equal id "or") (equal id "pass") (equal id "raise") (equal id "return")
+        (equal id "try") (equal id "while") (equal id "with") (equal id "yield")
+        (equal id "match") (equal id "case")))
+
+  ;; Formats a symbol or string as a keyword-safe Python identifier.
+  (def- py-ident ((x any)) -> str
+    (let* ((raw (if (stringp x) x (str x)))
+           (id0 (py-ident-loop raw 0 (len raw) (strbuf-new (len raw))))
+           (id1 (if (or (fx= (len id0) 0) (and (fx>= (at id0 0) 48) (fx<= (at id0 0) 57)))
+                  (cat "v_" id0)
+                  id0)))
+      (if (py-kw-p id1) (cat id1 "_kw") id1)))
+
+  ;; Picks a collision-free Python identifier not yet present in used; returns #(name used2).
+  (def- alloc-py-name-loop ((base str) (n i64) (used (map str bool))) -> (vec any)
+    (let ((cand (cat base "_s" (str n))))
+      (if (has used cand)
+        (alloc-py-name-loop base (fx+ n 1) used)
+        (vec cand (put used cand t)))))
+
+  ;; Allocates a unique Python identifier for raw within used; returns #(name used2).
+  (def- alloc-py-name ((raw str) (used (map str bool))) -> (vec any)
+    (let ((base (py-ident raw)))
+      (if (has used base)
+        (alloc-py-name-loop base 1 used)
+        (vec base (put used base t)))))
+
+  ;; Looks up an Alien identifier in the active lexical rename environment env.
+  (def- lookup-var ((x any) (env (map str str))) -> str
+    (let ((raw (if (stringp x) x (str x))))
+      (if (has env raw) (get env raw) (py-ident raw))))
+
+  ;; Formats indentation of depth*4 ASCII spaces.
+  (def- indent-str ((depth i64)) -> str
+    (s/repeat "    " depth))
+
+  ;; Maps a Typed Alien-S type form into a readable Python 3.12 type annotation.
+  (def- als-type->py ((ty any)) -> str
+    (cond
+      ((symbolp ty)
+       (let ((nm (str ty)))
+         (cond
+           ((or (equal nm "i64") (equal nm "u64") (equal nm "i32") (equal nm "u32")
+                (equal nm "i16") (equal nm "u16") (equal nm "i8") (equal nm "u8")
+                (equal nm "usize") (equal nm "isize") (equal nm "int"))
+            "int")
+           ((or (equal nm "f64") (equal nm "f32")) "float")
+           ((equal nm "bool") "bool")
+           ((equal nm "void") "None")
+           (t (py-ident nm)))))
+      ((and (pairp ty) (eq (car ty) 'slice)) "memoryview")
+      ((and (pairp ty) (eq (car ty) 'ptr)) "memoryview")
+      (t "object")))
+
+  ;; Maps exact-semantics binary Typed Alien-S operators to Python infix operators, or "".
+  (def- binop-str ((op sym)) -> str
+    (cond
+      ((or (eq op '+) (eq op 'fx+) (eq op 'f64+) (eq op 'f32+)) "+")
+      ((or (eq op '-) (eq op 'fx-) (eq op 'f64-) (eq op 'f32-)) "-")
+      ((or (eq op '*) (eq op 'fx*) (eq op 'f64*) (eq op 'f32*)) "*")
+      ((or (eq op 'f64/) (eq op 'f32/)) "/")
+      ((or (eq op '<) (eq op 'fx<) (eq op 'f64<)) "<")
+      ((or (eq op '<=) (eq op 'fx<=) (eq op 'f64<=)) "<=")
+      ((or (eq op '>) (eq op 'fx>) (eq op 'f64>)) ">")
+      ((or (eq op '>=) (eq op 'fx>=) (eq op 'f64>=)) ">=")
+      ((or (eq op '=) (eq op 'fx=) (eq op 'f64=)) "==")
+      ((eq op '!=) "!=")
+      ((eq op 'bit-and) "&")
+      ((eq op 'bit-or) "|")
+      ((eq op 'bit-xor) "^")
+      ((eq op 'shl) "<<")
+      ((eq op 'ashr) ">>")
+      ((eq op 'and) "and")
+      ((eq op 'or) "or")
+      (t "")))
+
+  ;; Formats a Python string literal with standard escapes.
+  (def- py-str-lit-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((b (at s0 i)))
+        (py-str-lit-loop s0 (fx+ i 1) n
+          (cond
+            ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+            ((fx= b 34) (strbuf-push-str! sb "\\\""))
+            ((fx= b 10) (strbuf-push-str! sb "\\n"))
+            ((fx= b 9) (strbuf-push-str! sb "\\t"))
+            ((fx= b 13) (strbuf-push-str! sb "\\r"))
+            (t (strbuf-push-byte! sb b)))))))
+
+  ;; Formats a Python double-quoted string literal.
+  (def- py-str-lit ((s0 str)) -> str
+    (py-str-lit-loop s0 0 (len s0) (strbuf-push-byte! (strbuf-new (fx+ (len s0) 2)) 34)))
+
+  ;; Joins rendered expressions with separator sep under lexical environment env.
+  (def- join-exprs ((xs any) (sep str) (env (map str str)) (acc (list str))) -> str
+    (if (null xs)
+      (s/join-nonempty (reverse acc) sep)
+      (join-exprs (cdr xs) sep env (cons (render-expr (car xs) env) acc))))
+
+  ;; Joins binary/n-ary infix expressions with operator op under lexical environment env.
+  (def- join-infix ((op str) (xs any) (env (map str str)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "(" (s/join-nonempty (reverse acc) (cat " " op " ")) ")")
+      (join-infix op (cdr xs) env (cons (render-expr (car xs) env) acc))))
+
+  ;; Renders expression-position Typed Alien-S cond clauses without dropping non-else tests.
+  (def- render-cond-expr ((cs any) (env (map str str))) -> str
+    (if (not (pairp cs))
+      "None"
+      (let ((cl (car cs)))
+        (if (or (not (pairp cl)) (not (pairp (cdr cl))))
+          "None"
+          (let ((test (car cl)) (val (car (cdr cl))))
+            (if (or (eq test 't) (eq test 'else))
+              (render-expr val env)
+              (cat "(" (render-expr val env) " if " (render-expr test env)
+                   " else " (render-cond-expr (cdr cs) env) ")")))))))
+
+  ;; Renders one Typed Alien-S expression form into semantics-preserving Python expression syntax.
+  (def- render-expr ((e any) (env (map str str))) -> str
+    (cond
+      ((null e) "None")
+      ((eq e t) "True")
+      ((stringp e) (py-str-lit e))
+      ((numberp e) (str e))
+      ((symbolp e) (lookup-var e env))
+      ((not (pairp e)) (str e))
+      (t
+       (let ((hd (car e)) (args (cdr e)))
+         (cond
+           ((and (eq hd 'not) (pairp args))
+            (cat "(not " (render-expr (car args) env) ")"))
+           ((and (eq hd 'len) (pairp args))
+            (cat "len(" (render-expr (car args) env) ")"))
+           ((and (eq hd 'neg) (pairp args))
+            (cat "(-" (render-expr (car args) env) ")"))
+           ((and (or (eq hd '/) (eq hd 'fx/)) (pairp args) (pairp (cdr args)))
+            (cat "trunc_div(" (render-expr (car args) env) ", " (render-expr (car (cdr args)) env) ")"))
+           ((and (eq hd 'mod) (pairp args) (pairp (cdr args)))
+            (cat "trunc_rem(" (render-expr (car args) env) ", " (render-expr (car (cdr args)) env) ")"))
+           ((and (eq hd 'shr) (pairp args) (pairp (cdr args)))
+            (cat "u64_shr(" (render-expr (car args) env) ", " (render-expr (car (cdr args)) env) ")"))
+           ((and (or (eq hd 'u<) (eq hd 'u<=) (eq hd 'u>) (eq hd 'u>=)) (pairp args) (pairp (cdr args)))
+            (let ((op (cond ((eq hd 'u<) "<") ((eq hd 'u<=) "<=") ((eq hd 'u>) ">") (t ">="))))
+              (cat "(u64(" (render-expr (car args) env) ") " op " u64(" (render-expr (car (cdr args)) env) "))")))
+           ((and (eq hd 'call-leaf) (pairp args))
+            (let* ((fn-k (cat "@fn:" (str (car args))))
+                   (fn-n (if (has env fn-k) (get env fn-k) (lookup-var (car args) env))))
+              (cat fn-n "(" (join-exprs (cdr args) ", " env nil) ")")))
+           ((and (or (eq hd 'at) (eq hd 'load-f64) (eq hd 'load-f32) (eq hd 'load-u8)) (pairp args) (pairp (cdr args)))
+            (cat (render-expr (car args) env) "[" (render-expr (car (cdr args)) env) "]"))
+           ((and (eq hd 'if) (pairp args) (pairp (cdr args)))
+            (let ((el-s (if (pairp (cdr (cdr args))) (render-expr (car (cdr (cdr args))) env) "None")))
+              (cat "(" (render-expr (car (cdr args)) env) " if " (render-expr (car args) env)
+                   " else " el-s ")")))
+           ((eq hd 'cond)
+            (render-cond-expr args env))
+           ((and (eq hd 'int->f64) (pairp args))
+            (cat "float(" (render-expr (car args) env) ")"))
+           ((and (eq hd 'f64->i64) (pairp args))
+            (cat "int(" (render-expr (car args) env) ")"))
+           ((and (symbolp hd) (fx> (len (binop-str hd)) 0))
+            (let ((op (binop-str hd)))
+              (if (and (pairp args) (null (cdr args)) (equal op "-"))
+                (cat "(-" (render-expr (car args) env) ")")
+                (join-infix op args env nil))))
+           ((symbolp hd)
+            (let* ((fn-k (cat "@fn:" (str hd)))
+                   (fn-n (if (has env fn-k) (get env fn-k) (lookup-var hd env))))
+              (cat fn-n "(" (join-exprs args ", " env nil) ")")))
+           (t "None"))))))
+
+  ;; Emits sequential let* bindings with collision-free unique names; returns #(acc2 env2 used2).
+  (def- emit-let-bindings ((bs any) (depth i64) (env (map str str)) (used (map str bool))
+                           (acc (list str))) -> (vec any)
+    (if (not (pairp bs))
+      (vec acc env used)
+      (let* ((b (car bs))
+             (ind (indent-str depth)))
+        (if (or (not (pairp b)) (not (pairp (cdr b))))
+          (emit-let-bindings (cdr bs) depth env used acc)
+          (let* ((raw (str (car b)))
+                 (ar (alloc-py-name raw used))
+                 (py-nm (at ar 0))
+                 (used2 (at ar 1))
+                 (ln (if (pairp (cdr (cdr b)))
+                       (cat ind py-nm ": " (als-type->py (car (cdr b)))
+                            " = " (render-expr (car (cdr (cdr b))) env) "\n")
+                       (cat ind py-nm " = " (render-expr (car (cdr b)) env) "\n")))
+                 (env2 (put env raw py-nm)))
+            (emit-let-bindings (cdr bs) depth env2 used2 (cons ln acc)))))))
+
+  ;; Emits parallel let bindings evaluating all RHS expressions in outer-env; returns #(acc2 env2 used2).
+  (def- emit-let-parallel ((bs any) (depth i64) (outer-env (map str str)) (env (map str str))
+                           (used (map str bool)) (lhs (list str)) (rhs (list str)) (tys (list str))
+                           (acc (list str))) -> (vec any)
+    (if (not (pairp bs))
+      (let ((ind (indent-str depth)))
+        (cond
+          ((null lhs) (vec acc env used))
+          ((null (cdr lhs))
+           (let ((tstr (car tys)))
+             (vec (cons (if (fx> (len tstr) 0)
+                          (cat ind (car lhs) ": " tstr " = " (car rhs) "\n")
+                          (cat ind (car lhs) " = " (car rhs) "\n"))
+                        acc)
+                  env used)))
+          (t
+           (vec (cons (cat ind (s/join-nonempty (reverse lhs) ", ")
+                           " = (" (s/join-nonempty (reverse rhs) ", ") ")\n")
+                      acc)
+                env used))))
+      (let ((b (car bs)))
+        (if (or (not (pairp b)) (not (pairp (cdr b))))
+          (emit-let-parallel (cdr bs) depth outer-env env used lhs rhs tys acc)
+          (let* ((raw (str (car b)))
+                 (ar (alloc-py-name raw used))
+                 (py-nm (at ar 0))
+                 (used2 (at ar 1))
+                 (has-ty (pairp (cdr (cdr b))))
+                 (ty-s (if has-ty (als-type->py (car (cdr b))) ""))
+                 (val-s (render-expr (if has-ty (car (cdr (cdr b))) (car (cdr b))) outer-env)))
+            (emit-let-parallel (cdr bs) depth outer-env (put env raw py-nm) used2
+              (cons py-nm lhs) (cons val-s rhs) (cons ty-s tys) acc))))))
+
+  ;; Emits Typed Alien-S cond clauses as valid Python if/elif/else chains (else-only -> if True).
+  (def- emit-cond-clauses ((cs any) (depth i64) (first bool) (env (map str str))
+                           (used (map str bool)) (acc (list str))) -> (vec any)
+    (if (not (pairp cs))
+      (vec acc env used)
+      (let ((cl (car cs)) (ind (indent-str depth)))
+        (if (not (pairp cl))
+          (emit-cond-clauses (cdr cs) depth nil env used acc)
+          (let* ((test (car cl))
+                 (body (cdr cl))
+                 (is-else (or (eq test 't) (eq test 'else)))
+                 (hdr (cond
+                        ((and first is-else) (cat ind "if True:\n"))
+                        (is-else (cat ind "else:\n"))
+                        (first (cat ind "if " (render-expr test env) ":\n"))
+                        (t (cat ind "elif " (render-expr test env) ":\n"))))
+                 (a1 (cons hdr acc))
+                 (r2 (if (null body)
+                       (vec (cons (cat (indent-str (fx+ depth 1)) "pass\n") a1) env used)
+                       (emit-stmts body (fx+ depth 1) env used a1))))
+            (emit-cond-clauses (cdr cs) depth nil env (at r2 2) (at r2 0)))))))
+
+  ;; Emits a list of Typed Alien-S statements threading env and used; returns #(acc2 env2 used2).
+  (def- emit-stmts ((xs any) (depth i64) (env (map str str)) (used (map str bool))
+                    (acc (list str))) -> (vec any)
+    (if (not (pairp xs))
+      (vec acc env used)
+      (let ((r1 (emit-stmt (car xs) depth env used acc)))
+        (emit-stmts (cdr xs) depth (at r1 1) (at r1 2) (at r1 0)))))
+
+  ;; Emits one Typed Alien-S statement form at indentation depth; returns #(acc2 env2 used2).
+  (def- emit-stmt ((st any) (depth i64) (env (map str str)) (used (map str bool))
+                   (acc (list str))) -> (vec any)
+    (let ((ind (indent-str depth)))
+      (if (not (pairp st))
+        (vec (cons (cat ind (render-expr st env) "\n") acc) env used)
+        (let ((hd (car st)) (args (cdr st)))
+          (cond
+            ((eq hd 'let*)
+             (if (pairp args)
+               (let* ((br (emit-let-bindings (car args) depth env used acc))
+                      (sr (emit-stmts (cdr args) depth (at br 1) (at br 2) (at br 0))))
+                 (vec (at sr 0) env (at sr 2)))
+               (vec acc env used)))
+            ((eq hd 'let)
+             (if (pairp args)
+               (let* ((br (emit-let-parallel (car args) depth env env used nil nil nil acc))
+                      (sr (emit-stmts (cdr args) depth (at br 1) (at br 2) (at br 0))))
+                 (vec (at sr 0) env (at sr 2)))
+               (vec acc env used)))
+            ((eq hd 'progn)
+             (let ((sr (emit-stmts args depth env used acc)))
+               (vec (at sr 0) env (at sr 2))))
+            ((eq hd 'while)
+             (if (pairp args)
+               (let* ((a1 (cons (cat ind "while " (render-expr (car args) env) ":\n") acc))
+                      (body (cdr args)))
+                 (if (null body)
+                   (vec (cons (cat (indent-str (fx+ depth 1)) "pass\n") a1) env used)
+                   (let ((sr (emit-stmts body (fx+ depth 1) env used a1)))
+                     (vec (at sr 0) env (at sr 2)))))
+               (vec acc env used)))
+            ((eq hd 'if)
+             (if (and (pairp args) (pairp (cdr args)))
+               (let* ((a1 (cons (cat ind "if " (render-expr (car args) env) ":\n") acc))
+                      (r2 (emit-stmt (car (cdr args)) (fx+ depth 1) env used a1))
+                      (el (cdr (cdr args))))
+                 (if (pairp el)
+                   (let ((r3 (emit-stmt (car el) (fx+ depth 1) env (at r2 2) (cons (cat ind "else:\n") (at r2 0)))))
+                     (vec (at r3 0) env (at r3 2)))
+                   (vec (at r2 0) env (at r2 2))))
+               (vec acc env used)))
+            ((and (eq hd 'set!) (pairp args) (pairp (cdr args)))
+             (vec (cons (cat ind (lookup-var (car args) env) " = " (render-expr (car (cdr args)) env) "\n") acc) env used))
+            ((and (eq hd 'local-buf) (pairp args) (pairp (cdr args)))
+             (let* ((raw (str (car args)))
+                    (ar (alloc-py-name raw used))
+                    (pyn (at ar 0)))
+               (vec (cons (cat ind pyn ": bytearray = bytearray("
+                               (render-expr (car (cdr args)) env) ")\n")
+                          acc)
+                    (put env raw pyn)
+                    (at ar 1))))
+            ((eq hd 'cond)
+             (emit-cond-clauses args depth t env used acc))
+            ((and (or (eq hd 'put!) (eq hd 'put-f64!) (eq hd 'put-f32!) (eq hd 'put-u8!))
+                  (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+             (vec (cons (cat ind (render-expr (car args) env) "[" (render-expr (car (cdr args)) env) "] = "
+                             (render-expr (car (cdr (cdr args))) env) "\n")
+                        acc)
+                  env used))
+            ((eq hd 'return)
+             (if (pairp args)
+               (vec (cons (cat ind "return " (render-expr (car args) env) "\n") acc) env used)
+               (vec (cons (cat ind "return\n") acc) env used)))
+            ((eq hd 'break) (vec (cons (cat ind "break\n") acc) env used))
+            ((eq hd 'continue) (vec (cons (cat ind "continue\n") acc) env used))
+            (t (vec (cons (cat ind (render-expr st env) "\n") acc) env used)))))))
+
+  ;; Formats Typed Alien-S function parameters with collision-free names; returns #(sig env used).
+  (def- fmt-als-params ((ps any) (env (map str str)) (used (map str bool)) (acc (list str))) -> (vec any)
+    (if (not (pairp ps))
+      (vec (s/join-nonempty (reverse acc) ", ") env used)
+      (let ((p (car ps)))
+        (if (and (pairp p) (pairp (cdr p)))
+          (let* ((raw (str (car p)))
+                 (ar (alloc-py-name raw used))
+                 (pyn (at ar 0)))
+            (fmt-als-params (cdr ps) (put env raw pyn) (at ar 1)
+              (cons (cat pyn ": " (als-type->py (car (cdr p)))) acc)))
+          (let* ((raw (str p))
+                 (ar (alloc-py-name raw used))
+                 (pyn (at ar 0)))
+            (fmt-als-params (cdr ps) (put env raw pyn) (at ar 1) (cons pyn acc)))))))
+
+  ;; Pre-allocates collision-free top-level function and constant names across forms; returns #(top-env top-used).
+  (def- collect-top-names ((forms any) (env (map str str)) (used (map str bool))) -> (vec any)
+    (if (not (pairp forms))
+      (vec env used)
+      (let ((f (car forms)))
+        (if (and (pairp f) (pairp (cdr f))
+                 (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'const-bytes)))
+          (let* ((raw (str (car (cdr f))))
+                 (ar (alloc-py-name raw used))
+                 (pyn (at ar 0))
+                 (env1 (put env raw pyn))
+                 (env2 (if (or (eq (car f) 'def) (eq (car f) 'def-))
+                         (put env1 (cat "@fn:" raw) pyn)
+                         env1)))
+            (collect-top-names (cdr forms) env2 (at ar 1)))
+          (collect-top-names (cdr forms) env used)))))
+
+  ;; Renders one top-level Typed Alien-S form into Python lines without allowing locals to shadow top-level defs.
+  (def- emit-als-form ((form any) (top-env (map str str)) (top-used (map str bool)) (acc (list str))) -> (list str)
+    (if (not (pairp form))
+      acc
+      (let ((hd (car form)) (rest (cdr form)))
+        (cond
+          ((or (eq hd 'def) (eq hd 'def-))
+           (if (and (pairp rest) (pairp (cdr rest)))
+             (let* ((nm (lookup-var (car rest) top-env))
+                    (pr (fmt-als-params (car (cdr rest)) top-env top-used nil))
+                    (ps (at pr 0))
+                    (env (at pr 1))
+                    (used (at pr 2))
+                    (after-ps (cdr (cdr rest)))
+                    (has-arrow (and (pairp after-ps) (eq (car after-ps) '->) (pairp (cdr after-ps))))
+                    (ret-s (if has-arrow (als-type->py (car (cdr after-ps))) "int"))
+                    (body (if has-arrow (cdr (cdr after-ps)) after-ps))
+                    (vis-c (if (eq hd 'def-) "# private helper\n" ""))
+                    (a1 (cons (cat vis-c "def " nm "(" ps ") -> " ret-s ":\n") acc))
+                    (a2 (if (null body)
+                          (cons "    pass\n" a1)
+                          (at (emit-stmts body 1 env used a1) 0))))
+               (cons "\n" a2))
+             acc))
+          ((eq hd 'const-bytes)
+           (if (and (pairp rest) (pairp (cdr rest)))
+             (cons (cat (lookup-var (car rest) top-env) ": bytes = bytes([" (join-exprs (cdr rest) ", " top-env nil) "])\n\n") acc)
+             acc))
+          (t (cons (cat "# unsupported top-level Alien-S form: " (str hd) "\n\n") acc))))))
+
+  ;; Walks top-level forms from parse-lisp emitting Python declarations into reversed acc.
+  (def- emit-als-forms ((forms any) (top-env (map str str)) (top-used (map str bool)) (acc (list str))) -> (list str)
+    (if (not (pairp forms))
+      acc
+      (emit-als-forms (cdr forms) top-env top-used (emit-als-form (car forms) top-env top-used acc))))
+
+  ;; Builds the initial reserved-name set for renderer runtime helpers and Python builtins used in output.
+  (def- reserved-helper-used () -> (map str bool)
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+      "trunc_div" t) "trunc_rem" t) "u64" t) "u64_shr" t)
+      "load_u64" t) "load_u32" t) "load_u16" t)
+      "put_u64_mut" t) "put_u32_mut" t)
+      "len" t) "float" t) "int" t) "bytes" t) "bytearray" t) "range" t) "abs" t))
+
+  ;; Builds initial top-level function namespace entries for built-in Alien-S memory helpers.
+  (def- reserved-helper-env () -> (map str str)
+    (put (put (put (put (put (make-map)
+      "@fn:load-u64" "load_u64")
+      "@fn:load-u32" "load_u32")
+      "@fn:load-u16" "load_u16")
+      "@fn:put-u64!" "put_u64_mut")
+      "@fn:put-u32!" "put_u32_mut"))
+
+  ;; Counts top-level def/def- forms for the Python view header banner.
+  (def- count-defs ((forms any) (acc i64)) -> i64
+    (if (not (pairp forms))
+      acc
+      (let ((f (car forms)))
+        (count-defs (cdr forms)
+          (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-))) (fx+ acc 1) acc)))))
+
+  ;; Renders Typed Alien-S (.als) source code into a readable, semantics-preserving Python review view.
+  (def render-als-to-py ((src str)) -> (vec any) !try
+    (let ((pr (xa-try (lambda () (parse-lisp src)))))
+      (if (not (eq (at pr 0) 'ok))
+        (vec nil "" "failed to parse .als source")
+        (let* ((forms (at pr 1))
+               (nfn (count-defs forms 0))
+               (tn (collect-top-names forms (reserved-helper-env) (reserved-helper-used)))
+               (hdr (cat "# [Alien-S Python review view | " (str nfn)
+                         " fns | read-only view; edit the .als source]\n"
+                         "# Note: integer arithmetic in Alien-S is fixed-width 64-bit.\n"
+                         "from __future__ import annotations\n\n"
+                         "def trunc_div(a: int, b: int) -> int:\n"
+                         "    if a == -(1 << 63) and b == -1: return -(1 << 63)\n"
+                         "    q = abs(a) // abs(b)\n"
+                         "    return -q if (a < 0) ^ (b < 0) else q\n"
+                         "def trunc_rem(a: int, b: int) -> int:\n"
+                         "    if a == -(1 << 63) and b == -1: return 0\n"
+                         "    return a - trunc_div(a, b) * b\n"
+                         "def u64(x: int) -> int: return x & 0xFFFFFFFFFFFFFFFF\n"
+                         "def u64_shr(x: int, n: int) -> int: return (x & 0xFFFFFFFFFFFFFFFF) >> (n & 63)\n"
+                         "def load_u64(buf: memoryview, off: int) -> int: ...\n"
+                         "def load_u32(buf: memoryview, off: int) -> int: ...\n"
+                         "def load_u16(buf: memoryview, off: int) -> int: ...\n"
+                         "def put_u64_mut(buf: memoryview, off: int, val: int) -> None: ...\n"
+                         "def put_u32_mut(buf: memoryview, off: int, val: int) -> None: ...\n\n")))
+          (vec t (concat-rev (emit-als-forms forms (at tn 0) (at tn 1) (list hdr))) "")))))
+
+  ;; Maps target names to alien-render --lang flags.
+  (def- target->render-lang ((target str)) -> str
+    (cond
+      ((or (equal target "python") (equal target "py")) "py")
+      (t target)))
+
+  ;; Renders an .aln (via alien-render --lang <target>) or .als (Python review view) file.
+  (def render-file-for-target ((path str) (target str) (alien-render-bin str)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (not (sh/file-p path))
+      (vec nil "" (cat "source file not found: " path))
+      (let ((rlang (target->render-lang target)))
+        (if (and (s/ends-with path ".als") (equal rlang "py"))
+          (render-als-to-py (sh/read-file-or path ""))
+          (let ((r (sh/exec-cmd (list alien-render-bin "--file" path "--lang" rlang) "")))
+            (if (fx= (at r 0) 0)
+              (vec t (at r 1) "")
+              (vec nil "" (cat "alien-render failed: " (at r 2)))))))))
+
+  ;; Formats a readability review report comparing optional original host source and rendered Alien.
+  (def build-review-report ((alien-path str) (target str) (rendered-src str)
+                            (orig-path str) (orig-src str)) -> str
+    (let* ((a1 (list (cat "=== Alien Readability Review (target=" target ") ===\n"
+                          "Canonical Alien source: " alien-path "\n"
+                          "Note: Rendered view below is read-only for code review.\n\n")))
+           (a2 (if (fx> (len orig-src) 0)
+                 (cons (cat "--- Original " target " (" orig-path ") ---\n" orig-src "\n\n") a1)
+                 a1)))
+      (concat-rev
+        (cons (cat "--- Migrated Alien Rendered as " target " ---\n" rendered-src "\n") a2)))))

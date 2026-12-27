@@ -1,0 +1,559 @@
+;;; src/am_py_bridge.aln -- Python target: CPython C-API bridge, wrapper, and .pyi stub generator.
+;;; Emits METH_FASTCALL CPython extensions with strict Py_buffer format/alignment checks and ABI verification.
+(module am_py_bridge
+  (export emit-c-bridge emit-py-wrapper emit-pyi-stub)
+  (import str :as s)
+  (import am_spec :as sp)
+
+  ;; Appends a forward list of string fragments into one !strbuf in O(N).
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Concatenates a reversed list of string fragments in O(N).
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 256)))
+
+  ;; Escapes backslash, quote, and newline inside a C/Python string literal in O(N).
+  (def- c-escape-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (c-escape-loop s0 (fx+ i 1) n
+          (cond
+            ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+            ((fx= b 34) (strbuf-push-str! sb "\\\""))
+            ((fx= b 10) (strbuf-push-str! sb "\\n"))
+            ((fx= b 13) (strbuf-push-str! sb "\\r"))
+            (t (strbuf-push-byte! sb b)))))))
+
+  ;; Returns an escaped string body for s0 (without outer quotes).
+  (def- c-escape ((s0 str)) -> str
+    (c-escape-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  ;; True when parameter type ty acquires a CPython Py_buffer view.
+  (def- buf-param-p ((ty str)) -> bool
+    (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f64-slice") (equal ty "mut-f64-slice")
+        (equal ty "i64-slice") (equal ty "mut-i64-slice")))
+
+  ;; Emits C helper functions that validate Py_buffer format, contiguity, and alignment.
+  (def- emit-buf-helpers () -> str
+    (cat
+      "static int _am_is_native_prefix(const char *fmt, char *code) {\n"
+      "    if (!fmt || !fmt[0]) return 0;\n"
+      "    if (fmt[1] == '\\0') { *code = fmt[0]; return 1; }\n"
+      "    if (fmt[2] == '\\0' && (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<')) { *code = fmt[1]; return 1; }\n"
+      "    return 0;\n"
+      "}\n"
+      "static int _am_chk_bytes_buf(const Py_buffer *v, const char *pnm) {\n"
+      "    if (!PyBuffer_IsContiguous(v, 'C') || v->ndim != 1 || v->itemsize != 1) {\n"
+      "        PyErr_Format(PyExc_ValueError, \"expected 1D C-contiguous byte buffer for '%s'\", pnm);\n"
+      "        return 0;\n"
+      "    }\n"
+      "    if (v->format) {\n"
+      "        char code = 0;\n"
+      "        if (!_am_is_native_prefix(v->format, &code) || (code != 'B' && code != 'b' && code != 'c')) {\n"
+      "            PyErr_Format(PyExc_ValueError, \"expected byte buffer format (B/b/c) for '%s', got '%s'\", pnm, v->format);\n"
+      "            return 0;\n"
+      "        }\n"
+      "    }\n"
+      "    return 1;\n"
+      "}\n"
+      "static int _am_chk_f64_buf(const Py_buffer *v, const char *pnm) {\n"
+      "    char code = 0;\n"
+      "    if (!PyBuffer_IsContiguous(v, 'C') || v->ndim != 1 || v->itemsize != (Py_ssize_t)sizeof(double)\n"
+      "        || (v->len % (Py_ssize_t)sizeof(double)) != 0 || !_am_is_native_prefix(v->format, &code) || code != 'd'\n"
+      "        || (v->len > 0 && ((uintptr_t)v->buf % _Alignof(double)) != 0)) {\n"
+      "        PyErr_Format(PyExc_ValueError, \"expected aligned 1D C-contiguous native float64 buffer for '%s'\", pnm);\n"
+      "        return 0;\n"
+      "    }\n"
+      "    return 1;\n"
+      "}\n"
+      "static int _am_chk_i64_buf(const Py_buffer *v, const char *pnm) {\n"
+      "    char code = 0;\n"
+      "    int ok_code = _am_is_native_prefix(v->format, &code) && (code == 'q' || (sizeof(long) == 8 && code == 'l'));\n"
+      "    if (!PyBuffer_IsContiguous(v, 'C') || v->ndim != 1 || v->itemsize != (Py_ssize_t)sizeof(int64_t)\n"
+      "        || (v->len % (Py_ssize_t)sizeof(int64_t)) != 0 || !ok_code\n"
+      "        || (v->len > 0 && ((uintptr_t)v->buf % _Alignof(int64_t)) != 0)) {\n"
+      "        PyErr_Format(PyExc_ValueError, \"expected aligned 1D C-contiguous native int64 buffer for '%s'\", pnm);\n"
+      "        return 0;\n"
+      "    }\n"
+      "    return 1;\n"
+      "}\n\n"))
+
+  ;; Maps a manifest parameter type to its exact Alien C-ABI parameter type string(s).
+  (def- param-c-abi-ty ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int")) "int64_t")
+      ((equal ty "u64") "uint64_t")
+      ((equal ty "f64") "double")
+      ((equal ty "bool") "bool")
+      ((or (equal ty "bytes") (equal ty "str")) "const uint8_t *, size_t")
+      ((equal ty "mut-bytes") "uint8_t *, size_t")
+      ((equal ty "f64-slice") "const double *, size_t")
+      ((equal ty "mut-f64-slice") "double *, size_t")
+      ((equal ty "i64-slice") "const int64_t *, size_t")
+      ((equal ty "mut-i64-slice") "int64_t *, size_t")
+      (t "int64_t")))
+
+  ;; Formats the C function-pointer parameter type list for ABI cross-checking.
+  (def- format-c-sig-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
+    (if (null ps)
+      (if (null acc) "void" (s/join-nonempty (reverse acc) ", "))
+      (format-c-sig-params (cdr ps) (cons (param-c-abi-ty (sp/paramspec-ty (car ps))) acc))))
+
+  ;; Maps a manifest return type to its exact Alien C-ABI return type string.
+  (def- ret-c-abi-ty ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "int64_t")
+      ((equal ty "u64") "uint64_t")
+      ((equal ty "f64") "double")
+      ((equal ty "bool") "bool")
+      ((equal ty "void") "void")
+      (t "int64_t")))
+
+  ;; Emits a compile-time function-pointer type check matching the generated Alien .h prototype.
+  (def- emit-sig-check ((f sp/FnSpec)) -> str
+    (let* ((cnm (sp/fnspec-c-name f))
+           (rty (ret-c-abi-ty (sp/fnspec-ret f)))
+           (pty (format-c-sig-params (sp/fnspec-params f) nil)))
+      (cat "    { " rty " (*const _am_sigchk)(" pty ") = &" cnm "; (void)_am_sigchk; }\n")))
+
+  ;; Emits C local variable declarations for all parameters in ps into reversed acc.
+  (def- emit-param-decls ((ps (list sp/ParamSpec)) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (let* ((p (car ps))
+             (nm (sp/paramspec-name p))
+             (ty (sp/paramspec-ty p))
+             (decl (cond
+                     ((or (equal ty "i64") (equal ty "int"))
+                      (cat "    int64_t a_" nm " = 0;\n"))
+                     ((equal ty "u64")
+                      (cat "    uint64_t a_" nm " = 0;\n"))
+                     ((equal ty "f64")
+                      (cat "    double a_" nm " = 0.0;\n"))
+                     ((equal ty "bool")
+                      (cat "    bool a_" nm " = false;\n"))
+                     ((equal ty "str")
+                      (cat "    const uint8_t *a_" nm "_ptr = NULL;\n"
+                           "    size_t a_" nm "_len = 0;\n"))
+                     ((buf-param-p ty)
+                      (cat "    Py_buffer v_" nm " = {0};\n"
+                           "    int has_" nm " = 0;\n"))
+                     (t ""))))
+        (emit-param-decls (cdr ps) (cons decl acc)))))
+
+  ;; Emits C parameter extraction code for parameter index idx.
+  (def- emit-one-param-parse ((p sp/ParamSpec) (idx i64) (mode str)) -> str
+    (let* ((nm (sp/paramspec-name p))
+           (ty (sp/paramspec-ty p))
+           (arg (cat "args[" (str idx) "]")))
+      (cond
+        ((or (equal ty "i64") (equal ty "int"))
+         (let ((base (cat "    {\n"
+                          "        long long tmp = PyLong_AsLongLong(" arg ");\n"
+                          "        if (tmp == -1 && PyErr_Occurred()) goto cleanup;\n"
+                          "        a_" nm " = (int64_t)tmp;\n"
+                          "    }\n")))
+           (if (and (equal ty "i64") (equal mode "alien-lib"))
+             (cat base
+                  "    if (a_" nm " < -(1LL << 60) || a_" nm " >= (1LL << 60)) {\n"
+                  "        PyErr_SetString(PyExc_OverflowError, \"i64 parameter exceeds 61-bit Alien fixnum range\");\n"
+                  "        goto cleanup;\n"
+                  "    }\n")
+             base)))
+        ((equal ty "u64")
+         (cat "    {\n"
+              "        unsigned long long tmp = PyLong_AsUnsignedLongLong(" arg ");\n"
+              "        if (tmp == (unsigned long long)-1 && PyErr_Occurred()) goto cleanup;\n"
+              "        a_" nm " = (uint64_t)tmp;\n"
+              "    }\n"))
+        ((equal ty "f64")
+         (cat "    a_" nm " = PyFloat_AsDouble(" arg ");\n"
+              "    if (a_" nm " == -1.0 && PyErr_Occurred()) goto cleanup;\n"))
+        ((equal ty "bool")
+         (cat "    {\n"
+              "        int tmp = PyObject_IsTrue(" arg ");\n"
+              "        if (tmp < 0) goto cleanup;\n"
+              "        a_" nm " = (tmp != 0);\n"
+              "    }\n"))
+        ((equal ty "str")
+         (cat "    if (!PyUnicode_Check(" arg ")) {\n"
+              "        PyErr_SetString(PyExc_TypeError, \"expected str for parameter '" nm "'\");\n"
+              "        goto cleanup;\n"
+              "    }\n"
+              "    if (PyUnicode_IS_ASCII(" arg ")) {\n"
+              "        a_" nm "_ptr = (const uint8_t *)PyUnicode_1BYTE_DATA(" arg ");\n"
+              "        a_" nm "_len = (size_t)PyUnicode_GET_LENGTH(" arg ");\n"
+              "    } else {\n"
+              "        Py_ssize_t slen = 0;\n"
+              "        const char *u8 = PyUnicode_AsUTF8AndSize(" arg ", &slen);\n"
+              "        if (!u8) goto cleanup;\n"
+              "        a_" nm "_ptr = (const uint8_t *)u8;\n"
+              "        a_" nm "_len = (size_t)slen;\n"
+              "    }\n"))
+        ((or (equal ty "bytes") (equal ty "mut-bytes"))
+         (let ((bflags (if (equal ty "mut-bytes")
+                         "PyBUF_WRITABLE | PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT"
+                         "PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT")))
+           (cat "    if (PyObject_GetBuffer(" arg ", &v_" nm ", " bflags ") < 0) goto cleanup;\n"
+                "    has_" nm " = 1;\n"
+                "    if (!_am_chk_bytes_buf(&v_" nm ", \"" nm "\")) goto cleanup;\n")))
+        ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
+         (let ((bflags (if (equal ty "mut-f64-slice")
+                         "PyBUF_WRITABLE | PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT"
+                         "PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT")))
+           (cat "    if (PyObject_GetBuffer(" arg ", &v_" nm ", " bflags ") < 0) goto cleanup;\n"
+                "    has_" nm " = 1;\n"
+                "    if (!_am_chk_f64_buf(&v_" nm ", \"" nm "\")) goto cleanup;\n")))
+        ((or (equal ty "i64-slice") (equal ty "mut-i64-slice"))
+         (let ((bflags (if (equal ty "mut-i64-slice")
+                         "PyBUF_WRITABLE | PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT"
+                         "PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT")))
+           (cat "    if (PyObject_GetBuffer(" arg ", &v_" nm ", " bflags ") < 0) goto cleanup;\n"
+                "    has_" nm " = 1;\n"
+                "    if (!_am_chk_i64_buf(&v_" nm ", \"" nm "\")) goto cleanup;\n")))
+        (t ""))))
+
+  ;; Emits C parameter parsing for every parameter in ps into reversed acc.
+  (def- emit-params-parse ((ps (list sp/ParamSpec)) (idx i64) (mode str) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (emit-params-parse (cdr ps) (fx+ idx 1) mode
+        (cons (emit-one-param-parse (car ps) idx mode) acc))))
+
+  ;; Builds a C condition verifying every buffer arg is genuinely immutable (PyBytes_CheckExact) before releasing GIL.
+  (def- emit-immutable-cond ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
+    (if (null ps)
+      (if (null acc) "1" (s/join-nonempty (reverse acc) " && "))
+      (let* ((p (car ps)) (ty (sp/paramspec-ty p)))
+        (emit-immutable-cond (cdr ps) (fx+ idx 1)
+          (cond
+            ((equal ty "bytes") (cons (cat "PyBytes_CheckExact(args[" (str idx) "])") acc))
+            ((buf-param-p ty) (cons "0" acc))
+            (t acc))))))
+
+  ;; Formats the C call arguments passed to the Alien C-ABI symbol.
+  (def- format-c-call-args ((ps (list sp/ParamSpec)) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let* ((p (car ps))
+             (nm (sp/paramspec-name p))
+             (ty (sp/paramspec-ty p))
+             (frag (cond
+                     ((equal ty "bytes")
+                      (cat "(const uint8_t *)v_" nm ".buf, (size_t)v_" nm ".len"))
+                     ((equal ty "mut-bytes")
+                      (cat "(uint8_t *)v_" nm ".buf, (size_t)v_" nm ".len"))
+                     ((equal ty "str")
+                      (cat "a_" nm "_ptr, a_" nm "_len"))
+                     ((equal ty "f64-slice")
+                      (cat "(const double *)v_" nm ".buf, (size_t)(v_" nm ".len / (Py_ssize_t)sizeof(double))"))
+                     ((equal ty "mut-f64-slice")
+                      (cat "(double *)v_" nm ".buf, (size_t)(v_" nm ".len / (Py_ssize_t)sizeof(double))"))
+                     ((equal ty "i64-slice")
+                      (cat "(const int64_t *)v_" nm ".buf, (size_t)(v_" nm ".len / (Py_ssize_t)sizeof(int64_t))"))
+                     ((equal ty "mut-i64-slice")
+                      (cat "(int64_t *)v_" nm ".buf, (size_t)(v_" nm ".len / (Py_ssize_t)sizeof(int64_t))"))
+                     (t (cat "a_" nm)))))
+        (format-c-call-args (cdr ps) (cons frag acc)))))
+
+  ;; Emits LIFO PyBuffer_Release cleanup statements for all buffer params in ps.
+  (def- emit-buf-releases ((ps (list sp/ParamSpec)) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (let* ((p (car ps)) (nm (sp/paramspec-name p)) (ty (sp/paramspec-ty p)))
+        (emit-buf-releases (cdr ps)
+          (if (buf-param-p ty)
+            (cons (cat "    if (has_" nm ") PyBuffer_Release(&v_" nm ");\n") acc)
+            acc)))))
+
+  ;; Emits the C-ABI call, safe optional GIL release (readonly buffers only), and return-value boxing.
+  (def- emit-call-and-return ((f sp/FnSpec) (mode str) (pfx str)) -> str
+    (let* ((cnm (sp/fnspec-c-name f))
+           (ps (sp/fnspec-params f))
+           (ret (sp/fnspec-ret f))
+           (gil (sp/fnspec-gil-release f))
+           (exc (sp/fnspec-err-exc f))
+           (cargs (format-c-call-args ps nil))
+           (call-expr (cat cnm "(" cargs ")"))
+           (decl-r (cond
+                     ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64"))
+                      "    int64_t res = 0;\n")
+                     ((equal ret "u64") "    uint64_t res = 0;\n")
+                     ((equal ret "f64") "    double res = 0.0;\n")
+                     ((equal ret "bool") "    bool res = false;\n")
+                     (t "")))
+           (assign-call (if (equal ret "void")
+                          (cat "    " call-expr ";\n")
+                          (cat "    res = " call-expr ";\n")))
+           (call-block (if gil
+                         (let ((imm (emit-immutable-cond ps 0 nil)))
+                           (if (equal imm "0")
+                             assign-call
+                             (cat "    if (" imm ") {\n"
+                                  "        Py_BEGIN_ALLOW_THREADS\n"
+                                  "    " assign-call
+                                  "        Py_END_ALLOW_THREADS\n"
+                                  "    } else {\n"
+                                  "    " assign-call
+                                  "    }\n")))
+                         assign-call))
+           (err-chk (if (equal mode "alien-lib")
+                      (cat "    {\n"
+                           "        const char *aln_err = " pfx "alien_last_error();\n"
+                           "        if (aln_err && aln_err[0] != '\\0') {\n"
+                           "            PyErr_SetString(PyExc_RuntimeError, aln_err);\n"
+                           "            goto cleanup;\n"
+                           "        }\n"
+                           "    }\n")
+                      ""))
+           (box-ret (cond
+                      ((or (equal ret "i64") (equal ret "int"))
+                       "    out = PyLong_FromLongLong((long long)res);\n")
+                      ((equal ret "err-i64")
+                       (let ((pyexc (if (fx> (len exc) 0) (cat "PyExc_" exc) "PyExc_ValueError")))
+                         (cat "    if (res < 0) {\n"
+                              "        PyErr_Format(" pyexc ", \"" cnm " failed with error code %lld\", (long long)res);\n"
+                              "        goto cleanup;\n"
+                              "    }\n"
+                              "    out = PyLong_FromLongLong((long long)res);\n")))
+                      ((equal ret "u64")
+                       "    out = PyLong_FromUnsignedLongLong((unsigned long long)res);\n")
+                      ((equal ret "f64")
+                       "    out = PyFloat_FromDouble(res);\n")
+                      ((equal ret "bool")
+                       "    out = PyBool_FromLong(res ? 1 : 0);\n")
+                      (t
+                       "    Py_INCREF(Py_None);\n    out = Py_None;\n"))))
+      (cat (emit-sig-check f) decl-r call-block err-chk box-ret)))
+
+  ;; Emits one METH_FASTCALL C wrapper function for FnSpec f into reversed acc.
+  (def- emit-one-c-fn ((f sp/FnSpec) (mode str) (pfx str) (acc (list str))) -> (list str)
+    (let ((pnm (sp/fnspec-host-name f))
+          (cust (sp/fnspec-custom-c f)))
+      (if (fx> (len cust) 0)
+        (cons (cat "/* Custom CPython bridge entrypoint for " pnm " provided via c-extra. */\n\n") acc)
+        (let* ((ps (sp/fnspec-params f))
+               (nargs (len ps))
+               (a1 (cons (cat "static PyObject *py_" pnm "(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {\n"
+                              "    (void)self;\n"
+                              "    PyObject *out = NULL;\n")
+                         acc))
+               (a2 (emit-param-decls ps a1))
+               (a3 (cons (cat "    if (nargs != " (str nargs) ") {\n"
+                              "        PyErr_Format(PyExc_TypeError, \"" pnm "() takes exactly " (str nargs) " argument(s) (%zd given)\", nargs);\n"
+                              "        return NULL;\n"
+                              "    }\n")
+                         a2))
+               (a4 (emit-params-parse ps 0 mode a3))
+               (a5 (cons (emit-call-and-return f mode pfx) a4))
+               (a6 (cons "cleanup:\n" a5))
+               (a7 (emit-buf-releases (reverse ps) a6)))
+          (cons "    return out;\n}\n\n" a7)))))
+
+  ;; Emits all METH_FASTCALL C wrapper functions for exports fs into reversed acc.
+  (def- emit-all-c-fns ((fs (list sp/FnSpec)) (mode str) (pfx str) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (emit-all-c-fns (cdr fs) mode pfx (emit-one-c-fn (car fs) mode pfx acc))))
+
+  ;; Emits PyMethodDef table entries for exports fs into reversed acc.
+  (def- emit-method-defs ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (pnm (sp/fnspec-host-name f))
+             (cust (sp/fnspec-custom-c f))
+             (cfn (if (fx> (len cust) 0) cust (cat "py_" pnm)))
+             (doc (if (fx> (len (sp/fnspec-doc f)) 0)
+                    (cat "\"" (c-escape (sp/fnspec-doc f)) "\"")
+                    "NULL")))
+        (emit-method-defs (cdr fs)
+          (cons (cat "    {\"" pnm "\", (PyCFunction)(void (*)(void))" cfn ", METH_FASTCALL, " doc "},\n") acc)))))
+
+  ;; Emits compile-time METH_FASTCALL prototype checks for custom-c entrypoints inside PyInit.
+  (def- emit-custom-c-checks ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (pnm (sp/fnspec-host-name f))
+             (cust (sp/fnspec-custom-c f)))
+        (emit-custom-c-checks (cdr fs)
+          (if (fx> (len cust) 0)
+            (cons (cat "    { PyObject *(*_am_custom_chk_" pnm ")(PyObject *, PyObject *const *, Py_ssize_t) = "
+                       cust "; (void)_am_custom_chk_" pnm "; }\n")
+                  acc)
+            acc)))))
+
+  ;; Emits a complete CPython 3.10+ METH_FASTCALL C-API extension source for spec.
+  (def emit-c-bridge ((spec sp/SliceSpec) (header-name str) (extra-c-code str)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (mode (sp/slicespec-mode spec))
+           (pfx (cat nm "_"))
+           (ext-mod (cat "_" nm "_alien"))
+           (a0 (list (cat "/* Generated by alien-migrate (target=python). Do not edit by hand. */\n"
+                          "#define PY_SSIZE_T_CLEAN\n"
+                          "#include <Python.h>\n"
+                          "#include <stdint.h>\n"
+                          "#include <stddef.h>\n"
+                          "#include <stdbool.h>\n"
+                          "#include \"" header-name "\"\n\n")))
+           (a1 (cons (emit-buf-helpers) a0))
+           (a2 (if (fx> (len extra-c-code) 0) (cons (cat extra-c-code "\n\n") a1) a1))
+           (a3 (emit-all-c-fns (sp/slicespec-exports spec) mode pfx a2))
+           (a4 (cons "static PyMethodDef alien_migrate_methods[] = {\n" a3))
+           (a5 (emit-method-defs (sp/slicespec-exports spec) a4))
+           (a6 (cons (cat "    {NULL, NULL, 0, NULL}\n"
+                          "};\n\n"
+                          "static struct PyModuleDef alien_migrate_module = {\n"
+                          "    PyModuleDef_HEAD_INIT,\n"
+                          "    \"" ext-mod "\",\n"
+                          "    \"Alien-backed native extension generated by alien-migrate.\",\n"
+                          "    -1,\n"
+                          "    alien_migrate_methods,\n"
+                          "    NULL,\n"
+                          "    NULL,\n"
+                          "    NULL,\n"
+                          "    NULL\n"
+                          "};\n\n"
+                          "PyMODINIT_FUNC PyInit_" ext-mod "(void) {\n")
+                     a5))
+           (a6c (emit-custom-c-checks (sp/slicespec-exports spec) a6))
+           (a7 (if (equal mode "alien-lib")
+                 (cons (cat "    if (" pfx "alien_lib_init() != 0) {\n"
+                            "        PyErr_SetString(PyExc_RuntimeError, \"alien_lib_init failed\");\n"
+                            "        return NULL;\n"
+                            "    }\n")
+                       a6c)
+                 a6c)))
+      (concat-rev (cons "    return PyModule_Create(&alien_migrate_module);\n}\n" a7))))
+
+  ;; Maps a manifest parameter type to a PEP 484 Python type annotation.
+  (def- py-param-type ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int") (equal ty "u64")) "int")
+      ((equal ty "f64") "float")
+      ((equal ty "bool") "bool")
+      ((equal ty "str") "str")
+      ((equal ty "bytes") "bytes | bytearray | memoryview")
+      ((equal ty "mut-bytes") "bytearray | memoryview")
+      ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")
+           (equal ty "i64-slice") (equal ty "mut-i64-slice")) "memoryview")
+      (t "object")))
+
+  ;; Maps a manifest return type to a PEP 484 Python return type annotation.
+  (def- py-ret-type ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int") (equal ty "u64") (equal ty "err-i64")) "int")
+      ((equal ty "f64") "float")
+      ((equal ty "bool") "bool")
+      ((equal ty "void") "None")
+      (t "object")))
+
+  ;; Formats Python stub parameter list `a: int, b: bytes` for ps.
+  (def- fmt-py-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let ((p (car ps)))
+        (fmt-py-params (cdr ps)
+          (cons (cat (sp/paramspec-name p) ": " (py-param-type (sp/paramspec-ty p))) acc)))))
+
+  ;; Emits Python wrapper export bindings for each function in fs into reversed acc.
+  (def- emit-py-bindings ((fs (list sp/FnSpec)) (src-var str) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let ((pnm (sp/fnspec-host-name (car fs))))
+        (emit-py-bindings (cdr fs) src-var
+          (cons (cat "    " pnm " = " src-var "." pnm "\n") acc)))))
+
+  ;; Collects quoted Python export names for __all__.
+  (def- quote-export-names ((fs (list sp/FnSpec)) (acc (list str))) -> str
+    (if (null fs)
+      (s/join-nonempty (reverse acc) ", ")
+      (quote-export-names (cdr fs) (cons (cat "\"" (sp/fnspec-host-name (car fs)) "\"") acc))))
+
+  ;; Emits a drop-in Python wrapper module that loads its co-located native binary first and supports rollback.
+  (def emit-py-wrapper ((spec sp/SliceSpec)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (ext-mod (cat "_" nm "_alien"))
+           (fbm (c-escape (sp/slicespec-fallback-module spec)))
+           (fbe (c-escape (sp/slicespec-fallback-env spec)))
+           (fs (sp/slicespec-exports spec))
+           (a1 (list (cat "# Generated by alien-migrate (target=python). Do not edit by hand.\n"
+                          "from __future__ import annotations\n\n"
+                          "import importlib\n"
+                          "import importlib.machinery\n"
+                          "import importlib.util\n"
+                          "import os\n\n"
+                          "ALIEN_SLICE = \"" nm "\"\n"
+                          "FALLBACK_ENV = \"" fbe "\"\n"
+                          "_USE_FALLBACK = os.environ.get(FALLBACK_ENV, \"\") == \"1\"\n\n"
+                          "def _load_native():\n"
+                          "    _dir = os.path.dirname(os.path.abspath(__file__))\n"
+                          "    for _sfx in importlib.machinery.EXTENSION_SUFFIXES:\n"
+                          "        _cand = os.path.join(_dir, \"" ext-mod "\" + _sfx)\n"
+                          "        if os.path.isfile(_cand):\n"
+                          "            _spec = importlib.util.spec_from_file_location(\"" ext-mod "\", _cand)\n"
+                          "            if _spec is not None and isinstance(_spec.loader, importlib.machinery.ExtensionFileLoader):\n"
+                          "                _mod = importlib.util.module_from_spec(_spec)\n"
+                          "                _spec.loader.exec_module(_mod)\n"
+                          "                return _mod\n"
+                          "    _spec = importlib.util.find_spec(\"" ext-mod "\")\n"
+                          "    if _spec is None or not isinstance(_spec.loader, importlib.machinery.ExtensionFileLoader) or not any((_spec.origin or \"\").endswith(_s) for _s in importlib.machinery.EXTENSION_SUFFIXES):\n"
+                          "        raise ImportError(\"native extension " ext-mod " not found\")\n"
+                          "    _mod = importlib.util.module_from_spec(_spec)\n"
+                          "    _spec.loader.exec_module(_mod)\n"
+                          "    return _mod\n\n")))
+           (a2 (if (fx> (len fbm) 0)
+                 (emit-py-bindings fs "_impl"
+                   (cons (cat "if _USE_FALLBACK:\n"
+                              "    _impl = importlib.import_module(\"" fbm "\")\n"
+                              "    BACKEND = \"python-fallback\"\n"
+                              "else:\n"
+                              "    try:\n"
+                              "        _impl = _load_native()\n"
+                              "        BACKEND = \"alien\"\n"
+                              "    except ImportError:\n"
+                              "        _impl = importlib.import_module(\"" fbm "\")\n"
+                              "        BACKEND = \"python-fallback\"\n\n"
+                              "if True:\n")
+                         a1))
+                 (emit-py-bindings fs "_impl"
+                   (cons (cat "if _USE_FALLBACK:\n"
+                              "    raise RuntimeError(\"" fbe "=1 requested but no fallback-module is configured\")\n"
+                              "_impl = _load_native()\n"
+                              "BACKEND = \"alien\"\n\n"
+                              "if True:\n")
+                         a1))))
+           (all-s (quote-export-names fs nil)))
+      (concat-rev
+        (cons (cat "\n__all__ = [\"ALIEN_SLICE\", \"BACKEND\", \"FALLBACK_ENV\", " all-s "]\n") a2))))
+
+  ;; Emits PEP 484 stub declaration lines for fs into reversed acc (positional-only '/' for METH_FASTCALL).
+  (def- emit-pyi-fns ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (pnm (sp/fnspec-host-name f))
+             (psig (sp/fnspec-py-sig f))
+             (ps-s (fmt-py-params (sp/fnspec-params f) nil))
+             (sig-s (if (fx> (len ps-s) 0) (cat ps-s ", /") ""))
+             (line (if (fx> (len psig) 0)
+                     (cat "def " pnm psig ": ...\n")
+                     (cat "def " pnm "(" sig-s ") -> "
+                          (py-ret-type (sp/fnspec-ret f)) ": ...\n"))))
+        (emit-pyi-fns (cdr fs) (cons line acc)))))
+
+  ;; Emits a PEP 484 .pyi type stub for spec.
+  (def emit-pyi-stub ((spec sp/SliceSpec)) -> str
+    (let ((a1 (list (cat "# Generated by alien-migrate (target=python). Do not edit by hand.\n"
+                         "from __future__ import annotations\n"
+                         "from typing import Any, Callable\n\n"
+                         "ALIEN_SLICE: str\n"
+                         "BACKEND: str\n"
+                         "FALLBACK_ENV: str\n\n"))))
+      (concat-rev (emit-pyi-fns (sp/slicespec-exports spec) a1)))))

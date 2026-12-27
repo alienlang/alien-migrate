@@ -1,0 +1,52 @@
+(migrate-slice
+  (name "tomli_scanners")
+  (target python)
+  (mode alien-s)
+  (source "tomli_scanners.als")
+  (host-module "tomli_scanners")
+  (fallback-env "ALIEN_MIGRATE_FALLBACK")
+  (opt "-O2")
+  (verify-ir t)
+  (exports
+    (fn "skip_ws"
+      (c-name "skip_ws")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Skip spaces and tabs in a TOML string."))
+    (fn "skip_ws_nl"
+      (c-name "skip_ws_nl")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Skip spaces, tabs, and newlines in a TOML string."))
+    (fn "skip_bare_key"
+      (c-name "skip_bare_key")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Skip TOML bare key characters."))
+    (fn "skip_comment"
+      (c-name "skip_comment")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Skip a '#' comment line and validate legal comment characters."))
+    (fn "skip_comments_and_array_ws"
+      (c-name "skip_comments_and_array_ws")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Skip whitespace, newlines, and comments inside arrays and inline tables."))
+    (fn "scan_literal_str"
+      (c-name "scan_literal_str")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Scan a single-line TOML literal string."))
+    (fn "scan_basic_str_plain"
+      (c-name "scan_basic_str_plain")
+      (params (src str) (pos i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Fast-path scan of an unescaped single-line TOML basic string."))))

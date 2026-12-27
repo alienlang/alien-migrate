@@ -1,0 +1,344 @@
+#!/usr/bin/env alien-run
+;;; src/cli.aln -- Unified CLI for alien-migrate (experimental multi-target codebase-to-Alien tool).
+;;; First implemented host target: python. Commands: scan | build | render | verify | bench | scorecard
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_spec :as sp)
+(import am_render :as rnd)
+(import am_build :as bld)
+(import am_scan :as scn)
+(import am_verify :as vrf)
+(import am_bench :as bnc)
+
+;; True when string x appears in allowed flag list xs.
+(def- str-in-list-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list-p x (cdr xs)))))
+
+;; Finds the first index of byte b in s0 starting at i, or -1 if absent.
+(def- find-byte-loop ((s0 str) (b i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (at s0 i) b) i)
+    (t (find-byte-loop s0 b (fx+ i 1) n))))
+
+;; Extracts substring s0[lo..hi) as an owned str.
+(def- str-slice ((s0 str) (lo i64) (hi i64)) -> str
+  (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- hi lo)) s0 lo hi)))
+
+;; Parses --flag value and --flag=value arguments fail-closed against allowed flag list.
+(def- parse-flags-strict ((args (list str)) (allowed (list str)) (m (map str str))) -> (vec any)
+  (if (null args)
+    (vec t m "")
+    (let ((tok (car args)))
+      (if (not (s/starts-with tok "--"))
+        (vec nil m (cat "unexpected positional argument: " tok))
+        (let ((eq-i (find-byte-loop tok 61 0 (len tok))))
+          (cond
+            ((fx>= eq-i 0)
+             (let ((k (str-slice tok 0 eq-i))
+                   (v (str-slice tok (fx+ eq-i 1) (len tok))))
+               (cond
+                 ((not (str-in-list-p k allowed))
+                  (vec nil m (cat "unknown flag: " k)))
+                 ((has m k)
+                  (vec nil m (cat "duplicate flag: " k)))
+                 (t (parse-flags-strict (cdr args) allowed (put m k v))))))
+            ((not (str-in-list-p tok allowed))
+             (vec nil m (cat "unknown flag: " tok)))
+            ((has m tok)
+             (vec nil m (cat "duplicate flag: " tok)))
+            ((null (cdr args))
+             (vec nil m (cat "missing value for flag: " tok)))
+            (t (parse-flags-strict (cdr (cdr args)) allowed (put m tok (car (cdr args)))))))))))
+
+;; Returns flag value from map m or default fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Resolves ALIEN_DIR from --alien-dir flag, ALIEN_DIR env, or ../alien default.
+(def- resolve-alien-dir ((m (map str str))) -> str (!fs-ro !exec)
+  (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+
+;; Resolves Python interpreter from --python flag, PYTHON3 env, or python3.
+(def- resolve-python ((m (map str str))) -> str (!fs-ro !exec)
+  (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+
+;; Resolves C compiler from --cc flag, CC env, or cc.
+(def- resolve-cc ((m (map str str))) -> str (!fs-ro !exec)
+  (flag-or m "--cc" (sh/getenv-or "CC" "cc")))
+
+;; Prints concise CLI usage help and returns exit code 0.
+(def- print-usage () -> i64 !io
+  (progn
+    (write-stdout
+      (cat "alien-migrate (experimental) -- Piecemeal codebase-to-Alien migration tool\n"
+           "Implemented targets: python (default)\n\n"
+           "Commands:\n"
+           "  scan       --repo <dir> --workload <code> [--target python] [--pythonpath <p>] [--json <out>]\n"
+           "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--cc <cc>]\n"
+           "  render     --file <src.aln|src.als> [--target python] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>]\n"
+           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>]\n"
+           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>]\n"
+           "  scorecard  --inputs <a.json,b.json,...>\n"))
+    0))
+
+;; Validates Python syntax and bytecode compilation of rendered source text via compile().
+(def- validate-rendered-py ((py-bin str) (view str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((r (sh/exec-cmd (list py-bin "-c" "import sys; compile(sys.stdin.read(), '<render>', 'exec')") view)))
+    (if (fx= (at r 0) 0)
+      (vec t "")
+      (vec nil (cat "rendered Python failed compile(): " (s/trim (at r 2)))))))
+
+;; Executes the `scan` subcommand.
+(def- cmd-scan ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((tgt (flag-or m "--target" "python"))
+        (repo (flag-or m "--repo" ""))
+        (wl (flag-or m "--workload" ""))
+        (pp (flag-or m "--pythonpath" ""))
+        (jout (flag-or m "--json" ""))
+        (py (resolve-python m)))
+    (if (or (fx= (len repo) 0) (fx= (len wl) 0))
+      (progn (print-err "scan requires --repo <dir> and --workload <code>") 1)
+      (let ((res (scn/run-scan tgt py repo wl pp)))
+        (if (not (at res 0))
+          (progn (print-err (at res 1)) 1)
+          (let* ((data (at res 2))
+                 (wok (if (fx> (len jout) 0)
+                        (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
+                        t)))
+            (if (not wok)
+              (progn (print-err (cat "failed to write scan JSON: " jout)) 1)
+              (progn (write-stdout (scn/format-scan-report data)) 0))))))))
+
+;; Executes the `build` subcommand.
+(def- cmd-build ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((spec (flag-or m "--spec" ""))
+        (out (flag-or m "--out" ""))
+        (adir (resolve-alien-dir m))
+        (py (resolve-python m))
+        (cc (resolve-cc m)))
+    (if (or (fx= (len spec) 0) (fx= (len out) 0))
+      (progn (print-err "build requires --spec <migrate.sexp> and --out <dir>") 1)
+      (let ((res (bld/build-slice spec out adir py cc)))
+        (if (not (at res 0))
+          (progn (print-err (at res 1)) 1)
+          (let ((info (at res 2)))
+            (write-stdout (cat "[OK] Built slice '" (j/jget-str info "slice" "")
+                               "' (target=" (j/jget-str info "target" "")
+                               ", mode=" (j/jget-str info "mode" "")
+                               ", obj=" (str (j/jget-int info "obj_bytes" 0)) " B"
+                               ", so=" (str (j/jget-int info "so_bytes" 0)) " B"
+                               ", backend=" (j/jget-str info "backend" "") ")\n"))
+            0))))))
+
+;; Executes the `render` subcommand with compile() validation for Python views.
+(def- cmd-render ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((src (flag-or m "--file" ""))
+        (tgt (flag-or m "--target" "python"))
+        (orig (flag-or m "--orig" (flag-or m "--orig-py" "")))
+        (out (flag-or m "--out" ""))
+        (adir (resolve-alien-dir m))
+        (py (resolve-python m)))
+    (cond
+      ((and (has m "--orig") (has m "--orig-py"))
+       (progn (print-err "conflicting alias flags: --orig and --orig-py") 2))
+      ((fx= (len src) 0)
+       (progn (print-err "render requires --file <src.aln|src.als>") 1))
+      ((and (fx> (len orig) 0) (not (sh/file-p orig)))
+       (progn (print-err (cat "render --orig file not found: " orig)) 1))
+      (t
+       (let* ((rbin (sh/path-join adir "build/alien-render"))
+              (rr (rnd/render-file-for-target src tgt rbin)))
+         (if (not (at rr 0))
+           (progn (print-err (cat (at rr 1) (at rr 2))) 1)
+           (let* ((view (at rr 1))
+                  (chk (if (or (equal tgt "python") (equal tgt "py"))
+                         (validate-rendered-py py view)
+                         (vec t ""))))
+             (if (not (at chk 0))
+               (progn (print-err (at chk 1)) 1)
+               (let* ((orig-src (if (fx> (len orig) 0) (sh/read-file-or orig "") ""))
+                      (wok (if (fx> (len out) 0) (sh/write-atomic out view nil) t)))
+                 (if (not wok)
+                   (progn (print-err (cat "failed to write render output: " out)) 1)
+                   (progn
+                     (if (fx> (len orig-src) 0)
+                       (write-stdout (rnd/build-review-report src tgt view orig orig-src))
+                       (write-stdout view))
+                     0)))))))))))
+
+;; Executes the `verify` subcommand.
+(def- cmd-verify ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((spec-p (flag-or m "--spec" ""))
+        (out-d (flag-or m "--out" ""))
+        (ref-m (flag-or m "--ref" (flag-or m "--py-ref" "")))
+        (ref-d (flag-or m "--ref-dir" ""))
+        (n-str (flag-or m "--fuzz-cases" "200"))
+        (py (resolve-python m)))
+    (cond
+      ((and (has m "--ref") (has m "--py-ref"))
+       (progn (print-err "conflicting alias flags: --ref and --py-ref") 2))
+      ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len ref-m) 0))
+       (progn (print-err "verify requires --spec <manifest> --out <dir> --ref <module>") 1))
+      (t
+       (let* ((raw (sh/read-file-or spec-p ""))
+              (pr (sp/parse-slice-spec raw))
+              (n-rand (s/parse-pos-int n-str)))
+         (if (not (at pr 0))
+           (progn (print-err (cat "manifest error: " (at pr 2))) 1)
+           (let ((vr (vrf/run-diff-fuzz py (at pr 1) out-d ref-d ref-m (if (fx> n-rand 0) n-rand 200))))
+             (if (not (at vr 0))
+               (progn
+                 (print-err (cat "[FAIL] " (at vr 1)))
+                 (print-err (j/encode-pretty (at vr 2)))
+                 1)
+               (let* ((info (at vr 2))
+                      (drej (j/jget-int info "domain_rejected" 0))
+                      (dsuf (if (fx> drej 0) (cat " (" (str drej) " domain-rejected)") "")))
+                 (write-stdout (cat "[OK] Differential verification passed: "
+                                    (str (j/jget-int info "total" 0)) " cases" dsuf
+                                    ", 0 mismatches (backend="
+                                    (j/jget-str info "backend" "") ")\n"))
+                 0)))))))))
+
+;; Executes the `bench` subcommand.
+(def- cmd-bench ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((tgt (flag-or m "--target" "python"))
+        (setup (flag-or m "--setup" ""))
+        (bst (flag-or m "--baseline-stmt" (flag-or m "--py-stmt" "")))
+        (alst (flag-or m "--alien-stmt" ""))
+        (pp (flag-or m "--pythonpath" ""))
+        (rds-s (flag-or m "--rounds" "7"))
+        (inn-s (flag-or m "--inner" "50"))
+        (lbl (flag-or m "--label" "slice"))
+        (jout (flag-or m "--json" ""))
+        (py (resolve-python m)))
+    (cond
+      ((and (has m "--baseline-stmt") (has m "--py-stmt"))
+       (progn (print-err "conflicting alias flags: --baseline-stmt and --py-stmt") 2))
+      ((or (fx= (len bst) 0) (fx= (len alst) 0))
+       (progn (print-err "bench requires --baseline-stmt <expr> and --alien-stmt <expr>") 1))
+      (t
+       (let* ((rds (s/parse-pos-int rds-s))
+              (inn (s/parse-pos-int inn-s))
+              (br (bnc/run-ab-bench tgt py pp setup bst alst
+                    (if (fx> rds 0) rds 7) (if (fx> inn 0) inn 50) lbl)))
+         (if (not (at br 0))
+           (progn (print-err (at br 1)) 1)
+           (let* ((data (at br 2))
+                  (wok (if (fx> (len jout) 0)
+                         (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
+                         t)))
+             (if (not wok)
+               (progn (print-err (cat "failed to write bench JSON: " jout)) 1)
+               (progn (write-stdout (bnc/format-bench-report data)) 0)))))))))
+
+;; True when JSON decoded value x is a finite number (int or f64).
+(def- json-num-p ((x any)) -> bool
+  (or (f64p x) (numberp x)))
+
+;; Returns the absolute difference between two f64 numbers.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when f64 value x is finite (neither NaN nor +/-Inf).
+(def- finite-f64-p ((x f64)) -> bool
+  (and (f64= x x) (f64< (f64-abs x) 1e300)))
+
+;; Validates that decoded JSON value v is a finite, mathematically consistent benchmark receipt map.
+(def- valid-receipt-p ((v any)) -> bool
+  (if (not (and (mapp v)
+                (has v "label") (stringp (get v "label"))
+                (has v "speedup_x") (json-num-p (get v "speedup_x"))
+                (has v "baseline_median_ms") (json-num-p (get v "baseline_median_ms"))
+                (has v "alien_median_ms") (json-num-p (get v "alien_median_ms"))))
+    nil
+    (let* ((sp (j/jget-f64 v "speedup_x" -1.0))
+           (bm (j/jget-f64 v "baseline_median_ms" 0.0))
+           (am (j/jget-f64 v "alien_median_ms" 0.0)))
+      (if (not (and (finite-f64-p sp) (finite-f64-p bm) (finite-f64-p am)
+                    (f64> sp 0.0) (f64> bm 0.0) (f64> am 0.0)))
+        nil
+        (let* ((exp-sp (f64/ bm am)))
+          (if (not (and (finite-f64-p exp-sp) (f64> exp-sp 0.0)))
+            nil
+            (let* ((sp-tol (if (f64> (f64* exp-sp 0.01) 0.0005) (f64* exp-sp 0.01) 0.0005))
+                   (sp-ok (not (f64> (f64-abs (f64- sp exp-sp)) sp-tol)))
+                   (wr-ok (if (not (has v "wall_reduction_pct"))
+                            t
+                            (and (json-num-p (get v "wall_reduction_pct"))
+                                 (let* ((wr (j/jget-f64 v "wall_reduction_pct" 0.0))
+                                        (exp-wr (f64* (f64- 1.0 (f64/ am bm)) 100.0)))
+                                   (and (finite-f64-p wr) (finite-f64-p exp-wr)
+                                        (not (f64> wr 100.0))
+                                        (not (f64> (f64-abs (f64- wr exp-wr)) 0.25))))))))
+              (and sp-ok wr-ok))))))))
+
+;; Loads comma-separated JSON benchmark files strictly validating every receipt schema.
+(def- load-json-files ((ps (list str)) (acc (list any))) -> (vec any) (!fs-ro !try)
+  (if (null ps)
+    (if (null acc)
+      (vec nil "scorecard requires at least one valid receipt file" nil)
+      (vec t "" (reverse acc)))
+    (let ((p (s/trim (car ps))))
+      (cond
+        ((fx= (len p) 0) (load-json-files (cdr ps) acc))
+        ((not (sh/file-p p))
+         (vec nil (cat "scorecard input not found: " p) nil))
+        (t
+         (let ((dec (j/decode (sh/read-file-or p ""))))
+           (cond
+             ((not (eq (car dec) 'ok))
+              (vec nil (cat "invalid JSON in " p) nil))
+             ((not (valid-receipt-p (cdr dec)))
+              (vec nil (cat "invalid benchmark receipt schema in " p) nil))
+             (t (load-json-files (cdr ps) (cons (cdr dec) acc))))))))))
+
+;; Executes the `scorecard` subcommand.
+(def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !try)
+  (let ((ins (flag-or m "--inputs" "")))
+    (if (fx= (len ins) 0)
+      (progn (print-err "scorecard requires --inputs <a.json,b.json,...>") 1)
+      (let ((lr (load-json-files (s/split-char ins 44) nil)))
+        (if (not (at lr 0))
+          (progn (print-err (at lr 1)) 1)
+          (progn
+            (write-stdout (bnc/format-cumulative-scorecard (at lr 2)))
+            0))))))
+
+;; Prints strict flag parse error and returns exit code 2.
+(def- flag-err ((msg str)) -> i64 !io
+  (progn (print-err msg) 2))
+
+;; CLI entrypoint dispatching alien-migrate subcommands with fail-closed flag validation.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      (print-usage)
+      (let ((cmd (car args)) (rest (cdr args)))
+        (cond
+          ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
+          ((equal cmd "scan")
+           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python") (make-map))))
+             (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "build")
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--cc") (make-map))))
+             (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "render")
+           (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python") (make-map))))
+             (if (at pr 0) (cmd-render (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "verify")
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--python") (make-map))))
+             (if (at pr 0) (cmd-verify (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "bench")
+           (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python") (make-map))))
+             (if (at pr 0) (cmd-bench (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "scorecard")
+           (let ((pr (parse-flags-strict rest (list "--inputs") (make-map))))
+             (if (at pr 0) (cmd-scorecard (at pr 1)) (flag-err (at pr 2)))))
+          (t (progn (print-err (cat "unknown command: " cmd)) (print-usage) 1)))))))
+
+;; Run main and return its integer exit code when invoked through alien-run.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))
