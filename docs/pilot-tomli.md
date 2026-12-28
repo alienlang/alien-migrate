@@ -8,6 +8,8 @@ all `744` BurntSushi `toml-test` valid and invalid files).
 
 ## At a Glance
 
+![hukkin/tomli piecemeal migration: Slice 1 chatty leaves vs Slice 2 coalesced event-tape parser](assets/tomli-efficiency.svg)
+
 All timings are live interleaved A/B medians measured end to end across the
 real CPython 3.14 C-API boundary (`9` interleaved rounds x `100` iterations on
 `hukkin/tomli`'s official `benchmark/data.toml`, `3,893` bytes; Alien `-O2`,
@@ -44,7 +46,7 @@ Running `alien-migrate scan` against `hukkin/tomli` on `benchmark/data.toml`
   - Because `tomli._parser` uses Unicode codepoint indices while Alien slices
     are UTF-8 byte-indexed, Slice 1 takes the zero-copy Alien path whenever
     `src.isascii()` is true and falls back cleanly on non-ASCII strings.
-  - Result: 100% behavioral parity, but only `1.10x` end-to-end gain because
+  - Result: 100% behavioral parity, but only `1.11x` end-to-end gain because
     Python still crosses the FFI boundary hundreds of times per document. This
     directly validates `scan`'s chatty-boundary warning.
 - **Slice 2 (`examples/tomli_pilot/tomli_tape.als` + `tomli_c_extra.aln`):**

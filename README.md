@@ -1,11 +1,10 @@
-# alien-migrate (Experimental)
+# alien-migrate
 
-> **Experimental Prototype:** `alien-migrate` is an early experimental tool
-> for migrating existing codebases piecemeal into
-> [Alien](https://github.com/alienlang/alien). Interfaces, manifest syntax,
-> and bridge formats will evolve. **Python (`--target python`) is the first
-> implemented host target**, with multi-target architecture designed to add
-> additional host languages cleanly on the same workflow.
+`alien-migrate` is a multi-target piecemeal codebase migration tool for
+[Alien](https://github.com/alienlang/alien). **Python (`--target python`) is
+the first implemented host target**, with a multi-target manifest and CLI
+architecture designed to add additional host languages cleanly on the same
+workflow.
 
 `alien-migrate` helps engineering teams migrate hot modules out of an existing
 codebase one slice at a time without rewriting callers, while proving behavioral
@@ -14,6 +13,8 @@ and generating read-only target-language views (via `alien-render` and Typed
 Alien-S rendering) so reviewers can read migrated code in familiar syntax.
 
 ## At a Glance
+
+![alien-migrate end-to-end speedup across the CPython C-API boundary](docs/assets/perf-speedups.svg)
 
 All numbers below are live interleaved A/B medians measured end to end across
 the real CPython C-API call boundary on Linux x86-64 (Python 3.14, Alien `-O2`,
@@ -125,4 +126,4 @@ def skip_comment(src: memoryview, pos: int) -> int:
 - `examples/text_codec/`: Hosted Pure-Alien (`.aln` `--lib`) `c-bytes-view` slice example using `alien-render --lang py`.
 - `examples/tomli_pilot/`: Two-slice piecemeal migration pilot for `hukkin/tomli` (`tomli_scanners.als`, `tomli_tape.als`, `tomli_c_extra.aln`, `run_pilot.aln`).
 - `tests/run_tests.aln`: Full offline Pure-Alien test suite (wired into `make test` and GitHub Actions CI).
-- `docs/`: Architecture design ([docs/design.md](docs/design.md)) and `hukkin/tomli` pilot report ([docs/pilot-tomli.md](docs/pilot-tomli.md)).
+- `docs/`: Architecture design ([docs/design.md](docs/design.md)), `hukkin/tomli` pilot report ([docs/pilot-tomli.md](docs/pilot-tomli.md)), and benchmark SVG charts (`docs/assets/`).

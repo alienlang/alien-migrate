@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; src/cli.aln -- Unified CLI for alien-migrate (experimental multi-target codebase-to-Alien tool).
+;;; src/cli.aln -- Unified CLI for alien-migrate (multi-target piecemeal codebase-to-Alien tool).
 ;;; First implemented host target: python. Commands: scan | build | render | verify | bench | scorecard
 (import str :as s)
 (import sh :as sh)
@@ -72,7 +72,7 @@
 (def- print-usage () -> i64 !io
   (progn
     (write-stdout
-      (cat "alien-migrate (experimental) -- Piecemeal codebase-to-Alien migration tool\n"
+      (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool\n"
            "Implemented targets: python (default)\n\n"
            "Commands:\n"
            "  scan       --repo <dir> --workload <code> [--target python] [--pythonpath <p>] [--json <out>]\n"
