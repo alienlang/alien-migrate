@@ -56,9 +56,9 @@
 (def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
   (if (has m k) (get m k) dflt))
 
-;; Resolves ALIEN_DIR from --alien-dir flag, ALIEN_DIR env, or ../alien default.
+;; Resolves explicit ALIEN_DIR from --alien-dir flag or ALIEN_DIR env (empty triggers PATH auto-detect).
 (def- resolve-alien-dir ((m (map str str))) -> str (!fs-ro !exec)
-  (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+  (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "")))
 
 ;; Resolves Python interpreter from --python flag, PYTHON3 env, or python3.
 (def- resolve-python ((m (map str str))) -> str (!fs-ro !exec)
@@ -118,19 +118,23 @@
         (adir (resolve-alien-dir m))
         (py (resolve-python m))
         (cc (resolve-cc m)))
-    (if (or (fx= (len spec) 0) (fx= (len out) 0))
-      (progn (print-err "build requires --spec <migrate.sexp> and --out <dir>") 1)
-      (let ((res (bld/build-slice spec out adir py cc)))
-        (if (not (at res 0))
-          (progn (print-err (at res 1)) 1)
-          (let ((info (at res 2)))
-            (write-stdout (cat "[OK] Built slice '" (j/jget-str info "slice" "")
-                               "' (target=" (j/jget-str info "target" "")
-                               ", mode=" (j/jget-str info "mode" "")
-                               ", obj=" (str (j/jget-int info "obj_bytes" 0)) " B"
-                               ", so=" (str (j/jget-int info "so_bytes" 0)) " B"
-                               ", backend=" (j/jget-str info "backend" "") ")\n"))
-            0))))))
+    (cond
+      ((and (has m "--alien-dir") (fx= (len (get m "--alien-dir")) 0))
+       (progn (print-err "--alien-dir cannot be empty") 2))
+      ((or (fx= (len spec) 0) (fx= (len out) 0))
+       (progn (print-err "build requires --spec <migrate.sexp> and --out <dir>") 1))
+      (t
+       (let ((res (bld/build-slice spec out adir py cc)))
+         (if (not (at res 0))
+           (progn (print-err (at res 1)) 1)
+           (let ((info (at res 2)))
+             (write-stdout (cat "[OK] Built slice '" (j/jget-str info "slice" "")
+                                "' (target=" (j/jget-str info "target" "")
+                                ", mode=" (j/jget-str info "mode" "")
+                                ", obj=" (str (j/jget-int info "obj_bytes" 0)) " B"
+                                ", so=" (str (j/jget-int info "so_bytes" 0)) " B"
+                                ", backend=" (j/jget-str info "backend" "") ")\n"))
+             0)))))))
 
 ;; Executes the `render` subcommand with compile() validation for Python views.
 (def- cmd-render ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
@@ -141,6 +145,8 @@
         (adir (resolve-alien-dir m))
         (py (resolve-python m)))
     (cond
+      ((and (has m "--alien-dir") (fx= (len (get m "--alien-dir")) 0))
+       (progn (print-err "--alien-dir cannot be empty") 2))
       ((and (has m "--orig") (has m "--orig-py"))
        (progn (print-err "conflicting alias flags: --orig and --orig-py") 2))
       ((fx= (len src) 0)
@@ -148,8 +154,17 @@
       ((and (fx> (len orig) 0) (not (sh/file-p orig)))
        (progn (print-err (cat "render --orig file not found: " orig)) 1))
       (t
-       (let* ((rbin (sh/path-join adir "build/alien-render"))
-              (rr (rnd/render-file-for-target src tgt rbin)))
+       (let* ((is-als-py (and (s/ends-with src ".als") (or (equal tgt "python") (equal tgt "py"))))
+              (tools (bld/resolve-alien-tools adir))
+              (rbin (if (at tools 0) (at tools 2) ""))
+              (rr (cond
+                    ((and (fx> (len adir) 0) (not (at tools 0)))
+                     (vec nil "" (at tools 4)))
+                    ((and (not is-als-py) (not (at tools 0)))
+                     (vec nil "" (at tools 4)))
+                    ((and (not is-als-py) (fx= (len rbin) 0))
+                     (vec nil "" "alien-render executable not found alongside alien; build alien-render or pass --alien-dir"))
+                    (t (rnd/render-file-for-target src tgt rbin)))))
          (if (not (at rr 0))
            (progn (print-err (cat (at rr 1) (at rr 2))) 1)
            (let* ((view (at rr 1))

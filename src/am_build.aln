@@ -1,13 +1,132 @@
 ;;; src/am_build.aln -- Target-dispatched slice builder (Python first target).
 ;;; Compiles Alien .o/.h, generates native bridge + drop-in wrapper + stubs + readability view.
 (module am_build
-  (export detect-python-config build-slice)
+  (export detect-python-config resolve-alien-tools build-slice)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
   (import am_spec :as sp)
   (import am_py_bridge :as pyb)
   (import am_render :as rnd)
+
+  ;; Exception-safe sh/dir-p returning nil on ELOOP/EACCES.
+  (def- safe-dir-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sh/dir-p p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Exception-safe sh/file-p returning nil on ELOOP/EACCES.
+  (def- safe-file-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sh/file-p p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Exception-safe sh/exec-p returning nil on ELOOP/EACCES.
+  (def- safe-exec-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sh/exec-p p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; True when directory d is a genuine Alien stdlib directory (contains str.aln and sh.aln).
+  (def- alien-stdlib-dir-p ((d str)) -> bool (!fs-ro !try)
+    (and (safe-dir-p d)
+         (safe-file-p (sh/path-join d "str.aln"))
+         (safe-file-p (sh/path-join d "sh.aln"))))
+
+  ;; Returns the first verified Alien stdlib directory from xs (canonicalized via realpath), or empty string.
+  (def- first-stdlib-dir ((xs (list str))) -> str (!fs-ro !exec !try)
+    (cond
+      ((null xs) "")
+      ((alien-stdlib-dir-p (car xs))
+       (let ((r (xa-try (lambda () (sh/realpath (car xs))))))
+         (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (alien-stdlib-dir-p (at r 1)))
+           (at r 1)
+           (car xs))))
+      (t (first-stdlib-dir (cdr xs)))))
+
+  ;; Resolves a symlink via POSIX readlink -f (sh/realpath), failing closed on broken/looped links.
+  (def- resolve-bin-realpath ((bin-path str)) -> (vec any) (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda () (sh/realpath bin-path)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx> (len (at r 1)) 0) (safe-exec-p (at r 1)))
+        (vec t (at r 1) "")
+        (vec nil "" (cat "cannot resolve executable path (broken or looped symlink): " bin-path)))))
+
+  ;; Picks sibling alien-render next to raw or resolved alien binary (never crosses PATH versions).
+  (def- find-sibling-render ((raw-bin str) (real-bin str)) -> str (!fs-ro !try)
+    (let ((r1 (sh/path-join (sh/dirname real-bin) "alien-render"))
+          (r2 (sh/path-join (sh/dirname raw-bin) "alien-render")))
+      (cond
+        ((safe-exec-p r1) r1)
+        ((safe-exec-p r2) r2)
+        (t ""))))
+
+  ;; Finds verified Alien stdlib dir relative to binary layout (build/ prefers lib/; bin/ prefers share/alien/lib).
+  (def- find-stdlib-for-bin ((raw-bin str) (real-bin str) (explicit-root str)) -> str (!fs-ro !exec !try)
+    (let* ((rdir (sh/dirname real-bin))
+           (rpar (sh/dirname rdir))
+           (rbase (sh/basename rdir))
+           (bpar (sh/dirname (sh/dirname raw-bin)))
+           (c1 (if (equal rbase "build")
+                 (list (sh/path-join rpar "lib")
+                       (sh/path-join rpar "share/alien/lib")
+                       (sh/path-join rpar "lib/alien"))
+                 (list (sh/path-join rpar "share/alien/lib")
+                       (sh/path-join rpar "lib/alien")
+                       (sh/path-join rpar "lib"))))
+           (c2 (list (sh/path-join bpar "share/alien/lib")
+                     (sh/path-join bpar "lib/alien")
+                     (sh/path-join bpar "lib")))
+           (c3 (if (fx> (len explicit-root) 0)
+                 (list (sh/path-join explicit-root "share/alien/lib")
+                       (sh/path-join explicit-root "lib/alien")
+                       (sh/path-join explicit-root "lib"))
+                 nil)))
+      (first-stdlib-dir (append c1 (append c2 c3)))))
+
+  ;; Walks absolute PATH entries strictly in order (skipping empty/relative entries to prevent cwd hijack).
+  (def- find-in-path-loop ((dirs (list str)) (name str)) -> str (!fs-ro !try)
+    (if (null dirs)
+      ""
+      (let ((d (car dirs)))
+        (if (or (fx= (len d) 0) (not (fx= (at d 0) 47)))
+          (find-in-path-loop (cdr dirs) name)
+          (let ((cand (sh/path-join d name)))
+            (if (safe-exec-p cand)
+              cand
+              (find-in-path-loop (cdr dirs) name)))))))
+
+  ;; Finds executable name by scanning PATH in exact order, returning empty string if absent.
+  (def- find-in-path ((name str)) -> str (!fs-ro !exec !try)
+    (let ((p (sh/getenv-or "PATH" "")))
+      (if (fx= (len p) 0)
+        ""
+        (find-in-path-loop (s/split-char p 58) name))))
+
+  ;; Builds toolchain vector #(ok alien-bin render-bin alien-lib err-msg) from a candidate alien binary.
+  (def- probe-alien-from-bin ((bin-path str) (explicit-root str)) -> (vec any) (!fs-ro !exec !try)
+    (let ((rr (resolve-bin-realpath bin-path)))
+      (if (not (at rr 0))
+        (vec nil "" "" "" (at rr 2))
+        (let* ((real (at rr 1))
+               (rb (find-sibling-render bin-path real))
+               (lb (find-stdlib-for-bin bin-path real explicit-root)))
+          (vec t real rb lb "")))))
+
+  ;; Probes an explicit Alien root (checkout layout build/alien or installed prefix bin/alien).
+  (def- probe-alien-root ((root str)) -> (vec any) (!fs-ro !exec !try)
+    (let ((b-chk (sh/path-join root "build/alien"))
+          (b-pre (sh/path-join root "bin/alien")))
+      (cond
+        ((safe-exec-p b-chk) (probe-alien-from-bin b-chk root))
+        ((safe-exec-p b-pre) (probe-alien-from-bin b-pre root))
+        (t (vec nil "" "" "" (cat "alien compiler CLI not executable under: " root))))))
+
+  ;; Resolves alien, sibling alien-render, and verified Alien lib/ from explicit alien-dir or PATH.
+  ;; Returns #(ok alien-bin render-bin alien-lib err-msg).
+  (def resolve-alien-tools ((alien-dir str)) -> (vec any) (!fs-ro !exec !try)
+    (if (fx> (len alien-dir) 0)
+      (probe-alien-root alien-dir)
+      (let ((w (find-in-path "alien")))
+        (if (fx> (len w) 0)
+          (probe-alien-from-bin w "")
+          (vec nil "" "" "" "alien compiler not found on PATH; install alien or pass --alien-dir / ALIEN_DIR")))))
 
   ;; Queries target Python interpreter for include dir and native extension suffix.
   (def detect-python-config ((py-bin str)) -> (vec any) (!io !fs-ro !exec !try)
@@ -148,16 +267,21 @@
     (let* ((src-path (resolve-rel spec-dir (sp/slicespec-source spec)))
            (nm (sp/slicespec-name spec))
            (mode (sp/slicespec-mode spec))
-           (alien-bin (sh/path-join alien-dir "build/alien"))
-           (render-bin (sh/path-join alien-dir "build/alien-render"))
-           (alien-lib (sh/path-join alien-dir "lib"))
+           (tools (resolve-alien-tools alien-dir))
+           (alien-bin (at tools 1))
+           (render-bin (at tools 2))
+           (alien-lib (at tools 3))
            (pycfg (detect-python-config py-bin))
            (cexr (load-c-extra spec-dir out-dir (sp/slicespec-c-extra spec))))
       (cond
         ((not (sh/file-p src-path))
          (vec nil (cat "Alien source not found: " src-path) (map)))
-        ((not (sh/exec-p alien-bin))
-         (vec nil (cat "alien compiler CLI not executable: " alien-bin) (map)))
+        ((not (at tools 0))
+         (vec nil (at tools 4) (map)))
+        ((and (equal mode "alien-lib") (or (fx= (len alien-lib) 0) (not (alien-stdlib-dir-p alien-lib))))
+         (vec nil "Alien stdlib directory (lib/ containing str.aln and sh.aln) not found; pass --alien-dir <alien-dir>" (map)))
+        ((and (not (s/ends-with src-path ".als")) (fx= (len render-bin) 0))
+         (vec nil "alien-render executable not found alongside alien; required to render .aln slices (build alien-render or pass --alien-dir)" (map)))
         ((not (at pycfg 0))
          (vec nil (at pycfg 4) (map)))
         ((not (at cexr 0))
