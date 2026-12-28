@@ -1,14 +1,67 @@
 # Alien Repository Template Makefile
-# Pin your upstream Alien checkout via ALIEN_DIR (matching ALIEN_REV).
+# Pin your upstream Alien checkout via ALIEN_DIR (matching ALIEN_REV), or put `alien` on PATH.
 
-ALIEN_DIR ?= ../alien
-ALIEN_BIN_DIR := $(ALIEN_DIR)/build
-ALIEN_LIB_DIR := $(ALIEN_DIR)/lib
+ifeq ($(strip $(ALIEN_DIR)),)
+override ALIEN_DIR := $(shell if [ -x "../alien/build/alien" ]; then printf '%s' "../alien"; elif a=$$(command -v alien 2>/dev/null); then rp=$$(readlink -f "$$a" 2>/dev/null || realpath "$$a" 2>/dev/null || printf '%s' "$$a"); dirname "$$(dirname "$$rp")"; else printf '%s' "../alien"; fi)
+endif
+
+ALIEN_DIR_SQ := $(subst ','\'',$(ALIEN_DIR))
+ALIEN_BIN_DIR := $(shell ALIEN_DIR='$(ALIEN_DIR_SQ)' sh -c 'if [ -x "$$ALIEN_DIR/build/alien" ]; then printf "%s" "$$ALIEN_DIR/build"; elif [ -x "$$ALIEN_DIR/bin/alien" ]; then printf "%s" "$$ALIEN_DIR/bin"; else printf "%s" "$$ALIEN_DIR/build"; fi')
+ALIEN_LIB_DIR := $(shell ALIEN_DIR='$(ALIEN_DIR_SQ)' sh -c 'chk() { [ -d "$$1" ] && [ -f "$$1/str.aln" ] && [ -f "$$1/sh.aln" ]; }; canon() { readlink -f "$$1" 2>/dev/null || realpath "$$1" 2>/dev/null || printf "%s" "$$1"; }; b=""; if [ -x "$$ALIEN_DIR/build/alien" ]; then b="$$ALIEN_DIR/build/alien"; elif [ -x "$$ALIEN_DIR/bin/alien" ]; then b="$$ALIEN_DIR/bin/alien"; fi; rp=""; if [ -n "$$b" ]; then rp=$$(canon "$$b"); fi; rpar=""; if [ -n "$$rp" ]; then rpar=$$(dirname "$$(dirname "$$rp")"); fi; if [ -x "$$ALIEN_DIR/build/alien" ]; then for d in "$$ALIEN_DIR/lib" "$$rpar/lib" "$$ALIEN_DIR/share/alien/lib" "$$ALIEN_DIR/lib/alien" "$$rpar/share/alien/lib" "$$rpar/lib/alien"; do if chk "$$d"; then canon "$$d"; exit 0; fi; done; else for d in "$$ALIEN_DIR/share/alien/lib" "$$ALIEN_DIR/lib/alien" "$$rpar/share/alien/lib" "$$rpar/lib/alien" "$$rpar/lib" "$$ALIEN_DIR/lib"; do if chk "$$d"; then canon "$$d"; exit 0; fi; done; fi; printf "%s" "$$ALIEN_DIR/lib"')
+ALIEN_BIN := $(ALIEN_BIN_DIR)/alien
 ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
+ALIEN_BIN_SQ := $(subst ','\'',$(ALIEN_BIN))
+ALIEN_LIB_SQ := $(subst ','\'',$(ALIEN_LIB_DIR))
+PREFIX ?= $(if $(strip $(HOME)),$(HOME)/.local,)
+DESTDIR ?=
+PREFIX_SQ := $(subst ','\'',$(PREFIX))
+DESTDIR_SQ := $(subst ','\'',$(DESTDIR))
 CHECK_HEAD ?= HEAD
 
-.PHONY: install-hooks check test
+.PHONY: build install uninstall clean install-hooks check test
+
+# Compile the standalone native `build/alien-migrate` binary.
+build:
+	@set -eu; \
+	ABIN='$(ALIEN_BIN_SQ)'; ALIB='$(ALIEN_LIB_SQ)'; \
+	if [ ! -x "$$ABIN" ] || [ ! -f "$$ALIB/str.aln" ] || [ ! -f "$$ALIB/sh.aln" ]; then \
+	  printf 'build: missing %s or Alien stdlib at %s (set ALIEN_DIR or add alien to PATH)\n' "$$ABIN" "$$ALIB" >&2; \
+	  exit 1; \
+	fi; \
+	mkdir -p build; \
+	"$$ABIN" --lib-dir "$$ALIB" --lib-dir src --file src/cli.aln --bin build/alien-migrate
+
+# Install the native `alien-migrate` binary into $(DESTDIR)$(PREFIX)/bin.
+install: build
+	@set -eu; \
+	PFX='$(PREFIX_SQ)'; DST='$(DESTDIR_SQ)'; \
+	if [ -z "$$(printf '%s' "$$PFX" | tr -d '[:space:]')" ]; then \
+	  echo "install: PREFIX is empty (set PREFIX or HOME)" >&2; \
+	  exit 1; \
+	fi; \
+	BINDIR="$$DST$$PFX/bin"; \
+	install -d "$$BINDIR"; \
+	install -m 0755 build/alien-migrate "$$BINDIR/alien-migrate"; \
+	printf '[OK] Installed alien-migrate to %s/alien-migrate\n' "$$BINDIR"; \
+	case ":$$PATH:" in \
+	  *:"$$PFX/bin":*) ;; \
+	  *) printf '[NOTE] Add %s/bin to PATH (e.g. export PATH="%s/bin:$$PATH")\n' "$$PFX" "$$PFX" ;; \
+	esac
+
+# Remove the installed `alien-migrate` binary from $(DESTDIR)$(PREFIX)/bin.
+uninstall:
+	@set -eu; \
+	PFX='$(PREFIX_SQ)'; DST='$(DESTDIR_SQ)'; \
+	if [ -z "$$(printf '%s' "$$PFX" | tr -d '[:space:]')" ]; then \
+	  echo "uninstall: PREFIX is empty (set PREFIX or HOME)" >&2; \
+	  exit 1; \
+	fi; \
+	rm -f "$$DST$$PFX/bin/alien-migrate"
+
+# Remove local build artifacts.
+clean:
+	@rm -rf build
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify

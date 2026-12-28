@@ -39,15 +39,57 @@ zero-copy `Py_buffer` / ASCII fast-path `str`, GIL released on immutable
 4. **`verify` (Differential Equivalence and Semantic Cliffs):** Fuzzes the Alien-backed drop-in against the pure-Python reference across empty inputs, 61-bit/64-bit/unbounded integers, float `NaN`/`-0.0`/`Inf`, UTF-8 vs Unicode codepoints, in-place mutable buffers, and exact exception classes.
 5. **`bench` and `scorecard` (Honest Cumulative Gains):** Runs interleaved `A,B / B,A` timing rounds across the real host call boundary, reports wall time, Python call-count reduction, and `tracemalloc` peak heap delta, and combines multi-slice JSON receipts into a cumulative scorecard.
 
+## Installation
+
+Prerequisites:
+
+- [Alien](https://github.com/alienlang/alien) toolchain (`alien`, `alien-compiler`, `alien-run`, `alien-fmt`, `alien-test`, `alien-render`, `alien-ir-verify`) built from the commit pinned in `ALIEN_REV` and either placed on `PATH` or pointed to via `ALIEN_DIR`.
+- Python 3.11+ (generated extensions target CPython 3.10+), CPython headers (such as `python3-dev`), and a C compiler (`cc`).
+
+Build and install the standalone native `alien-migrate` binary into `~/.local/bin` (or override `PREFIX=/usr/local`):
+
+```sh
+git clone https://github.com/alienlang/alien-migrate.git
+cd alien-migrate
+make ALIEN_DIR=/path/to/alien install
+```
+
+When `ALIEN_DIR` is omitted, `make` uses a sibling `../alien` checkout if present and otherwise discovers `alien` from `PATH`:
+
+```sh
+make install
+alien-migrate --help
+```
+
+`alien-migrate` discovers `alien` automatically from absolute entries on `PATH`
+(resolving symlinks to locate the sibling `alien-render` binary and verified
+`lib/` stdlib directory), or accepts an explicit `--alien-dir <dir>` flag /
+`ALIEN_DIR` environment variable.
+
 ## Quick Start
 
-1. Check out `alienlang/alien` at the exact commit pinned in `ALIEN_REV` and
-   build its toolchain (`alien`, `alien-compiler`, `alien-run`, `alien-fmt`,
-   `alien-test`, `alien-render`, `alien-ir-verify`).
-2. Install the immutable trusted Git hooks and run the full Pure-Alien test
-   suite (requires Python 3.11+ for `tomllib` in offline tests, CPython C
-   headers such as `python3-dev`, and `cc`; generated extensions target
-   CPython 3.10+):
+1. Run the installed `alien-migrate` CLI directly (with `alien` on `PATH`, or pass `--alien-dir /path/to/alien`):
+
+```sh
+# 1. Scan a Python repo to rank migration seams
+alien-migrate scan \
+  --target python \
+  --repo /path/to/repo/src \
+  --pythonpath /path/to/repo/src \
+  --workload "import mypkg; mypkg.run_workload()"
+
+# 2. Build a slice (.o, .h, CPython .so, drop-in .py, .pyi, .render.py)
+alien-migrate build \
+  --spec examples/math_stats/migrate.sexp \
+  --out /tmp/out-math
+
+# 3. Render any .aln or .als slice to readable Python for code review
+alien-migrate render \
+  --file examples/tomli_pilot/tomli_scanners.als \
+  --target python
+```
+
+2. Run the repo gate and full Pure-Alien test suite (and install trusted hooks when contributing):
 
 ```sh
 make ALIEN_DIR=../alien install-hooks
@@ -55,35 +97,7 @@ make ALIEN_DIR=../alien check
 make ALIEN_DIR=../alien test
 ```
 
-3. Run individual CLI commands via `alien-run`:
-
-```sh
-ALIEN_DIR=../alien
-
-# 1. Scan a Python repo to rank migration seams
-"$ALIEN_DIR/build/alien-run" --lib-dir "$ALIEN_DIR/lib" --lib-dir src \
-  src/cli.aln scan \
-  --target python \
-  --repo /path/to/repo/src \
-  --pythonpath /path/to/repo/src \
-  --workload "import mypkg; mypkg.run_workload()"
-
-# 2. Build a slice (.o, .h, CPython .so, drop-in .py, .pyi, .render.py)
-"$ALIEN_DIR/build/alien-run" --lib-dir "$ALIEN_DIR/lib" --lib-dir src \
-  src/cli.aln build \
-  --spec examples/math_stats/migrate.sexp \
-  --out /tmp/out-math \
-  --alien-dir "$ALIEN_DIR"
-
-# 3. Render any .aln or .als slice to readable Python for code review
-"$ALIEN_DIR/build/alien-run" --lib-dir "$ALIEN_DIR/lib" --lib-dir src \
-  src/cli.aln render \
-  --file examples/tomli_pilot/tomli_scanners.als \
-  --target python \
-  --alien-dir "$ALIEN_DIR"
-```
-
-4. Reproduce the live `hukkin/tomli` pilot end to end:
+3. Reproduce the live `hukkin/tomli` pilot end to end:
 
 ```sh
 git clone --depth 1 https://github.com/hukkin/tomli.git /tmp/tomli
