@@ -1,8 +1,8 @@
-# alien-migrate Design Document (Experimental)
+# alien-migrate Design Document
 
 ## 1. Status and Goals
 
-`alien-migrate` is an **experimental prototype** for piecemeal migration of
+`alien-migrate` is a multi-target tool for piecemeal migration of
 existing codebases into [Alien](https://github.com/alienlang/alien).
 
 Core design goals:

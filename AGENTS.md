@@ -13,7 +13,7 @@ before making changes:
 
 ## Repository-Specific Boundaries
 
-- **Scope:** `alien-migrate` is an experimental multi-target piecemeal
+- **Scope:** `alien-migrate` is a multi-target piecemeal
   codebase-to-Alien migration tool. Python (`--target python`) is the first
   implemented host target; future host targets plug into the same
   `scan` / `build` / `render` / `verify` / `bench` / `scorecard` CLI and
