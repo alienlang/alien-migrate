@@ -1,0 +1,233 @@
+;;; src/am_mutate.aln -- Pure-Alien mutation testing wrapper around external `alien-pit` binary.
+;;; Resolves alien-pit fail-closed, runs .aln/.als mutation gates, parses v2 JSON, and formats ASCII reports.
+(module am_mutate
+  (export resolve-pit-bin run-mutate format-mutate-report)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Exception-safe sh/file-p returning nil on ELOOP/EACCES.
+  (def- safe-file-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sh/file-p p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Exception-safe sh/exec-p returning nil on ELOOP/EACCES.
+  (def- safe-exec-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sh/exec-p p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Walks absolute PATH entries strictly in order to find executable name.
+  (def- find-in-path-loop ((dirs (list str)) (name str)) -> str (!fs-ro !try)
+    (if (null dirs)
+      ""
+      (let ((d (car dirs)))
+        (if (or (fx= (len d) 0) (not (fx= (at d 0) 47)))
+          (find-in-path-loop (cdr dirs) name)
+          (let ((cand (sh/path-join d name)))
+            (if (safe-exec-p cand)
+              cand
+              (find-in-path-loop (cdr dirs) name)))))))
+
+  ;; Finds executable name on PATH, returning empty string when absent.
+  (def- find-in-path ((name str)) -> str (!fs-ro !exec !try)
+    (let ((p (sh/getenv-or "PATH" "")))
+      (if (fx= (len p) 0) "" (find-in-path-loop (s/split-char p 58) name))))
+
+  ;; Returns install hint string when alien-pit cannot be located.
+  (def- pit-install-hint () -> str
+    (cat "alien-pit binary not found; pass --pit-bin / ALIEN_PIT_BIN or install to $HOME/.local/bin/alien-pit "
+         "(compile via: alien --lib-dir <alien>/lib --lib-dir <alien-pit>/lib "
+         "--file <alien-pit>/src/pit_cli.aln --bin \"$HOME/.local/bin/alien-pit\")"))
+
+  ;; Resolves alien-pit executable from explicit-bin, ALIEN_PIT_BIN, $HOME/.local/bin/alien-pit, or PATH.
+  (def resolve-pit-bin ((explicit-bin str)) -> (vec any) (!fs-ro !exec !try)
+    (let ((env-bin (sh/getenv-or "ALIEN_PIT_BIN" ""))
+          (home (sh/getenv-or "HOME" "")))
+      (cond
+        ((fx> (len explicit-bin) 0)
+         (if (safe-exec-p explicit-bin)
+           (vec t explicit-bin "")
+           (vec nil "" (cat "alien-pit binary not executable at --pit-bin: " explicit-bin))))
+        ((fx> (len env-bin) 0)
+         (if (safe-exec-p env-bin)
+           (vec t env-bin "")
+           (vec nil "" (cat "alien-pit binary not executable at ALIEN_PIT_BIN: " env-bin))))
+        ((and (fx> (len home) 0) (safe-exec-p (sh/path-join home ".local/bin/alien-pit")))
+         (vec t (sh/path-join home ".local/bin/alien-pit") ""))
+        (t
+         (let ((on-path (find-in-path "alien-pit")))
+           (if (fx> (len on-path) 0)
+             (vec t on-path "")
+             (vec nil "" (pit-install-hint))))))))
+
+  ;; Appends flag and value to argv list when val is non-empty.
+  (def- add-opt-str ((argv (list str)) (flag str) (val str)) -> (list str)
+    (if (fx> (len val) 0) (append argv (list flag val)) argv))
+
+  ;; Appends flag and integer string to argv list when val is positive.
+  (def- add-opt-pos ((argv (list str)) (flag str) (val i64)) -> (list str)
+    (if (fx> val 0) (append argv (list flag (str val))) argv))
+
+  ;; Decides whether to enable --schemata: never on .als; on .aln when requested or pit-active-id is present.
+  (def- should-use-schemata ((target str) (req-schemata bool)) -> bool (!fs-ro !try)
+    (cond
+      ((s/ends-with target ".als") nil)
+      ((not (s/ends-with target ".aln")) nil)
+      (req-schemata t)
+      (t (s/contains (sh/read-file-or target "") "pit-active-id"))))
+
+  ;; Builds the full alien-pit run argv from validated mutation options.
+  (def- build-pit-argv ((pit-bin str) (target str) (test-cmd str) (build-cmd str)
+                        (kinds str) (lines str) (fn-csv str) (jobs i64)
+                        (min-score i64) (max-mut i64) (timeout-s i64)
+                        (use-schemata bool) (json-out str) (sarif-out str)) -> (list str)
+    (let* ((a0 (list pit-bin "run" "--target" target "--test-cmd" test-cmd
+                     "--kinds" kinds "--jobs" (str jobs) "--json-stdout"))
+           (a1 (add-opt-str a0 "--build-cmd" build-cmd))
+           (a2 (add-opt-str a1 "--lines" lines))
+           (a3 (add-opt-str a2 "--fn" fn-csv))
+           (a4 (add-opt-pos a3 "--min-score" min-score))
+           (a5 (add-opt-pos a4 "--max" max-mut))
+           (a6 (add-opt-pos a5 "--timeout" timeout-s))
+           (a7 (if use-schemata (append a6 (list "--schemata")) a6))
+           (a8 (add-opt-str a7 "--json" json-out)))
+      (add-opt-str a8 "--sarif" sarif-out)))
+
+  ;; Enriches decoded alien-pit JSON map with runner metadata and normalized fields.
+  (def- enrich-pit-result ((raw (map str any)) (pit-bin str) (target str)
+                           (use-schemata bool) (rc i64)) -> (map str any)
+    (let ((ext (cond
+                 ((s/ends-with target ".als") ".als")
+                 ((s/ends-with target ".aln") ".aln")
+                 (t "other"))))
+      (put (put (put (put raw "pit_bin" pit-bin)
+                     "target_ext" ext)
+                "schemata_used" (j/json-bool use-schemata))
+           "exit_code" rc)))
+
+  ;; Runs alien-pit mutation testing according to opts map, returning #(ok err-msg result-map).
+  (def run-mutate ((opts (map str any))) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((pit-arg (j/jget-str opts "pit_bin" ""))
+           (target (j/jget-str opts "target" ""))
+           (test-cmd (j/jget-str opts "test_cmd" ""))
+           (build-cmd (j/jget-str opts "build_cmd" ""))
+           (kinds-raw (j/jget-str opts "kinds" ""))
+           (kinds (if (fx> (len kinds-raw) 0) kinds-raw "boundary,cond_neg"))
+           (lines (j/jget-str opts "lines" ""))
+           (fn-csv (j/jget-str opts "fn" ""))
+           (jobs-raw (j/jget-int opts "jobs" 4))
+           (jobs (if (fx> jobs-raw 0) jobs-raw 4))
+           (min-score (j/jget-int opts "min_score" 0))
+           (max-mut (j/jget-int opts "max_mutants" 0))
+           (timeout-s (j/jget-int opts "timeout" 0))
+           (req-schemata (j/jget-bool opts "schemata" nil))
+           (json-out (j/jget-str opts "json_out" ""))
+           (sarif-out (j/jget-str opts "sarif_out" ""))
+           (pr (resolve-pit-bin pit-arg)))
+      (cond
+        ((not (at pr 0)) (vec nil (at pr 2) (make-map)))
+        ((fx= (len target) 0) (vec nil "mutate requires target file path" (make-map)))
+        ((not (safe-file-p target)) (vec nil (cat "mutate target file not found: " target) (make-map)))
+        ((fx= (len test-cmd) 0) (vec nil "mutate requires test_cmd" (make-map)))
+        ((or (fx< min-score 0) (fx> min-score 10000))
+         (vec nil "mutate min_score must be in 0..10000 bps" (make-map)))
+        ((fx< max-mut 0) (vec nil "mutate max_mutants must be >= 0" (make-map)))
+        (t
+         (let* ((pit-bin (at pr 1))
+                (use-sc (should-use-schemata target req-schemata))
+                (argv (build-pit-argv pit-bin target test-cmd build-cmd kinds lines fn-csv
+                        jobs min-score max-mut timeout-s use-sc json-out sarif-out))
+                (ex (sh/exec-cmd argv ""))
+                (rc (at ex 0))
+                (out (s/trim (at ex 1)))
+                (err (s/trim (at ex 2)))
+                (dec (if (fx> (len out) 0) (j/decode out) (cons 'err "empty"))))
+           (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+             (let* ((data (enrich-pit-result (cdr dec) pit-bin target use-sc rc))
+                    (meets (j/jget-bool data "meets_threshold" nil))
+                    (all-uv (j/jget-bool data "all_unviable" nil))
+                    (pct (j/jget-f64 data "mutation_score_pct" 0.0)))
+               (cond
+                 ((and (fx= rc 0) meets (not all-uv)) (vec t "" data))
+                 (all-uv (vec nil "mutation gate failed: 100% of mutants were unviable" data))
+                 ((or (fx= rc 2) (not meets))
+                  (vec nil (cat "mutation gate failed: score " (s/fmt-f64-2 pct)
+                                "% below threshold (" (str (j/jget-int data "threshold_bps" min-score)) " bps)")
+                       data))
+                 (t (vec nil (cat "alien-pit exited with code " (str rc) ": " (if (fx> (len err) 0) err out)) data))))
+             (vec nil (cat "alien-pit failed (rc=" (str rc) "): "
+                           (cond
+                             ((fx> (len err) 0) err)
+                             ((fx> (len out) 0) out)
+                             (t "no output")))
+                  (make-map))))))))
+
+  ;; Collapses CR/LF/TAB and non-ASCII bytes into single printable ASCII spaces for clean report lines.
+  (def- clean-ascii-loop ((s0 str) (i i64) (n i64) (prev-sp bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (s/trim (strbuf-to-str sb))
+      (let ((c (at s0 i)))
+        (cond
+          ((or (fx= c 10) (fx= c 13) (fx= c 9) (fx= c 32))
+           (if prev-sp
+             (clean-ascii-loop s0 (fx+ i 1) n t sb)
+             (clean-ascii-loop s0 (fx+ i 1) n t (strbuf-push-byte! sb 32))))
+          ((and (fx>= c 32) (fx< c 127))
+           (clean-ascii-loop s0 (fx+ i 1) n nil (strbuf-push-byte! sb c)))
+          (t
+           (clean-ascii-loop s0 (fx+ i 1) n nil (strbuf-push-byte! sb 63)))))))
+
+  ;; Sanitizes text snippet s0 into a single-line 7-bit ASCII string capped at 100 chars.
+  (def- clean-snippet ((s0 str)) -> str
+    (let ((c (clean-ascii-loop s0 0 (len s0) nil (strbuf-new (fx+ (len s0) 8)))))
+      (if (fx> (len c) 100) (cat (sub c 0 97) "...") c)))
+
+  ;; Formats up to lim survived mutant entries as concise 7-bit ASCII bullet lines.
+  (def- fmt-survivor-lines ((xs (vec any)) (i i64) (lim i64) (acc (list str))) -> (list str)
+    (if (fx>= i lim)
+      acc
+      (let* ((m (at xs i))
+             (id (j/jget-int m "id" 0))
+             (kind (j/jget-str m "kind" ""))
+             (fn-nm (clean-snippet (j/jget-str m "fn" "")))
+             (ln (j/jget-int m "line" 0))
+             (orig (clean-snippet (j/jget-str m "orig" "")))
+             (repl (clean-snippet (j/jget-str m "repl" "")))
+             (hint (clean-snippet (j/jget-str m "repro_hint" "")))
+             (row (cat "  - #" (str id) " [" kind "] " fn-nm " L" (str ln)
+                       ": " orig " -> " repl
+                       (if (fx> (len hint) 0) (cat " (repro: " hint ")") "") "\n")))
+        (fmt-survivor-lines xs (fx+ i 1) lim (cons row acc)))))
+
+  ;; Formats parsed mutation result map into a concise 7-bit ASCII report with top survived mutants.
+  (def format-mutate-report ((data (map str any))) -> str
+    (let* ((tgt (clean-snippet (j/jget-str data "target" "")))
+           (pct (j/jget-f64 data "mutation_score_pct" 0.0))
+           (bps (j/jget-int data "score_bps" 0))
+           (thr (j/jget-int data "threshold_bps" 0))
+           (tot (j/jget-int data "total" 0))
+           (kld (j/jget-int data "killed" 0))
+           (tmo (j/jget-int data "timeout" 0))
+           (srv (j/jget-int data "survived" 0))
+           (unv (j/jget-int data "unviable" 0))
+           (ems (j/jget-int data "elapsed_ms" 0))
+           (ok (and (j/jget-bool data "meets_threshold" nil) (not (j/jget-bool data "all_unviable" nil))))
+           (sc (j/jget-bool data "schemata_used" nil))
+           (survs (j/jget-vec data "survived_mutants" (vec)))
+           (sn (len survs))
+           (lim (if (fx> sn 10) 10 sn))
+           (hdr (cat "=== alien-migrate Mutation Report ===\n"
+                     "- Target: " tgt " (schemata=" (if sc "true" "false") ")\n"
+                     "- Score: " (s/fmt-f64-2 pct) "% (" (str bps) " bps, threshold=" (str thr)
+                     " bps, gate=" (if ok "PASS" "FAIL") ")\n"
+                     "- Counts: total=" (str tot) ", killed=" (str kld) ", timeout=" (str tmo)
+                     ", survived=" (str srv) ", unviable=" (str unv) ", elapsed=" (str ems) " ms\n")))
+      (cond
+        ((j/jget-bool data "all_unviable" nil)
+         (cat hdr "- Warning: 100% of mutants were unviable (fail-closed FAIL)\n"))
+        ((fx= sn 0)
+         (cat hdr "- Survived mutants: 0 (all viable mutants killed)\n"))
+        (t
+         (let* ((sub-hdr (cat "- Top survived mutants (" (str lim) " of " (str sn) "):\n"))
+                (lines (fmt-survivor-lines survs 0 lim (list sub-hdr hdr))))
+           (s/join-nonempty (reverse lines) "")))))))

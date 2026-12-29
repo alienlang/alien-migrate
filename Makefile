@@ -19,7 +19,7 @@ PREFIX_SQ := $(subst ','\'',$(PREFIX))
 DESTDIR_SQ := $(subst ','\'',$(DESTDIR))
 CHECK_HEAD ?= HEAD
 
-.PHONY: build install uninstall clean install-hooks check test test-mcp
+.PHONY: build install uninstall clean install-hooks check test test-mcp test-pit eval-axes
 
 # Compile the standalone native `build/alien-migrate` binary.
 build:
@@ -264,3 +264,27 @@ test-mcp: build
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" \
 	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
 	  tests/test_mcp.aln
+
+# Run live alien-pit mutation gate smoke check via build/alien-migrate mutate on a temp .als copy.
+test-pit: build
+	@set -eu; \
+	TMPD=$$(mktemp -d "$${TMPDIR:-/tmp}/am-test-pit-XXXXXX"); \
+	cleanup() { rm -rf "$$TMPD"; }; \
+	trap cleanup EXIT; \
+	cp -R examples/math_stats "$$TMPD/math_stats"; \
+	PY="$${PYTHON3:-python3}"; \
+	./build/alien-migrate mutate \
+	  --target "$$TMPD/math_stats/stats_s.als" \
+	  --build-cmd "./build/alien-migrate build --spec $$TMPD/math_stats/migrate.sexp --out $$TMPD/out --alien-dir $(ALIEN_DIR_SQ) --python $$PY" \
+	  --test-cmd "$$PY -c \"import sys; sys.path.insert(0, '$$TMPD/out'); import math_stats; assert math_stats.sum_bytes(b'\\\\x01\\\\x02\\\\x03') == 6; assert math_stats.sum_bytes(b'') == 0\"" \
+	  --kinds boundary,cond_neg \
+	  --fn sum_bytes \
+	  --min-score 10000 \
+	  --json "$$TMPD/pit.json"
+
+# Run live 6-level x 4-axis (24-axis) evaluation scorecard.
+eval-axes: build
+	@set -eu; \
+	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
+	  tools/axis_eval.aln

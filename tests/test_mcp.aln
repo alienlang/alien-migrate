@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/test_mcp.aln -- End-to-end stdio JSON-RPC 2.0 tests for `build/alien-migrate mcp`.
-;;; Covers handshake, notifications, tools/list, prompts/list, prompts/get, all 9 tools, and errors.
+;;; Covers handshake, notifications, tools/list, prompts/list, prompts/get, all 10 tools, and errors.
 (import str :as s)
 (import sh :as sh)
 (import sjson :as j)
+(import am_mutate :as mut)
 
 ;; Asserts ok is truthy, printing [PASS] or [FAIL] and returning ok.
 (def- chk ((ok bool) (label str)) -> bool !io
@@ -52,31 +53,34 @@
 (def- tool-err-p ((r any)) -> bool
   (and (mapp r) (j/jget-bool (j/jget-map r "result" (make-map)) "isError" nil)))
 
-;; Checks that tools/list response contains all 9 migrate_* tools and schema stays compact.
+;; Checks that tools/list response contains all 10 migrate_* tools and schema stays compact.
 (def- check-tools-list ((r any)) -> bool !io
   (let* ((res (if (mapp r) (j/jget-map r "result" (make-map)) (make-map)))
          (tools (j/jget-vec res "tools" (vec)))
          (raw (j/encode res))
          (names (cat (j/encode tools)))
-         (all-9 (and (fx= (len tools) 9)
-                     (s/contains names "migrate_scan")
-                     (s/contains names "migrate_advise")
-                     (s/contains names "migrate_build")
-                     (s/contains names "migrate_verify")
-                     (s/contains names "migrate_suite_parity")
-                     (s/contains names "migrate_bench")
-                     (s/contains names "migrate_scorecard")
-                     (s/contains names "migrate_render")
-                     (s/contains names "migrate_playbook"))))
-    (and (chk all-9 "mcp tools/list: exposes all 9 migrate_* tools")
-         (chk (fx< (len raw) 8000) (cat "mcp tools/list: compact schema (" (str (len raw)) " chars < 8000)")))))
+         (all-10 (and (fx= (len tools) 10)
+                      (s/contains names "migrate_scan")
+                      (s/contains names "migrate_advise")
+                      (s/contains names "migrate_build")
+                      (s/contains names "migrate_verify")
+                      (s/contains names "migrate_suite_parity")
+                      (s/contains names "migrate_bench")
+                      (s/contains names "migrate_scorecard")
+                      (s/contains names "migrate_render")
+                      (s/contains names "migrate_playbook")
+                      (s/contains names "migrate_mutate"))))
+    (and (chk all-10 "mcp tools/list: exposes all 10 migrate_* tools")
+         (chk (fx< (len raw) 8500) (cat "mcp tools/list: compact schema (" (str (len raw)) " chars < 8500)")))))
 
-;; Writes small reference repo and math_stats_ref.py for live MCP tool calls.
+;; Writes small reference repo, math_stats_ref.py, and isolated .als copy for live MCP tool calls.
 (def- setup-fixtures ((tmp str)) -> (vec str) (!fs-ro !fs !try)
   (let* ((rdir (sh/path-join tmp "repo"))
          (refd (sh/path-join tmp "refs"))
+         (pdir (sh/path-join tmp "pit_ms"))
          (_m1 (sh/mkdir-p rdir))
          (_m2 (sh/mkdir-p refd))
+         (_m3 (sh/mkdir-p pdir))
          (_w1 (sh/write-atomic (sh/path-join rdir "work.py")
                 (cat "def leaf(x):\n    return (x * 5 + 3) & 255\n\n"
                      "def parse_items(n):\n    acc = 0\n    for i in range(n):\n        acc += leaf(i)\n    return acc\n")
@@ -95,20 +99,28 @@
                      "v = os.environ.get('ALIEN_MIGRATE_FALLBACK', '')\n"
                      "assert v in ('0', '1')\n"
                      "print('PARITY_OK_' + v)\n")
-                nil)))
-    (vec rdir refd)))
+                nil))
+         (_w4 (sh/write-atomic (sh/path-join pdir "stats_s.als")
+                (sh/read-file-or "examples/math_stats/stats_s.als" "") nil))
+         (_w5 (sh/write-atomic (sh/path-join pdir "migrate.sexp")
+                (sh/read-file-or "examples/math_stats/migrate.sexp" "") nil)))
+    (vec rdir refd pdir)))
 
 ;; Runs all MCP protocol, prompt, tool, and negative-control checks.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
          (py (sh/getenv-or "PYTHON3" "python3"))
          (bin "build/alien-migrate")
+         (has-pit (at (mut/resolve-pit-bin "") 0))
          (tmp (sh/mktemp-dir "am-mcp-test-"))
          (fix (setup-fixtures tmp))
          (rdir (at fix 0))
          (refd (at fix 1))
+         (pdir (at fix 2))
          (mout (sh/path-join tmp "out_math"))
+         (pout (sh/path-join tmp "out_pit"))
          (bj (sh/path-join tmp "bench.json"))
+         (pj (sh/path-join tmp "pit.json"))
          (env (list (cons "ALIEN_DIR" adir) (cons "PYTHON3" py) (cons "CC" "/nonexistent/cc")))
          (req
            (cat
@@ -151,9 +163,20 @@
                                          (put (put (make-map) "inputs" (vec bj)) "min_speedup" 1.0)))
              (req-line 15 "tools/call" (call-params "migrate_render"
                                          (put (make-map) "file" "examples/tomli_pilot/tomli_scanners.als")))
+             (req-line 16 "tools/call" (call-params "migrate_mutate"
+                                         (put (put (put (put (put (put (put (make-map)
+                                           "target" (sh/path-join pdir "stats_s.als"))
+                                           "build_cmd" (cat bin " build --spec " (sh/path-join pdir "migrate.sexp")
+                                                            " --out " pout " --alien-dir " adir " --python " py))
+                                           "test_cmd" (cat py " -c \"import sys; sys.path.insert(0, '" pout
+                                                           "'); import math_stats; assert math_stats.sum_bytes(b'\\x01\\x02\\x03') == 6\""))
+                                           "kinds" "boundary,cond_neg")
+                                           "fn" "sum_bytes")
+                                           "min_score" 10000)
+                                           "json_out" pj)))
              "{bad json\n"
-             (req-line 16 "nonexistent/method" (make-map))
-             (req-line 17 "tools/call" (call-params "migrate_bogus" (make-map)))))
+             (req-line 17 "nonexistent/method" (make-map))
+             (req-line 18 "tools/call" (call-params "migrate_bogus" (make-map)))))
          (pr (sh/exec-env env (list bin "mcp") req))
          (rs (decode-lines (s/split-lines (at pr 1)) (vec)))
          (r1 (find-by-id rs 1 0 (len rs)))
@@ -173,9 +196,15 @@
          (r15 (find-by-id rs 15 0 (len rs)))
          (r16 (find-by-id rs 16 0 (len rs)))
          (r17 (find-by-id rs 17 0 (len rs)))
+         (r18 (find-by-id rs 18 0 (len rs)))
+         (mut-ok (if has-pit
+                   (and (tool-ok-contains-p r16 "\"mutation_score_pct\": 100")
+                        (tool-ok-contains-p r16 "\"meets_threshold\": true")
+                        (sh/file-p pj))
+                   (and (tool-err-p r16) (s/contains (j/encode r16) "alien-pit binary not found"))))
          (ok (and
                (chk (fx= (at pr 0) 0) "mcp server: exits 0 cleanly on EOF")
-               (chk (fx= (len rs) 18) (cat "mcp framing: 18 responses (notification emitted none), got " (str (len rs))))
+               (chk (fx= (len rs) 19) (cat "mcp framing: 19 responses (notification emitted none), got " (str (len rs))))
                (chk (and (mapp r1) (equal (j/jget-str (j/jget-map (j/jget-map r1 "result" (make-map)) "serverInfo" (make-map)) "name" "") "alien-migrate"))
                     "mcp initialize: returns serverInfo alien-migrate")
                (chk (and (mapp r2) (has r2 "result")) "mcp ping: returns empty result")
@@ -195,10 +224,13 @@
                     "mcp tool: migrate_bench")
                (chk (tool-ok-contains-p r14 "Cumulative Migration Scorecard") "mcp tool: migrate_scorecard")
                (chk (tool-ok-contains-p r15 "def skip_comment") "mcp tool: migrate_render")
+               (chk mut-ok (if has-pit
+                             "mcp tool: migrate_mutate (live alien-pit .als gate 100% killed + JSON out)"
+                             "mcp tool: migrate_mutate (fail-closed install hint when alien-pit absent)"))
                (chk (s/contains (at pr 1) "-32700") "mcp negative: invalid JSON returns -32700")
-               (chk (and (mapp r16) (fx= (j/jget-int (j/jget-map r16 "error" (make-map)) "code" 0) -32601))
+               (chk (and (mapp r17) (fx= (j/jget-int (j/jget-map r17 "error" (make-map)) "code" 0) -32601))
                     "mcp negative: unknown method returns -32601")
-               (chk (tool-err-p r17) "mcp negative: unknown tool returns isError=true")))
+               (chk (tool-err-p r18) "mcp negative: unknown tool returns isError=true")))
          (_rm (sh/rm-rf tmp)))
     (if ok
       (progn (write-stdout "\n[OK] ALL alien-migrate MCP tests passed.\n") 0)

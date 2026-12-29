@@ -240,6 +240,7 @@
               "- Step 2: migrate_advise -> pick strategy (coalesced-event-tape, simd-numeric-slice, coalesced-coarse-loop).\n"
               "- Step 3: migrate_build with -O2 and --verify-ir (100% zero-C).\n"
               "- Step 4: migrate_verify (0 mismatches) + migrate_suite_parity (fallback=1 vs 0 both pass).\n"
+              "- Step 4.5: migrate_mutate (alien-pit gate) -> kill survived_mutants by hardening tests or simplifying dead branches.\n"
               "- Step 5: migrate_bench -> if speedup < 3.0x or call_reduction < 50%, coalesce caller loop and repeat.\n"
               "- Step 6: if alien_cv_pct > 10%, increase --rounds/--inner before trusting medians.\n"
               "- Step 7: migrate_scorecard + migrate_render for final review.\n"))

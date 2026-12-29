@@ -12,6 +12,7 @@
 (import am_scan :as scn)
 (import am_verify :as vrf)
 (import am_bench :as bnc)
+(import am_mutate :as mut)
 
 ;; Asserts cond is truthy, printing [FAIL] and returning nil on failure.
 (def- chk ((ok bool) (label str)) -> bool !io
@@ -1155,6 +1156,51 @@
                    (not (at v-bug 0)) (at b-u64 0) (not (at v-u64 0)))
               "node R3: plain-JS i64 refs pass with domain_rejected while u64 and BigInt.asIntN bugs fail closed"))))
 
+;; Tests am_mutate binary resolution, ASCII survivor report formatting, and live .aln mutation run.
+(def- test-mutate-module ((adir str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((bad-bin (mut/resolve-pit-bin (sh/path-join tmp "no_such_alien_pit")))
+         (surv (put (put (put (put (put (put (put (make-map)
+                  "id" 3) "kind" "boundary") "fn" "dot_f64") "line" 29)
+                  "orig" "<") "repl" "<=") "repro_hint" "--lines 29 --kinds boundary"))
+         (fake (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "target" "demo.als") "mutation_score_pct" 66.66) "score_bps" 6666)
+                  "threshold_bps" 8000) "total" 3) "killed" 2) "timeout" 0)
+                  "survived" 1) "unviable" 0) "survived_mutants" (vec surv)))
+         (rep (mut/format-mutate-report fake))
+         (pr (mut/resolve-pit-bin ""))
+         (aln-ok
+           (if (not (at pr 0))
+             t
+             (let* ((mdir (sh/path-join tmp "mut_aln"))
+                    (_mk (sh/mkdir-p mdir))
+                    (src-p (sh/path-join mdir "demo.aln"))
+                    (tst-p (sh/path-join mdir "test_demo.aln"))
+                    (_w1 (sh/write-atomic src-p
+                           (cat "(module demo (export is-pos)\n"
+                                "  ;; True when x is strictly positive.\n"
+                                "  (def is-pos ((x i64)) -> bool (fx> x 0)))\n") nil))
+                    (_w2 (sh/write-atomic tst-p
+                           (cat "(import demo :as d)\n"
+                                ";; Asserts strict positivity boundary at 0 and 1.\n"
+                                "(def main () -> i64 (if (and (d/is-pos 1) (not (d/is-pos 0))) 0 1))\n"
+                                ";; Entrypoint.\n"
+                                "(def xa-cli-main () -> i64 (main))\n") nil))
+                    (arun (sh/path-join adir "build/alien-run"))
+                    (alib (sh/path-join adir "lib"))
+                    (opts (put (put (put (put (make-map)
+                            "target" src-p)
+                            "test_cmd" (cat arun " --lib-dir " alib " --lib-dir " mdir " " tst-p))
+                            "kinds" "boundary,cond_neg")
+                            "min_score" 10000))
+                    (mr (mut/run-mutate opts)))
+               (and (at mr 0) (fx= (j/jget-int (at mr 2) "killed" 0) 2)
+                    (fx= (j/jget-int (at mr 2) "survived" 0) 0))))))
+    (and (chk (and (not (at bad-bin 0)) (s/contains (at bad-bin 2) "not executable"))
+              "mutate: missing explicit --pit-bin fails closed")
+         (chk (and (s/contains rep "dot_f64 L29: < -> <=") (s/contains rep "--lines 29 --kinds boundary"))
+              "mutate: ASCII report lists survived mutant fn, line, orig -> repl, and repro_hint")
+         (chk aln-ok "mutate: live alien-pit .aln boundary+cond_neg gate achieves 100% kill"))))
+
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
@@ -1180,8 +1226,9 @@
          (ok14 (test-shared-html-pilots adir py nd tmp))
          (ok15 (test-r2-hardening adir py nd tmp))
          (ok16 (test-node-r3-hardening adir py nd tmp))
+         (ok17 (test-mutate-module adir tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 

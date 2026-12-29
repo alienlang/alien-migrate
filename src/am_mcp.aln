@@ -1,5 +1,5 @@
 ;;; src/am_mcp.aln -- Pure-Alien stdio JSON-RPC 2.0 MCP server for alien-migrate.
-;;; Exposes 9 convert-and-optimize tools and 2 prompt templates over newline-delimited stdio.
+;;; Exposes 10 convert-and-optimize tools and 2 prompt templates over newline-delimited stdio.
 (module am_mcp
   (export run-mcp-server)
   (import str :as s)
@@ -12,6 +12,7 @@
   (import am_verify :as vrf)
   (import am_bench :as bnc)
   (import am_advise :as adv)
+  (import am_mutate :as mut)
 
   ;; Returns MCP server semantic version string.
   (def- server-version () -> str "0.2.0")
@@ -20,7 +21,7 @@
   (def- server-instructions () -> str
     (cat "alien-migrate converts hot codebase slices to Alien with closed-loop optimization (100% zero-C). "
          "Workflow: migrate_scan -> migrate_advise -> migrate_build (-O2, --verify-ir) -> "
-         "migrate_verify (0 mismatches) -> migrate_suite_parity -> "
+         "migrate_verify (0 mismatches) -> migrate_suite_parity -> migrate_mutate (alien-pit gate) -> "
          "migrate_bench (interleaved A/B) -> coalesce chatty leaves if speedup < 3x -> "
          "migrate_scorecard -> migrate_render."))
 
@@ -77,7 +78,7 @@
            (ann (put (make-map) "readOnlyHint" (j/json-bool ro))))
       (put (put (put (put (make-map) "name" name) "description" desc) "inputSchema" schema2) "annotations" ann)))
 
-  ;; Builds the compact tools/list array covering all 9 convert-and-optimize MCP tools.
+  ;; Builds the compact tools/list array covering all 10 convert-and-optimize MCP tools.
   (def- build-tools-list () -> (vec any)
     (vec
       (tool-def "migrate_scan"
@@ -159,7 +160,24 @@
       (tool-def "migrate_playbook"
         "Return concise convert-and-optimize rules (overview|manifest|alien-s|alien-lib|event-tape|optimize-loop)."
         (put (make-map) "topic" (prop "string" "Playbook topic name"))
-        (vec) t)))
+        (vec) t)
+      (tool-def "migrate_mutate"
+        "Run alien-pit mutation gate on .aln or .als target and report survived mutants."
+        (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+          "target" (prop "string" "Path to .aln or .als target file"))
+          "test_cmd" (prop "string" "Shell test command failing on mutants"))
+          "build_cmd" (prop "string" "Optional build command before tests"))
+          "kinds" (prop "string" "Mutator kinds CSV (default: boundary,cond_neg)"))
+          "lines" (prop "string" "Optional 1-based line numbers CSV"))
+          "fn" (prop "string" "Optional function names CSV"))
+          "jobs" (prop "integer" "Worker count (default 4)"))
+          "min_score" (prop "integer" "Min mutation score in bps (0..10000)"))
+          "max_mutants" (prop "integer" "Optional cap on mutants run"))
+          "schemata" (prop "boolean" "Enable 1-compile schemata on .aln"))
+          "json_out" (prop "string" "Optional path for alien-pit JSON"))
+          "sarif_out" (prop "string" "Optional path for SARIF 2.1.0 output"))
+          "pit_bin" (prop "string" "Optional alien-pit binary path"))
+        (vec "target" "test_cmd") nil)))
 
   ;; Helper building a prompt argument descriptor map.
   (def- prompt-arg ((name str) (desc str) (req bool)) -> (map str any)
@@ -197,6 +215,7 @@
                           "2. Call migrate_advise with the scan receipt to choose strategy and manifest template.\n"
                           "3. Author migrate.sexp and .als/.aln slice; build via migrate_build (-O2, --verify-ir).\n"
                           "4. Run migrate_verify (require 0 mismatches) and migrate_suite_parity (fallback=1 vs 0).\n"
+                          "4.5. Run migrate_mutate (alien-pit gate) and harden tests/slice for any survived_mutants.\n"
                           "5. Run migrate_bench (interleaved A/B); if speedup < " ts "x or call_reduction < 50%, "
                           "coalesce the caller loop or move allocations to a flat tape and repeat.\n"
                           "6. Finish with migrate_scorecard and migrate_render for read-only review.")))
@@ -335,7 +354,19 @@
                (tool-reply (cat (at vr 1) "\n" (j/encode-pretty (at vr 2))) t))))))
       (t (tool-reply (cat "unknown tool: " name) t))))
 
-  ;; Executes migrate_suite_parity, migrate_bench, migrate_scorecard, migrate_render, and migrate_playbook.
+  ;; Executes migrate_mutate via am_mutate, returning structured JSON + ASCII summary_report.
+  (def- exec-tool-mutate ((args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (let ((r (mut/run-mutate args)))
+      (cond
+        ((at r 0)
+         (let ((enriched (put (at r 2) "summary_report" (mut/format-mutate-report (at r 2)))))
+           (tool-reply (j/encode-pretty enriched) nil)))
+        ((has (at r 2) "total")
+         (let ((enriched (put (at r 2) "summary_report" (mut/format-mutate-report (at r 2)))))
+           (tool-reply (cat (at r 1) "\n" (j/encode-pretty enriched)) t)))
+        (t (tool-reply (at r 1) t)))))
+
+  ;; Executes migrate_suite_parity, migrate_bench, migrate_scorecard, migrate_render, migrate_playbook, migrate_mutate.
   (def- exec-tool-group-b ((name str) (args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
     (cond
       ((equal name "migrate_suite_parity")
@@ -390,6 +421,8 @@
                (t (tool-reply view nil)))))))
       ((equal name "migrate_playbook")
        (tool-reply (adv/playbook-text (j/jget-str args "topic" "overview")) nil))
+      ((equal name "migrate_mutate")
+       (exec-tool-mutate args))
       (t (tool-reply (cat "unknown tool: " name) t))))
 
   ;; Dispatches a tools/call request safely inside xa-try so failures never kill the MCP loop.

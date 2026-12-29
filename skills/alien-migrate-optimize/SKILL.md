@@ -17,6 +17,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 - Build: MCP `migrate_build` or `alien-migrate build --spec migrate.sexp --out <out>`
 - Verify: MCP `migrate_verify` or `alien-migrate verify --spec migrate.sexp --out <out> --ref <mod>`
 - Suite parity: MCP `migrate_suite_parity` or `alien-migrate parity --dir <repo> --fallback-env ALIEN_MIGRATE_FALLBACK --cmd "<test>"`
+- Mutate: MCP `migrate_mutate` or `alien-migrate mutate --target <file.als|file.aln> --test-cmd "<test>" [--build-cmd "<build>"] [--kinds boundary,cond_neg] [--min-score 8000]`
 - Bench: MCP `migrate_bench` or `alien-migrate bench --setup <s> --baseline-stmt <b> --alien-stmt <a> --json bench.json`
 - Scorecard: MCP `migrate_scorecard` or `alien-migrate scorecard --inputs a.json,b.json`
 - Render review view: MCP `migrate_render` or `alien-migrate render --file <src.als|src.aln> --target python`
@@ -63,6 +64,17 @@ never claim a speedup without an interleaved A/B JSON receipt.
    - Float `NaN`, `-0.0`, `Inf`, `-Inf`, and in-place mutable buffers.
    - Exact exception types (`ValueError`, `RuntimeError`, `OverflowError`).
 3. Run `migrate_suite_parity` with the repository's real test command and require exit code 0 under both `ALIEN_MIGRATE_FALLBACK=1` and `ALIEN_MIGRATE_FALLBACK=0`.
+
+## Phase 4.5: Mutation Gate (`alien-pit`)
+
+1. After `migrate_verify` and `migrate_suite_parity` pass, run `migrate_mutate` (or `alien-migrate mutate`) on the migrated `.als` or `.aln` slice to verify test strength and uncover redundant or dead logic:
+   - For Typed Alien-S (`.als`): pass `--build-cmd` (rebuilding the slice with `alien-migrate build`) and `--test-cmd` (running the slice's verification tests), without `--schemata`. Use `--kinds boundary,cond_neg` for the fast gate (or add `arith` for deeper numeric coverage).
+   - For hosted Pure-Alien (`.aln`): pass `--test-cmd` (and `--build-cmd` when compiled); `--schemata` is auto-enabled when requested or supported via `pit-active-id`.
+   - Enforce a mutation threshold such as `min_score: 8000` (80.00% bps) and require `meets_threshold == true`.
+2. Inspect every entry in `survived_mutants` (`fn`, `line`, `orig -> repl`, `repro_hint`):
+   - **Missing test coverage:** add targeted edge-case tests (boundary lengths, empty inputs, unequal slices, error branches) and re-run `migrate_mutate` with the mutant's `repro_hint` (`--lines L --kinds K`) until killed.
+   - **Dead or redundant branch in the slice:** simplify the `.als`/`.aln` code so the hot loop stays lean, then re-verify (`migrate_verify` + `migrate_suite_parity`) and re-run `migrate_mutate`.
+   - **Genuine equivalent mutant:** document or annotate with `; pit:ignore[<kind>]` only when mathematically invariant.
 
 ## Phase 5: Benchmark and Iterative Optimize Loop
 

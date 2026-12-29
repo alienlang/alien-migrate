@@ -11,6 +11,7 @@
 (import am_verify :as vrf)
 (import am_bench :as bnc)
 (import am_advise :as adv)
+(import am_mutate :as mut)
 (import am_mcp :as mcp)
 
 ;; True when string x appears in allowed flag list xs.
@@ -28,8 +29,8 @@
 (def- str-slice ((s0 str) (lo i64) (hi i64)) -> str
   (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- hi lo)) s0 lo hi)))
 
-;; Parses --flag value and --flag=value arguments fail-closed against allowed flag list.
-(def- parse-flags-strict ((args (list str)) (allowed (list str)) (m (map str str))) -> (vec any)
+;; Parses --flag value, --flag=value, and boolean --flag arguments fail-closed against allowed lists.
+(def- parse-flags-strict-ex ((args (list str)) (allowed (list str)) (bool-flags (list str)) (m (map str str))) -> (vec any)
   (if (null args)
     (vec t m "")
     (let ((tok (car args)))
@@ -41,18 +42,34 @@
              (let ((k (str-slice tok 0 eq-i))
                    (v (str-slice tok (fx+ eq-i 1) (len tok))))
                (cond
+                 ((str-in-list-p k bool-flags)
+                  (cond
+                    ((has m k) (vec nil m (cat "duplicate flag: " k)))
+                    ((or (equal v "true") (equal v "1"))
+                     (parse-flags-strict-ex (cdr args) allowed bool-flags (put m k "true")))
+                    ((or (equal v "false") (equal v "0"))
+                     (parse-flags-strict-ex (cdr args) allowed bool-flags (put m k "false")))
+                    (t (vec nil m (cat "invalid boolean value for flag " k ": " v)))))
                  ((not (str-in-list-p k allowed))
                   (vec nil m (cat "unknown flag: " k)))
                  ((has m k)
                   (vec nil m (cat "duplicate flag: " k)))
-                 (t (parse-flags-strict (cdr args) allowed (put m k v))))))
+                 (t (parse-flags-strict-ex (cdr args) allowed bool-flags (put m k v))))))
+            ((str-in-list-p tok bool-flags)
+             (if (has m tok)
+               (vec nil m (cat "duplicate flag: " tok))
+               (parse-flags-strict-ex (cdr args) allowed bool-flags (put m tok "true"))))
             ((not (str-in-list-p tok allowed))
              (vec nil m (cat "unknown flag: " tok)))
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
             ((null (cdr args))
              (vec nil m (cat "missing value for flag: " tok)))
-            (t (parse-flags-strict (cdr (cdr args)) allowed (put m tok (car (cdr args)))))))))))
+            (t (parse-flags-strict-ex (cdr (cdr args)) allowed bool-flags (put m tok (car (cdr args)))))))))))
+
+;; Parses --flag value and --flag=value arguments fail-closed against allowed flag list.
+(def- parse-flags-strict ((args (list str)) (allowed (list str)) (m (map str str))) -> (vec any)
+  (parse-flags-strict-ex args allowed nil m))
 
 ;; Returns flag value from map m or default fallback dflt.
 (def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
@@ -90,6 +107,7 @@
            "  scorecard  --inputs <a.json,b.json,...>\n"
            "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
            "  parity     --dir <work-dir> --fallback-env <ENV> --cmd <shell-cmd>\n"
+           "  mutate     --target <file> --test-cmd <cmd> [--build-cmd <cmd>] [--kinds <csv>] [--fn <csv>] [--lines <csv>] [--jobs <N>] [--min-score <BPS>] [--max <N>] [--schemata] [--json <out>] [--sarif <out>] [--pit-bin <bin>]\n"
            "  mcp\n"))
     0))
 
@@ -371,6 +389,66 @@
             (print-err (j/encode-pretty (at pr 2)))
             1))))))
 
+;; Parses ASCII digits of s0 into a non-negative i64, returning -1 on invalid input or overflow.
+(def- parse-nonneg-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (at s0 i)))
+      (if (and (fx>= c 48) (fx<= c 57) (fx<= acc 90000000000000000))
+        (parse-nonneg-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        -1))))
+
+;; Parses optional non-negative integer flag k in [min-v..max-v], returning #(ok val err).
+(def- parse-int-flag ((m (map str str)) (k str) (dflt i64) (min-v i64) (max-v i64)) -> (vec any)
+  (if (not (has m k))
+    (vec t dflt "")
+    (let* ((raw (get m k))
+           (v (if (fx> (len raw) 0) (parse-nonneg-loop raw 0 (len raw) 0) -1)))
+      (if (or (fx< v min-v) (fx> v max-v))
+        (vec nil 0 (cat "invalid value for " k ": " raw))
+        (vec t v "")))))
+
+;; Executes the `mutate` subcommand running alien-pit mutation testing on .aln or .als targets.
+(def- cmd-mutate ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((target (flag-or m "--target" ""))
+        (tcmd (flag-or m "--test-cmd" ""))
+        (jobs-r (parse-int-flag m "--jobs" 4 1 64))
+        (min-r (parse-int-flag m "--min-score" 0 0 10000))
+        (max-r (parse-int-flag m "--max" 0 0 100000)))
+    (cond
+      ((or (fx= (len target) 0) (fx= (len tcmd) 0))
+       (progn (print-err "mutate requires --target <file> and --test-cmd <cmd>") 1))
+      ((not (at jobs-r 0)) (progn (print-err (at jobs-r 2)) 2))
+      ((not (at min-r 0)) (progn (print-err (at min-r 2)) 2))
+      ((not (at max-r 0)) (progn (print-err (at max-r 2)) 2))
+      (t
+       (let* ((opts (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                      "target" target)
+                      "test_cmd" tcmd)
+                      "build_cmd" (flag-or m "--build-cmd" ""))
+                      "kinds" (flag-or m "--kinds" "boundary,cond_neg"))
+                      "fn" (flag-or m "--fn" ""))
+                      "lines" (flag-or m "--lines" ""))
+                      "jobs" (at jobs-r 1))
+                      "min_score" (at min-r 1))
+                      "max_mutants" (at max-r 1))
+                      "schemata" (j/json-bool (equal (flag-or m "--schemata" "false") "true")))
+                      "json_out" (flag-or m "--json" ""))
+                      "sarif_out" (flag-or m "--sarif" ""))
+                      "pit_bin" (flag-or m "--pit-bin" "")))
+              (res (mut/run-mutate opts)))
+         (cond
+           ((at res 0)
+            (write-stdout (mut/format-mutate-report (at res 2)))
+            0)
+           ((has (at res 2) "total")
+            (write-stdout (mut/format-mutate-report (at res 2)))
+            (print-err (cat "[FAIL] " (at res 1)))
+            2)
+           (t
+            (print-err (at res 1))
+            1)))))))
+
 ;; Executes the `scorecard` subcommand.
 (def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !try)
   (let ((ins (flag-or m "--inputs" "")))
@@ -421,6 +499,13 @@
           ((equal cmd "parity")
            (let ((pr (parse-flags-strict rest (list "--dir" "--fallback-env" "--cmd") (make-map))))
              (if (at pr 0) (cmd-parity (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "mutate")
+           (let ((pr (parse-flags-strict-ex rest
+                       (list "--target" "--test-cmd" "--build-cmd" "--kinds" "--fn" "--lines"
+                             "--jobs" "--min-score" "--max" "--json" "--sarif" "--pit-bin")
+                       (list "--schemata")
+                       (make-map))))
+             (if (at pr 0) (cmd-mutate (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "mcp")
            (let ((pr (parse-flags-strict rest nil (make-map))))
              (if (at pr 0) (mcp/run-mcp-server) (flag-err (at pr 2)))))

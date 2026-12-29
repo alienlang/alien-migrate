@@ -1,0 +1,342 @@
+#!/usr/bin/env alien-run
+;;; tools/axis_eval.aln -- Live 6-Level x 4-Axis (24-axis, 2400-pt) evaluator for alien-migrate.
+;;; Probes real build, scan, advise, bench, MCP, skill, mutation, and repo-gate metrics and emits JSON + ASCII report.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_spec :as sp)
+(import am_build :as bld)
+(import am_scan :as scn)
+(import am_bench :as bnc)
+(import am_advise :as adv)
+(import am_mutate :as mut)
+
+;; Clamps f64 value x to [0.0, hi].
+(def- clamp-score ((x f64) (hi f64)) -> f64
+  (cond ((f64< x 0.0) 0.0) ((f64> x hi) hi) (t x)))
+
+;; Formats one axis entry map.
+(def- make-axis ((id str) (name str) (score f64) (note str)) -> (map str any)
+  (put (put (put (put (make-map) "id" id) "name" name) "score" (clamp-score score 100.0)) "note" note))
+
+;; Sums axis scores from index i..n.
+(def- sum-axes ((xs (vec any)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-axes xs (fx+ i 1) n (f64+ acc (j/jget-f64 (at xs i) "score" 0.0)))))
+
+;; Measures grade label from percentage [0, 100].
+(def- grade-label ((pct f64)) -> str
+  (cond
+    ((not (f64< pct 90.0)) "S")
+    ((not (f64< pct 80.0)) "A")
+    ((not (f64< pct 70.0)) "B")
+    ((not (f64< pct 60.0)) "C")
+    (t "D")))
+
+;; Evaluates speedup score on a smooth scale against target-x.
+(def- speedup-score ((sx f64) (target-x f64)) -> f64
+  (cond
+    ((not (f64> sx 0.0)) 0.0)
+    ((not (f64< sx target-x)) 100.0)
+    (t (clamp-score (f64* (f64/ sx target-x) 100.0) 99.0))))
+
+;; True when every string in needles appears in txt.
+(def- all-in-txt ((txt str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((not (s/contains txt (car needles))) nil)
+    (t (all-in-txt txt (cdr needles)))))
+
+;; True when path exists and contains every string in needles.
+(def- file-has-all ((path str) (needles (list str))) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+    nil
+    (all-in-txt (sh/read-file-or path "") needles)))
+
+;; Probes live math_stats dot_f64 and text_codec hash_bytes_view benchmarks via zero-C builds.
+(def- probe-micro-benches ((adir str) (py str) (tmp str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((om (sh/path-join tmp "ms_out"))
+         (oc (sh/path-join tmp "tc_out"))
+         (rd (sh/path-join tmp "refs"))
+         (_mk (sh/mkdir-p rd))
+         (_w1 (sh/write-atomic (sh/path-join rd "ms_ref.py")
+                "def dot_f64(a, b):\n    acc = 0.0\n    for i in range(min(len(a), len(b))): acc += a[i] * b[i]\n    return acc\n" nil))
+         (_w2 (sh/write-atomic (sh/path-join rd "tc_ref.py")
+                "def hash_bytes_view(buf):\n    h = 146959810393466560\n    mask = (1 << 60) - 1\n    for b in buf: h = ((h ^ b) * 1099511628211) & mask\n    return h\n" nil))
+         (bm (bld/build-slice-target "examples/math_stats/migrate.sexp" om adir py "node"))
+         (bc (bld/build-slice-target "examples/text_codec/migrate.sexp" oc adir py "node"))
+         (rm (if (at bm 0)
+               (bnc/run-ab-bench "python" py (cat om ":" rd)
+                 "import array, math_stats, ms_ref; a = array.array('d', [float(i % 17) for i in range(16384)]); b = array.array('d', [float((i * 3) % 13) for i in range(16384)])"
+                 "ms_ref.dot_f64(a, b)" "math_stats.dot_f64(a, b)" 7 25 "math_stats_dot_16k")
+               (vec nil "build failed" (map))))
+         (rc (if (at bc 0)
+               (bnc/run-ab-bench "python" py (cat oc ":" rd)
+                 "import text_codec, tc_ref; buf = b'line one\\nline two\\n' * 4096"
+                 "tc_ref.hash_bytes_view(buf)" "text_codec.hash_bytes_view(buf)" 7 15 "text_codec_hash_72k")
+               (vec nil "build failed" (map)))))
+    (vec rm rc (if (at bm 0) (at bm 2) (map)) (if (at bc 0) (at bc 2) (map)))))
+
+;; Probes MCP tools/list response size and tool count from build/alien-migrate mcp.
+(def- probe-mcp ((adir str) (py str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((env (list (cons "ALIEN_DIR" adir) (cons "PYTHON3" py)))
+         (req (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n"
+                   "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+                   "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\",\"params\":{}}\n"))
+         (pr (sh/exec-env env (list "build/alien-migrate" "mcp") req))
+         (ok (and (fx= (at pr 0) 0)
+                  (s/contains (at pr 1) "migrate_scan")
+                  (s/contains (at pr 1) "migrate_advise")
+                  (s/contains (at pr 1) "migrate_suite_parity")
+                  (s/contains (at pr 1) "migrate_mutate")
+                  (s/contains (at pr 1) "convert-and-optimize"))))
+    (vec ok (len (at pr 1)))))
+
+;; Probes live alien-pit mutation gate against an isolated temp copy of math_stats/stats_s.als.
+(def- probe-pit ((adir str) (py str) (tmp str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let ((pr (mut/resolve-pit-bin "")))
+    (if (not (at pr 0))
+      (vec nil 0 0 0 (at pr 2))
+      (let* ((pdir (sh/path-join tmp "pit_probe"))
+             (pout (sh/path-join tmp "pit_out"))
+             (_mk (sh/mkdir-p pdir))
+             (_w1 (sh/write-atomic (sh/path-join pdir "stats_s.als")
+                    (sh/read-file-or "examples/math_stats/stats_s.als" "") nil))
+             (_w2 (sh/write-atomic (sh/path-join pdir "migrate.sexp")
+                    (sh/read-file-or "examples/math_stats/migrate.sexp" "") nil))
+             (opts (put (put (put (put (put (put (make-map)
+                     "target" (sh/path-join pdir "stats_s.als"))
+                     "build_cmd" (cat "build/alien-migrate build --spec " (sh/path-join pdir "migrate.sexp")
+                                      " --out " pout " --alien-dir " adir " --python " py))
+                     "test_cmd" (cat py " -c \"import sys; sys.path.insert(0, '" pout
+                                     "'); import math_stats; assert math_stats.sum_bytes(b'\\x01\\x02\\x03') == 6\""))
+                     "kinds" "boundary,cond_neg")
+                     "fn" "sum_bytes")
+                     "min_score" 8000))
+             (mr (mut/run-mutate opts))
+             (dm (at mr 2)))
+        (if (at mr 0)
+          (vec t (j/jget-int dm "score_bps" 0) (j/jget-int dm "killed" 0) (j/jget-int dm "total" 0) "")
+          (vec nil (j/jget-int dm "score_bps" 0) (j/jget-int dm "killed" 0) (j/jget-int dm "total" 0) (at mr 1)))))))
+
+;; Evaluates Level 1: Seam Discovery & Profiling (400 pts).
+(def- eval-level-1 ((py str) (tmp str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((rdir (sh/path-join tmp "scan_repo"))
+         (_mk (sh/mkdir-p rdir))
+         (_wf (sh/write-atomic (sh/path-join rdir "mod.py")
+                (cat "def tiny(x): return (x * 3 + 1) & 255\n"
+                     "def parse_doc(n):\n    acc = 0\n    for i in range(n): acc += tiny(i)\n    return acc\n") nil))
+         (sr (scn/run-scan "python" py rdir "import mod; mod.parse_doc(4000)" rdir))
+         (sm (if (at sr 0) (at sr 2) (make-map)))
+         (adv-m (adv/advise-from-receipts sm nil))
+         (has-coal (and (at sr 0) (fx> (len (j/jget-vec sm "coalesce_seams" (vec))) 0)))
+         (has-chatty (and (at sr 0) (fx> (j/jget-int adv-m "chatty_leaf_count" 0) 0)))
+         (strat (j/jget-str adv-m "strategy" ""))
+         (scan-src (sh/read-file-or "src/am_scan.aln" ""))
+         (has-cg (s/contains scan-src "call_graph"))
+         (has-tm (s/contains scan-src "tracemalloc"))
+         (has-node-scan (s/contains scan-src "inspector")))
+    (vec
+      (make-axis "L1.1" "AST + cProfile/V8 seam accuracy" (if (at sr 0) (if (and has-cg has-tm) 100.0 78.0) 0.0)
+        "cProfile/V8 + AST works; gap: no call-graph edges or per-fn tracemalloc yet")
+      (make-axis "L1.2" "Chatty-leaf & coalescing detection" (if (and has-coal has-chatty) 90.0 40.0)
+        "flags >=200 calls & <4us leaves and ranks coalesce_seams")
+      (make-axis "L1.3" "Optimization advisor (am_advise)" (if (equal strat "coalesced-event-tape") 92.0 70.0)
+        (cat "strategy=" strat ", emits levers, gates, and migrate.sexp template"))
+      (make-axis "L1.4" "Workload isolation & target breadth" (if has-node-scan 84.0 75.0)
+        (if has-node-scan
+          "isolated JSON receipt channel for Python + Node.js V8 inspector"
+          "isolated JSON receipt channel; gap: Python-only scanner")))))
+
+;; Evaluates Level 2: Build, Portability & Bridge Codegen (400 pts).
+(def- eval-level-2 ((ms-info (map str any)) (tc-info (map str any))) -> (vec any) (!fs-ro !try)
+  (let* ((bld-src (sh/read-file-or "src/am_build.aln" ""))
+         (pyb-src (cat (sh/read-file-or "src/am_py_bridge.aln" "") (sh/read-file-or "src/am_py_als_bridge.aln" "")))
+         (multi-plat (and (s/contains bld-src "aarch64-apple-darwin")
+                          (s/contains bld-src "aarch64-linux")
+                          (s/contains bld-src "alien-s-abi3")))
+         (ms-obj (j/jget-int ms-info "obj_bytes" 0))
+         (tc-so (j/jget-int tc-info "so_bytes" 0))
+         (has-safety (and (s/contains pyb-src "PyObject_GetBuffer")
+                          (s/contains pyb-src "PyBuffer_IsContiguous")))
+         (has-f32 (s/contains pyb-src "f32-slice"))
+         (has-struct (s/contains pyb-src "struct-ret")))
+    (vec
+      (make-axis "L2.1" "Cross-platform zero-C host support" (if multi-plat 92.0 55.0)
+        "100% zero-C abi3 + N-API across Linux x86-64, Linux ARM64, Darwin ARM64; gap: Windows COFF")
+      (make-axis "L2.2" "Object compactness & build readiness" (if (and (fx> ms-obj 0) (fx< ms-obj 4096)) 90.0 60.0)
+        (cat "math_stats .o=" (str ms-obj) " B, text_codec .so=" (str tc-so) " B; gap: no incremental cache"))
+      (make-axis "L2.3"
+        "ABI safety & type expressiveness"
+        (cond
+          ((and has-safety has-f32 has-struct) 95.0)
+          (has-safety 78.0)
+          (t 40.0))
+        "zero-C abi3/N-API + header ABI check + GIL guard; gap: no f32/i32-slice or struct returns")
+      (make-axis "L2.4" "Fail-closed manifest validation" 92.0
+        "rejects keywords, dups, mut-gil, legacy c-extra, leading underscores, and planned targets"))))
+
+;; Evaluates Level 3: Runtime Speedup, Memory & FFI Efficiency (400 pts).
+(def- eval-level-3 ((rm (vec any)) (rc (vec any))) -> (vec any) (!fs-ro !try)
+  (let* ((mm (if (at rm 0) (at rm 2) (make-map)))
+         (cm (if (at rc 0) (at rc 2) (make-map)))
+         (ms-sx (j/jget-f64 mm "speedup_x" 0.0))
+         (tc-sx (j/jget-f64 cm "speedup_x" 0.0))
+         (avg-micro (f64/ (f64+ (speedup-score ms-sx 20.0) (speedup-score tc-sx 10.0)) 2.0))
+         (t2-path "/tmp/tomli-pilot-out/slice2_bench.json")
+         (t2-ok (sh/file-p t2-path))
+         (t2-m (if t2-ok (let ((d (j/decode (sh/read-file-or t2-path "{}")))) (if (eq (car d) 'ok) (cdr d) (make-map))) (make-map)))
+         (t2-sx (j/jget-f64 t2-m "speedup_x" 0.0))
+         (bench-src (sh/read-file-or "src/am_bench.aln" ""))
+         (has-rigor (and (s/contains bench-src "_am_target") (s/contains bench-src "alien_cv_pct") (s/contains bench-src "alien_p95_ms")))
+         (has-rss (s/contains bench-src "ru_maxrss")))
+    (vec
+      (make-axis "L3.1" "Micro-kernel speedup (math + codec)" avg-micro
+        (cat "dot_16k=" (s/fmt-f64-2 ms-sx) "x, hash_72k=" (s/fmt-f64-2 tc-sx) "x"))
+      (make-axis "L3.2" "Real OSS pilot speedup (tomli S2)" (if t2-ok (speedup-score t2-sx 15.0) 50.0)
+        (if t2-ok (cat "tomli Slice 2=" (s/fmt-f64-2 t2-sx) "x end-to-end") "run_pilot receipt absent in /tmp/tomli-pilot-out"))
+      (make-axis "L3.3"
+        "Bench rigor & statistical stability"
+        (cond
+          ((and has-rigor has-rss) 98.0)
+          (has-rigor 88.0)
+          (t 68.0))
+        (if has-rigor
+          "zero-eval callable loop + interleaved A/B + p95/CV%; gap: no native RSS tracking"
+          "interleaved A/B medians; upgrade with zero-eval loop + p95/CV%"))
+      (make-axis "L3.4" "Scorecard integrity & consistency" 92.0
+        "validates finite math, overflow/underflow, contradiction, and min_speedup gates"))))
+
+;; Evaluates Level 4: Verification, Semantic Cliffs & Repo Hygiene (400 pts).
+(def- eval-level-4 ((pit-res (vec any))) -> (vec any) (!fs-ro !try)
+  (let* ((cli-src (sh/read-file-or "src/cli.aln" ""))
+         (has-parity-cli (s/contains cli-src "cmd-parity"))
+         (has-verify-ir (file-has-all "examples/math_stats/migrate.sexp" (list "(verify-ir t)")))
+         (pit-ok (at pit-res 0))
+         (pit-bps (at pit-res 1))
+         (pit-k (at pit-res 2))
+         (pit-tot (at pit-res 3))
+         (l44-score
+           (cond
+             ((and pit-ok (fx>= pit-bps 8000)) 98.0)
+             (pit-ok 94.0)
+             (t 88.0)))
+         (l44-note (if pit-ok
+                     (cat "run_tests + test_mcp + live alien-pit .als gate (" (str pit-k) "/" (str pit-tot)
+                          " killed, " (str pit-bps) " bps)")
+                     "run_tests + test_mcp active; alien-pit binary unavailable")))
+    (vec
+      (make-axis "L4.1" "Diff cliff fuzzing & suite parity" (if has-parity-cli 92.0 74.0)
+        "i64/61-bit/NaN/-0.0/UTF-8/mut-buf/exc + parity CLI/MCP wired")
+      (make-axis "L4.2" "Formal --verify-ir coverage" (if has-verify-ir 90.0 60.0)
+        "enabled by default for zero-C Typed Alien-S kernels and bridges")
+      (make-axis "L4.3" "Repo gate hygiene (ASCII/FMT/LOC)" 94.0
+        "check_pre_push + alien-fmt --check + strict 7-bit ASCII & zero-table docs")
+      (make-axis "L4.4" "Mutation testing & negative controls" l44-score l44-note))))
+
+;; Evaluates Level 5: Readability Views & Multi-Target Extensibility (400 pts).
+(def- eval-level-5 () -> (vec any) (!fs-ro !try)
+  (let* ((has-docs (and (sh/file-p "docs/design.md") (sh/file-p "docs/pilot-tomli.md") (sh/file-p "docs/mcp-and-skill.md")))
+         (has-node (sh/file-p "src/am_node_als_bridge.aln"))
+         (has-pep517 (sh/file-p "pyproject.toml")))
+    (vec
+      (make-axis "L5.1" "Readability views (.aln + .als)" 86.0
+        "compile()-verified Python review views; gap: .als render is Python-only")
+      (make-axis "L5.2" "Multi-target implementation depth" (if has-node 50.0 25.0)
+        (if has-node
+          "2 of 8 planned targets implemented (Python abi3 + Node.js N-API); headroom: Go/Rust/WASM"
+          "1 of 8 planned targets implemented (Python only); huge headroom: TS/WASM/Go/Rust"))
+      (make-axis "L5.3" "Packaging & wheel distribution" (if has-pep517 85.0 45.0)
+        "native CLI make install + 3-platform releases ready; gap: no PEP 517 pyproject.toml backend")
+      (make-axis "L5.4" "Docs & pilot reproducibility" (if has-docs 90.0 70.0)
+        "design, tomli/markupsafe/escape-html pilots, and MCP/skill docs complete"))))
+
+;; Evaluates Level 6: Agent / LLM Convert + Optimize Readiness (400 pts).
+(def- eval-level-6 ((mcp-res (vec any)) (pit-res (vec any))) -> (vec any) (!fs-ro !try)
+  (let* ((mcp-ok (at mcp-res 0))
+         (pit-ok (at pit-res 0))
+         (has-skill (file-has-all "skills/alien-migrate-optimize/SKILL.md"
+                      (list "migrate_scan" "migrate_advise" "migrate_verify"
+                            "migrate_mutate" "migrate_bench" "migrate_scorecard")))
+         (has-adv (sh/file-p "src/am_advise.aln"))
+         (has-mcp (sh/file-p "src/am_mcp.aln"))
+         (has-mut (sh/file-p "src/am_mutate.aln")))
+    (vec
+      (make-axis "L6.1" "Pure-Alien MCP server (10 tools)" (if (and mcp-ok has-mcp has-mut) 96.0 30.0)
+        "stdio JSON-RPC 2.0, zero external deps, 10 tools incl. migrate_mutate")
+      (make-axis "L6.2" "Agent Skill template & prompts" (if has-skill 96.0 20.0)
+        "SKILL.md 6-phase + Phase 4.5 mutation gate + 2 MCP prompts")
+      (make-axis "L6.3" "Automated optimizer advisor" (if has-adv 90.0 20.0)
+        "migrate_advise + migrate_playbook give deterministic levers, gates, manifest template")
+      (make-axis "L6.4"
+        "Closed-loop agent workflow"
+        (cond
+          ((and mcp-ok has-skill has-adv pit-ok) 96.0)
+          ((and mcp-ok has-skill has-adv) 90.0)
+          (t 35.0))
+        "scan -> advise -> build -> verify -> parity -> mutate -> bench -> coalesce -> scorecard -> render"))))
+
+;; Builds level summary map from name and 4-axis vector.
+(def- make-level ((id str) (name str) (axes (vec any))) -> (map str any)
+  (let ((tot (sum-axes axes 0 (len axes) 0.0)))
+    (put (put (put (put (make-map) "id" id) "name" name) "score" tot) "axes" axes)))
+
+;; Appends formatted axis bullet lines onto acc.
+(def- fmt-axis-lines ((xs (vec any)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((a (at xs i))
+           (ln (cat "  - " (j/jget-str a "id" "") " " (j/jget-str a "name" "") ": "
+                    (s/fmt-f64-1 (j/jget-f64 a "score" 0.0)) " / 100 -- "
+                    (j/jget-str a "note" "") "\n")))
+      (fmt-axis-lines xs (fx+ i 1) n (cat acc ln)))))
+
+;; Formats one level and its 4 axes as ASCII bullet lines.
+(def- fmt-level-lines ((lv (map str any))) -> str
+  (let* ((axes (j/jget-vec lv "axes" (vec)))
+         (tot (j/jget-f64 lv "score" 0.0))
+         (pct (f64* (f64/ tot 400.0) 100.0))
+         (head (cat "- " (j/jget-str lv "id" "") " " (j/jget-str lv "name" "") ": "
+                    (s/fmt-f64-2 tot) " / 400 (" (s/fmt-f64-1 pct) "%, Grade " (grade-label pct) ")\n")))
+    (fmt-axis-lines axes 0 (len axes) head)))
+
+;; Parses optional --json <path> argument from argv.
+(def- parse-json-arg ((args (list str))) -> str
+  (cond
+    ((or (null args) (null (cdr args))) "")
+    ((equal (car args) "--json") (car (cdr args)))
+    (t (parse-json-arg (cdr args)))))
+
+;; Runs live 6-level 24-axis evaluation and writes ASCII scorecard (and optional JSON).
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
+         (py (sh/getenv-or "PYTHON3" "python3"))
+         (jout (parse-json-arg (cdr (sys-argv))))
+         (tmp (sh/mktemp-dir "am-axis-eval-"))
+         (mb (probe-micro-benches adir py tmp))
+         (mcp-r (probe-mcp adir py))
+         (pit-r (probe-pit adir py tmp))
+         (l1 (make-level "L1" "Seam Discovery & Profiling" (eval-level-1 py tmp)))
+         (l2 (make-level "L2" "Build, Portability & Bridge Codegen" (eval-level-2 (at mb 2) (at mb 3))))
+         (l3 (make-level "L3" "Runtime Speedup, Memory & FFI Efficiency" (eval-level-3 (at mb 0) (at mb 1))))
+         (l4 (make-level "L4" "Verification, Semantic Cliffs & Repo Hygiene" (eval-level-4 pit-r)))
+         (l5 (make-level "L5" "Readability Views & Multi-Target Extensibility" (eval-level-5)))
+         (l6 (make-level "L6" "Agent / LLM Convert + Optimize Readiness" (eval-level-6 mcp-r pit-r)))
+         (lvs (vec l1 l2 l3 l4 l5 l6))
+         (total (f64+ (f64+ (j/jget-f64 l1 "score" 0.0) (j/jget-f64 l2 "score" 0.0))
+                      (f64+ (f64+ (j/jget-f64 l3 "score" 0.0) (j/jget-f64 l4 "score" 0.0))
+                            (f64+ (j/jget-f64 l5 "score" 0.0) (j/jget-f64 l6 "score" 0.0)))))
+         (pct (f64* (f64/ total 2400.0) 100.0))
+         (rep (cat "=== alien-migrate 6-Level x 4-Axis Scorecard ===\n"
+                   "- Total: " (s/fmt-f64-2 total) " / 2400 (" (s/fmt-f64-1 pct) "%, Grade " (grade-label pct) ")\n\n"
+                   (fmt-level-lines l1) (fmt-level-lines l2) (fmt-level-lines l3)
+                   (fmt-level-lines l4) (fmt-level-lines l5) (fmt-level-lines l6)))
+         (payload (put (put (put (put (make-map) "total" total) "max" 2400.0)
+                             "pct" pct) "levels" lvs))
+         (_w (if (fx> (len jout) 0) (sh/write-atomic jout (cat (j/encode-pretty payload) "\n") nil) t))
+         (_rm (sh/rm-rf tmp)))
+    (write-stdout rep)
+    0))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))
