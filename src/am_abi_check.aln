@@ -180,38 +180,49 @@
       (or (equal act "size_t") (equal act "int64_t"))
       (equal exp act)))
 
-  ;; True when C symbol sym collides with a CPython abi3 import or bridge-reserved symbol.
-  (def- reserved-bridge-sym-p ((sym str) (ext-mod str)) -> bool
-    (or (equal sym (cat "PyInit_" ext-mod))
-        (s/starts-with sym "PyInit_")
-        (s/starts-with sym "am_pyfn_")
-        (s/starts-with sym "am_g_")
-        (equal sym "am_py_init_mod")
-        (equal sym "PyModule_Create2")
-        (equal sym "PyLong_AsLongLong")
-        (equal sym "PyLong_FromLongLong")
-        (equal sym "PyLong_AsUnsignedLongLong")
-        (equal sym "PyLong_FromUnsignedLongLong")
-        (equal sym "PyFloat_AsDouble")
-        (equal sym "PyFloat_FromDouble")
-        (equal sym "PyObject_IsTrue")
-        (equal sym "PyBool_FromLong")
-        (equal sym "PyUnicode_AsUTF8AndSize")
-        (equal sym "PyObject_GetBuffer")
-        (equal sym "PyBuffer_IsContiguous")
-        (equal sym "PyBuffer_Release")
-        (equal sym "PyErr_Occurred")
-        (equal sym "PyErr_SetString")
-        (equal sym "PyEval_SaveThread")
-        (equal sym "PyEval_RestoreThread")
-        (equal sym "Py_IncRef")
-        (equal sym "PyExc_TypeError")
-        (equal sym "PyExc_ValueError")
-        (equal sym "PyExc_OverflowError")
-        (equal sym "PyExc_RuntimeError")
-        (equal sym "PyExc_IndexError")
-        (equal sym "PyBytes_Type")
-        (equal sym "_Py_NoneStruct")))
+  ;; True when C symbol sym collides with a host-runtime import or bridge-reserved symbol.
+  (def- reserved-bridge-sym-p ((sym str) (ext-mod str) (target str)) -> bool
+    (if (equal target "node")
+      (or (equal sym "napi_register_module_v1")
+          (equal sym "node_api_module_get_api_version_v1")
+          (s/starts-with sym "am_napifn_")
+          (s/starts-with sym "am_napi_")
+          (s/starts-with sym "am_g_")
+          (s/starts-with sym "napi_")
+          (equal sym "malloc")
+          (equal sym "free"))
+      (or (equal sym (cat "PyInit_" ext-mod))
+          (s/starts-with sym "PyInit_")
+          (s/starts-with sym "am_pyfn_")
+          (s/starts-with sym "am_g_")
+          (equal sym "am_py_init_mod")
+          (equal sym "PyModule_Create2")
+          (equal sym "PyLong_AsLongLong")
+          (equal sym "PyLong_FromLongLong")
+          (equal sym "PyLong_AsUnsignedLongLong")
+          (equal sym "PyLong_FromUnsignedLongLong")
+          (equal sym "PyFloat_AsDouble")
+          (equal sym "PyFloat_FromDouble")
+          (equal sym "PyObject_IsTrue")
+          (equal sym "PyBool_FromLong")
+          (equal sym "PyUnicode_AsUTF8AndSize")
+          (equal sym "PyUnicode_Type")
+          (equal sym "PyType_IsSubtype")
+          (equal sym "PyObject_GetBuffer")
+          (equal sym "PyBuffer_IsContiguous")
+          (equal sym "PyBuffer_Release")
+          (equal sym "PyErr_Occurred")
+          (equal sym "PyErr_SetString")
+          (equal sym "PyEval_SaveThread")
+          (equal sym "PyEval_RestoreThread")
+          (equal sym "Py_IncRef")
+          (equal sym "PyExc_TypeError")
+          (equal sym "PyExc_ValueError")
+          (equal sym "PyExc_OverflowError")
+          (equal sym "PyExc_RuntimeError")
+          (equal sym "PyExc_IndexError")
+          (equal sym "PyBytes_Type")
+          (equal sym "_Py_NoneStruct"))))
 
   ;; Advances past leading ASCII whitespace starting at index i.
   (def- skip-ws-fwd ((s0 str) (i i64) (n i64)) -> i64
@@ -286,17 +297,19 @@
         (extract-var-syms-loop (s/split-char body 44) nil))))
 
   ;; Checks extracted declared symbol names against reserved bridge symbols (skipping only matching res-pfx symbols).
-  (def- check-sym-collisions ((syms (list str)) (res-pfx str) (ext-mod str)) -> (vec any)
+  (def- check-sym-collisions ((syms (list str)) (res-pfx str) (ext-mod str) (target str)) -> (vec any)
     (if (null syms)
       (vec t "")
       (let ((sym (car syms)))
         (cond
           ((and (fx> (len res-pfx) 0) (s/starts-with sym res-pfx))
-           (check-sym-collisions (cdr syms) res-pfx ext-mod))
-          ((reserved-bridge-sym-p sym ext-mod)
+           (check-sym-collisions (cdr syms) res-pfx ext-mod target))
+          ((reserved-bridge-sym-p sym ext-mod target)
            (vec nil (cat "ABI mismatch: kernel header declaration '" sym
-                         "' collides with reserved CPython abi3 bridge symbol")))
-          (t (check-sym-collisions (cdr syms) res-pfx ext-mod))))))
+                         "' collides with reserved "
+                         (if (equal target "node") "Node-API" "CPython abi3")
+                         " bridge symbol")))
+          (t (check-sym-collisions (cdr syms) res-pfx ext-mod target))))))
 
   ;; Extracts the top-level declaration fragment from clean (handling trailing "} sym;" after a struct closing brace).
   (def- line-decl-fragment ((clean str) (depth i64) (dnext i64)) -> str
@@ -316,7 +329,7 @@
         (t clean))))
 
   ;; Checks every top-level declaration (depth 0, ending in ';') for collisions with reserved bridge symbols.
-  (def- check-reserved-collisions-loop ((lines (list str)) (depth i64) (res-pfx str) (ext-mod str)) -> (vec any)
+  (def- check-reserved-collisions-loop ((lines (list str)) (depth i64) (res-pfx str) (ext-mod str) (target str)) -> (vec any)
     (if (null lines)
       (vec t "")
       (let* ((clean (s/trim (strip-block-comments-loop (car lines) 0 (len (car lines)) nil
@@ -327,15 +340,15 @@
              (dnext (if (fx< d1 0) 0 d1))
              (frag (line-decl-fragment clean depth dnext)))
         (if (fx= (len frag) 0)
-          (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod)
-          (let ((r (check-sym-collisions (extract-decl-syms frag) res-pfx ext-mod)))
+          (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod target)
+          (let ((r (check-sym-collisions (extract-decl-syms frag) res-pfx ext-mod target)))
             (if (not (at r 0))
               r
-              (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod)))))))
+              (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod target)))))))
 
-  ;; Checks all top-level kernel header declarations for collisions with bridge CPython imports or PyInit_*.
-  (def- check-reserved-collisions ((lines (list str)) (res-pfx str) (ext-mod str)) -> (vec any)
-    (check-reserved-collisions-loop lines 0 res-pfx ext-mod))
+  ;; Checks all top-level kernel header declarations for collisions with bridge host-runtime imports.
+  (def- check-reserved-collisions ((lines (list str)) (res-pfx str) (ext-mod str) (target str)) -> (vec any)
+    (check-reserved-collisions-loop lines 0 res-pfx ext-mod target))
 
   ;; Compares expected vs actual C parameter type lists slot by slot.
   (def- check-param-slots ((fn-nm str) (idx i64) (exps (list str)) (acts (list str))) -> (vec any)
@@ -348,9 +361,9 @@
                      ": manifest expects '" (car exps) "', kernel header has '" (car acts) "'")))
       (t (check-param-slots fn-nm (fx+ idx 1) (cdr exps) (cdr acts)))))
 
-  ;; Verifies one non-custom-c manifest export against parsed header declarations.
+  ;; Verifies one non-custom-als manifest export against parsed header declarations.
   (def- verify-one-fn ((mode str) (f sp/FnSpec) (decls (map str any))) -> (vec any)
-    (if (fx> (len (sp/fnspec-custom-c f)) 0)
+    (if (fx> (len (sp/fnspec-custom-als f)) 0)
       (vec t "")
       (let ((cnm (sp/fnspec-c-name f))
             (pnm (sp/fnspec-host-name f)))
@@ -379,14 +392,15 @@
           r
           (verify-fns-loop mode (cdr fs) decls)))))
 
-  ;; Verifies all non-custom-c exports in spec against compiler-emitted C header text hdr-text.
+  ;; Verifies all non-custom-als exports in spec against compiler-emitted C header text hdr-text.
   (def verify-kernel-header-abi ((spec sp/SliceSpec) (hdr-text str)) -> (vec any)
     (let* ((mode (sp/slicespec-mode spec))
            (nm (sp/slicespec-name spec))
+           (tgt (sp/slicespec-target spec))
            (ext-mod (cat "_" nm "_alien"))
            (res-pfx (if (equal mode "alien-lib") (cat nm "_alien_") ""))
            (lines (s/split-char hdr-text 10))
-           (col (check-reserved-collisions lines res-pfx ext-mod)))
+           (col (check-reserved-collisions lines res-pfx ext-mod tgt)))
       (if (not (at col 0))
         col
         (let ((decls (parse-header-decls-loop lines res-pfx (map))))

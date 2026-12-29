@@ -1,0 +1,31 @@
+(migrate-slice
+  (name "markupsafe_alien")
+  (target python)
+  (mode alien-s)
+  (source "html_escape.als")
+  (host-module "markupsafe_alien")
+  (fallback-env "ALIEN_MIGRATE_FALLBACK")
+  (opt "-O2")
+  (verify-ir t)
+  (als-extra "markupsafe_bridge.als")
+  (exports
+    (fn "html_escape_len"
+      (c-name "html_escape_len")
+      (params (src bytes) (quote_style i64))
+      (return i64)
+      (gil-release t)
+      (doc "Compute escaped UTF-8 length for src using 8-byte SWAR scanning."))
+    (fn "html_escape_write"
+      (c-name "html_escape_write")
+      (params (src bytes) (dst mut-bytes) (quote_style i64))
+      (return i64)
+      (gil-release nil)
+      (doc "Single-pass HTML entity escape into a caller-owned byte buffer."))
+    (fn "escape_inner"
+      (c-name "html_escape_len")
+      (custom-als "am_pyfn_escape_inner")
+      (params (s str))
+      (return i64)
+      (gil-release nil)
+      (py-sig "(s: str, /) -> str")
+      (doc "Drop-in zero-C abi3 replacement for markupsafe._native._escape_inner / _speedups._escape_inner."))))

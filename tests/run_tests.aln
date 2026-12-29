@@ -12,7 +12,6 @@
 (import am_scan :as scn)
 (import am_verify :as vrf)
 (import am_bench :as bnc)
-(import tomli_c_extra :as tce)
 
 ;; Asserts cond is truthy, printing [FAIL] and returning nil on failure.
 (def- chk ((ok bool) (label str)) -> bool !io
@@ -225,15 +224,12 @@
          (chk (s/contains view "tmp_s1[0]") "render: threads renamed local-buf into subsequent statements")
          (chk (s/contains view "else None") "render: preserves non-else final cond test"))))
 
-;; Tests tomli pilot Slices 1 & 2 offline including 250-deep 1 MiB thread stack, parse_float, and surrogates.
+;; Tests tomli pilot Slices 1 & 2 offline (100% zero-C Pure Alien-S abi3) including 250-deep 1 MiB thread stack, parse_float, and surrogates.
 (def- test-tomli-pilot-offline ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((s1-out (sh/path-join tmp "tomli_s1"))
          (s2-out (sh/path-join tmp "tomli_s2"))
-         (_mk2 (sh/mkdir-p s2-out))
-         (_wm (sh/write-atomic (sh/path-join s2-out "tomli_materializer.inc")
-                               (tce/emit-tomli-materializer-c) nil))
          (b1 (bld/build-slice "examples/tomli_pilot/slice1.sexp" s1-out adir py "/nonexistent/cc"))
-         (b2 (bld/build-slice "examples/tomli_pilot/slice2.sexp" s2-out adir py cc))
+         (b2 (bld/build-slice "examples/tomli_pilot/slice2.sexp" s2-out adir py "/nonexistent/cc"))
          (py-chk
            (cat "import sys, threading, tomllib\n"
                 "sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2])\n"
@@ -279,12 +275,13 @@
                 "    except ValueError:\n"
                 "        assert hit[0]\n"
                 "print('TOMLI_OFFLINE_OK')\n")))
-    (if (not (and (chk (at b1 0) "tomli_pilot Slice 1: build + --verify-ir")
-                  (chk (at b2 0) "tomli_pilot Slice 2: build + --verify-ir + py-sig stub")))
+    (if (not (and (chk (at b1 0) "tomli_pilot Slice 1: zero-C abi3 build + --verify-ir")
+                  (chk (and (at b2 0) (not (sh/file-p (sh/path-join s2-out "tomli_tape_pybridge.c"))))
+                       "tomli_pilot Slice 2: zero-C abi3 build + als-extra + --verify-ir + py-sig stub")))
       nil
       (let* ((pr (sh/exec-cmd (list py "-c" py-chk s1-out s2-out) ""))
              (stub (sh/read-file-or (sh/path-join s2-out "tomli_tape.pyi") "")))
-        (and (chk (s/contains stub "dict[str, Any]") "tomli_pilot Slice 2: custom-c .pyi uses explicit py-sig")
+        (and (chk (s/contains stub "dict[str, Any]") "tomli_pilot Slice 2: custom-als .pyi uses explicit py-sig")
              (chk (and (fx= (at pr 0) 0) (s/contains (at pr 1) "TOMLI_OFFLINE_OK"))
                   "tomli_pilot offline: 70-part keys, 250-deep 1 MiB thread, parse_float, surrogates, invalid rejects"))))))
 
@@ -504,7 +501,7 @@
                       "except TypeError as e: assert 'got 1' in str(e), str(e)\n"
                       "assert m.str_len_utf8('') == 0 and m.str_len_utf8('a\\x00b') == 3 and m.str_len_utf8('\\u00e9') == 2\n"
                       "try: m.str_len_utf8(123); raise AssertionError('non-str')\n"
-                      "except TypeError: pass\n"
+                      "except TypeError as e: assert \"'s'\" in str(e), str(e)\n"
                       "ba2 = bytearray(b'hello')\n"
                       "try: m.two_bufs(ba2, 123); raise AssertionError('2nd bad')\n"
                       "except TypeError: pass\n"
@@ -569,13 +566,13 @@
          (_bc (sh/exec-cmd (list (at tools 1) "--lib-dir" (at tools 3) "--lib-dir" "src"
                                  "--file" "src/cli.aln" "--bin" cli-bin) ""))
          (out-ldok (sh/path-join tmp "out_ld_bare"))
-         (r-ldok (sh/exec-cmd (list "env" "LD=ld" cli-bin "build"
+         (r-ldok (sh/exec-cmd (list "env" "LD=ld" "CC=/nonexistent/cc" cli-bin "build"
                                     "--spec" "examples/math_stats/migrate.sexp" "--out" out-ldok
-                                    "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+                                    "--alien-dir" adir "--python" py) ""))
          (out-ldbad (sh/path-join tmp "out_ld_bad"))
-         (r-ldbad (sh/exec-cmd (list "env" "LD=/nonexistent/ld" cli-bin "build"
+         (r-ldbad (sh/exec-cmd (list "env" "LD=/nonexistent/ld" "CC=/nonexistent/cc" cli-bin "build"
                                      "--spec" "examples/math_stats/migrate.sexp" "--out" out-ldbad
-                                     "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+                                     "--alien-dir" adir "--python" py) ""))
          (ft-py (sh/path-join tmp "fake_ft_py.sh"))
          (_wft (sh/write-atomic ft-py
                  "#!/bin/sh\nprintf '{\"inc\":\"/nonexistent\",\"ext\":\".cpython-314t.so\",\"abi3\":\"\",\"abi3_err\":\"gil_disabled=True\",\"ver\":\"3.14.0\"}\\n'\n"
@@ -600,7 +597,7 @@
          (chk (and (not (at r-ft 0)) (s/contains (at r-ft 1) "gil_disabled=True") (not (sh/dir-p out-ft)))
               "Python ABI gate: free-threaded / non-abi3 interpreter fails closed before creating out-dir"))))
 
-;; Tests R3 hardening: bridge-symbol collision, c-extra typed adapter, atomic rebuild on failure, and long-name diagnostics.
+;; Tests R3 hardening: bridge-symbol collision, zero-C als-extra custom entrypoint, legacy c-extra rejection, atomic rebuild, and long-name diagnostics.
 (def- test-r3-hardening ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((d (sh/path-join tmp "r3_hard_src"))
          (_mk (sh/mkdir-p d))
@@ -618,30 +615,41 @@
                       "  (exports (fn \"ok_fn\" (c-name \"ok_fn\") (params (x int)) (return int))))\n")
                  nil))
          (r-col (bld/build-slice sp-col (sh/path-join tmp "out_col") adir py "/nonexistent/cc"))
-         (_wca (sh/write-atomic (sh/path-join d "cex.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n" nil))
-         (_wci (sh/write-atomic (sh/path-join d "cex_extra.inc")
-                 "static int64_t add2_adapter(int64_t a, int64_t b) { return raw_add(a, b) + 1; }\n" nil))
-         (sp-cex (sh/path-join d "cex.sexp"))
-         (_wsx (sh/write-atomic sp-cex
-                 (cat "(migrate-slice (name \"cex_adap\") (target python) (mode alien-s)\n"
-                      "  (source \"cex.als\") (host-module \"cex_adap\") (opt \"-O2\") (verify-ir t)\n"
-                      "  (c-extra \"cex_extra.inc\")\n"
-                      "  (exports (fn \"add2\" (c-name \"add2_adapter\") (params (a i64) (b i64)) (return i64))))\n")
+         (_wca (sh/write-atomic (sh/path-join d "aex.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n" nil))
+         (_wci (sh/write-atomic (sh/path-join d "aex_extra.als")
+                 (cat "(extern-c ax_raw_add ((a i64) (b i64)) -> i64 \"raw_add\")\n"
+                      "(extern-c ax_as_ll ((o i64)) -> i64 \"PyLong_AsLongLong\")\n"
+                      "(extern-c ax_from_ll ((v i64)) -> i64 \"PyLong_FromLongLong\")\n"
+                      "(def ax_add2 ((self i64) (args (ptr u64)) (nargs i64)) -> i64\n"
+                      "  (attrs (link-name \"ax_add2\"))\n"
+                      "  (if (!= nargs 2) (return 0))\n"
+                      "  (let* ((a i64 (ax_as_ll (ptr-load-u64 args 0)))\n"
+                      "         (b i64 (ax_as_ll (ptr-load-u64 args 1))))\n"
+                      "    (return (ax_from_ll (+ (ax_raw_add a b) 1)))))\n")
                  nil))
-         (out-cex (sh/path-join tmp "out_cex"))
-         (r-cex (bld/build-slice sp-cex out-cex adir py cc))
-         (p-cex (if (at r-cex 0)
-                  (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import cex_adap; assert cex_adap.add2(20, 21) == 42; print('CEX_OK')" out-cex) "")
+         (sp-aex (sh/path-join d "aex.sexp"))
+         (_wsx (sh/write-atomic sp-aex
+                 (cat "(migrate-slice (name \"aex_adap\") (target python) (mode alien-s)\n"
+                      "  (source \"aex.als\") (host-module \"aex_adap\") (opt \"-O2\") (verify-ir t)\n"
+                      "  (als-extra \"aex_extra.als\")\n"
+                      "  (exports (fn \"raw_add\" (c-name \"raw_add\") (params (a i64) (b i64)) (return i64))\n"
+                      "           (fn \"add2\" (c-name \"raw_add\") (custom-als \"ax_add2\") (params (a i64) (b i64)) (return i64))))\n")
+                 nil))
+         (out-aex (sh/path-join tmp "out_aex"))
+         (r-aex (bld/build-slice sp-aex out-aex adir py "/nonexistent/cc"))
+         (p-aex (if (at r-aex 0)
+                  (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import aex_adap; assert aex_adap.add2(20, 21) == 42 and aex_adap.raw_add(20, 21) == 41; print('AEX_OK')" out-aex) "")
                   (vec 1 "" "")))
+         (r-leg (sp/parse-slice-spec "(migrate-slice (name \"leg\") (target python) (mode alien-s) (source \"aex.als\") (c-extra \"x.inc\") (exports (fn \"f\" (params (a i64)) (return i64))))"))
          (cli-bin (sh/path-join tmp "am_cli_r3"))
          (tools (bld/resolve-alien-tools adir))
          (_bc (sh/exec-cmd (list (at tools 1) "--lib-dir" (at tools 3) "--lib-dir" "src"
                                  "--file" "src/cli.aln" "--bin" cli-bin) ""))
          (out-at (sh/path-join tmp "out_atomic"))
          (r-at1 (bld/build-slice "examples/math_stats/migrate.sexp" out-at adir py "/nonexistent/cc"))
-         (r-at2 (sh/exec-cmd (list "env" "LD=/usr/bin/false" cli-bin "build"
+         (r-at2 (sh/exec-cmd (list "env" "LD=/usr/bin/false" "CC=/nonexistent/cc" cli-bin "build"
                                    "--spec" "examples/math_stats/migrate.sexp" "--out" out-at
-                                   "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+                                   "--alien-dir" adir "--python" py) ""))
          (p-at (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import math_stats as m; assert m.sum_bytes(b'abc') == 294; print('ATOMIC_OK')" out-at) ""))
          (lnm "long_export_name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_end")
          (_wln (sh/write-atomic (sh/path-join d "long.als") (cat "(def " lnm " ((x i64)) -> i64 (return x))\n") nil))
@@ -670,8 +678,10 @@
                  (vec 1 "" ""))))
     (and (chk (and (not (at r-col 0)) (s/contains (at r-col 1) "collides with reserved CPython"))
               "header ABI check: extra kernel export PyObject_IsTrue rejected fail-closed")
-         (chk (and (at r-cex 0) (fx= (at p-cex 0) 0) (s/contains (at p-cex 1) "CEX_OK"))
-              "c-extra adapter: typed C adapter not in kernel header builds and runs via cc")
+         (chk (and (at r-aex 0) (fx= (at p-aex 0) 0) (s/contains (at p-aex 1) "AEX_OK"))
+              "als-extra adapter: zero-C Typed Alien-S custom entrypoint links via ld with /nonexistent/cc")
+         (chk (and (not (at r-leg 0)) (s/contains (at r-leg 2) "Zero-C Rule"))
+              "spec zero-C gate: legacy c-extra fails closed pointing to als-extra")
          (chk (and (at r-at1 0) (not (fx= (at r-at2 0) 0))
                    (s/contains (cat (at r-at2 1) (at r-at2 2)) "zero-C abi3 ld link failed")
                    (fx= (at p-at 0) 0) (s/contains (at p-at 1) "ATOMIC_OK"))
@@ -679,44 +689,63 @@
          (chk (and (at r-ln 0) (fx= (at p-ln 0) 0) (s/contains (at p-ln 1) "LONG_OK"))
               "long export name: 141-char name raises and preserves 'got 0' and 'failed with error code -42'"))))
 
-;; Tests publish transaction safety, package shadowing detection, and struct/fn-ptr collision scanning.
+;; Tests publish preflight safety, package shadowing, symlinked PYTHONPYCACHEPREFIX, and struct/fn-ptr collisions.
 (def- test-r4-publish-and-collision ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((d (sh/path-join tmp "r4_src"))
          (_mk (sh/mkdir-p d))
          (_wk (sh/write-atomic (sh/path-join d "k.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n" nil))
-         (_wi (sh/write-atomic (sh/path-join d "extra.inc")
-                "static int64_t add2_adapter(int64_t a, int64_t b) { return raw_add(a, b) + 1; }\n" nil))
-         (sp-c (sh/path-join d "with_c.sexp"))
-         (_w1 (sh/write-atomic sp-c
+         (_wk2 (sh/write-atomic (sh/path-join d "k2.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ (+ a b) 1)))\n" nil))
+         (sp-1 (sh/path-join d "s1.sexp"))
+         (_w1 (sh/write-atomic sp-1
                 (cat "(migrate-slice (name \"pub_s\") (target python) (mode alien-s)\n"
-                     "  (source \"k.als\") (host-module \"pub_s\") (opt \"-O2\") (verify-ir t)\n"
-                     "  (c-extra \"extra.inc\")\n"
-                     "  (exports (fn \"add2\" (c-name \"add2_adapter\") (params (a i64) (b i64)) (return i64))))\n")
+                     "  (source \"k2.als\") (host-module \"pub_s\") (opt \"-O2\") (verify-ir t)\n"
+                     "  (exports (fn \"add2\" (c-name \"raw_add\") (params (a i64) (b i64)) (return i64))))\n")
                 nil))
-         (sp-z (sh/path-join d "zero_c.sexp"))
-         (_w2 (sh/write-atomic sp-z
+         (sp-2 (sh/path-join d "s2.sexp"))
+         (_w2 (sh/write-atomic sp-2
                 (cat "(migrate-slice (name \"pub_s\") (target python) (mode alien-s)\n"
                      "  (source \"k.als\") (host-module \"pub_s\") (opt \"-O2\") (verify-ir t)\n"
                      "  (exports (fn \"raw_add\" (c-name \"raw_add\") (params (a i64) (b i64)) (return i64))))\n")
                 nil))
          (out-p (sh/path-join tmp "out_pub_coll"))
-         (r1 (bld/build-slice sp-c out-p adir py cc))
-         (_mb (sh/mkdir-p (sh/path-join out-p "_pub_s_alien.abi3.so")))
-         (r2 (bld/build-slice sp-z out-p adir py "/nonexistent/cc"))
+         (r1 (bld/build-slice sp-1 out-p adir py "/nonexistent/cc"))
+         (_rmso (sh/rm-rf (sh/path-join out-p "pub_s.pyi")))
+         (_mb (sh/mkdir-p (sh/path-join out-p "pub_s.pyi")))
+         (r2 (bld/build-slice sp-2 out-p adir py "/nonexistent/cc"))
          (p-ok (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import pub_s; assert pub_s.add2(20, 21) == 42; print('PUB_OK')" out-p) ""))
          (out-s (sh/path-join tmp "out_shadow"))
          (_ms (sh/mkdir-p (sh/path-join out-s "math_stats")))
          (_ws (sh/write-atomic (sh/path-join (sh/path-join out-s "math_stats") "__init__.py") "BACKEND='fake'\n" nil))
          (r-sh (bld/build-slice "examples/math_stats/migrate.sexp" out-s adir py "/nonexistent/cc"))
+         (out-np (sh/path-join tmp "out_nonpkg"))
+         (_mnp (sh/mkdir-p (sh/path-join out-np "math_stats")))
+         (r-np (bld/build-slice "examples/math_stats/migrate.sexp" out-np adir py "/nonexistent/cc"))
          (out-es (sh/path-join tmp "out_ext_shadow"))
          (_mes (sh/mkdir-p (sh/path-join out-es "_math_stats_alien")))
+         (_wes (sh/write-atomic (sh/path-join (sh/path-join out-es "_math_stats_alien") "__init__.py") "" nil))
          (r-esh (bld/build-slice "examples/math_stats/migrate.sexp" out-es adir py "/nonexistent/cc"))
          (out-rc (sh/path-join tmp "out_rcpt_dir"))
-         (r-rc1 (bld/build-slice sp-c out-rc adir py cc))
+         (r-rc1 (bld/build-slice sp-1 out-rc adir py "/nonexistent/cc"))
          (_rmrc (sh/rm-rf (sh/path-join out-rc "build_receipt.json")))
          (_mkrc (sh/mkdir-p (sh/path-join out-rc "build_receipt.json")))
-         (r-rc2 (bld/build-slice sp-z out-rc adir py "/nonexistent/cc"))
+         (r-rc2 (bld/build-slice sp-2 out-rc adir py "/nonexistent/cc"))
          (p-rc (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import pub_s; assert pub_s.add2(20, 21) == 42; print('RCPT_OK')" out-rc) ""))
+         (p-sym (sh/exec-cmd (list py "-c"
+                  (cat "import importlib.util, os, subprocess, sys\n"
+                       "tmp, adir = sys.argv[1], sys.argv[2]\n"
+                       "py = sys.executable\n"
+                       "ro, lo, pc = os.path.join(tmp, 'sym_ro'), os.path.join(tmp, 'sym_lo'), os.path.join(tmp, 'sym_pc')\n"
+                       "os.makedirs(ro); os.makedirs(pc); os.symlink(ro, lo)\n"
+                       "ext = os.path.join(tmp, 'ext_wrap.py'); open(ext, 'w').write('BACKEND=1\\n')\n"
+                       "os.symlink(ext, os.path.join(ro, 'math_stats.py'))\n"
+                       "env = dict(os.environ, PYTHONPYCACHEPREFIX=pc)\n"
+                       "pp = subprocess.check_output([py, '-c', 'import importlib.util, os, sys; print(importlib.util.cache_from_source(os.path.join(os.path.realpath(sys.argv[1]), \"math_stats.py\")))', lo], env=env, text=True).strip()\n"
+                       "os.makedirs(pp, exist_ok=True)\n"
+                       "r = subprocess.run([os.path.join(tmp, 'am_cli_r3'), 'build', '--spec', 'examples/math_stats/migrate.sexp', '--out', lo, '--alien-dir', adir, '--python', py], env=env, capture_output=True, text=True)\n"
+                       "assert r.returncode != 0 and 'bytecode cache path is a directory' in (r.stdout + r.stderr)\n"
+                       "assert os.path.islink(os.path.join(ro, 'math_stats.py'))\n"
+                       "print('SYM_PYC_OK')\n")
+                  tmp adir) ""))
          (sp-ab (at (sp/parse-slice-spec (sh/read-file-or "examples/math_stats/migrate.sexp" "")) 1))
          (sp-tc (at (sp/parse-slice-spec (sh/read-file-or "examples/text_codec/migrate.sexp" "")) 1))
          (base-h (cat "int64_t sum_bytes(const uint8_t *buf_base, size_t buf_len);\n"
@@ -737,14 +766,16 @@
          (c-cb2 (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t helper_ok(int64_t (*am_g_input)(int64_t));\n")))
          (c-pm (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t helper_ok(int64_t am_g_input);\n"))))
     (and (chk (and (at r1 0) (not (at r2 0)) (fx= (at p-ok 0) 0) (s/contains (at p-ok 1) "PUB_OK"))
-              "publish preflight: destination directory collision preserves previous c-extra extension intact")
+              "publish preflight: destination directory collision preserves previous extension intact")
          (chk (and (at r-rc1 0) (not (at r-rc2 0)) (fx= (at p-rc 0) 0) (s/contains (at p-rc 1) "RCPT_OK"))
               "publish preflight: build_receipt.json directory collision preserves previous extension intact")
-         (chk (and (not (at r-sh 0)) (s/contains (at r-sh 1) "shadowing"))
-              "destination gate: existing package directory shadowing wrapper fails closed before publish")
+         (chk (and (not (at r-sh 0)) (s/contains (at r-sh 1) "shadowing") (at r-np 0))
+              "destination gate: __init__.py package dir fails closed while non-package subdir is allowed")
          (chk (and (not (at r-esh 0)) (s/contains (at r-esh 1) "shadowing")
                    (not (sh/file-p (sh/path-join out-es "math_stats.py"))))
-              "destination gate: existing _<slice>_alien/ package directory fails closed before publish")
+              "destination gate: existing _<slice>_alien/__init__.py package directory fails closed before publish")
+         (chk (and (fx= (at p-sym 0) 0) (s/contains (at p-sym 1) "SYM_PYC_OK"))
+              "publish preflight: symlinked out + symlinked wrapper + PYTHONPYCACHEPREFIX .pyc dir fails closed preserving symlink")
          (chk (and (not (at c-st 0)) (s/contains (at c-st 1) "collides with reserved CPython")
                    (not (at c-fp 0)) (s/contains (at c-fp 1) "collides with reserved CPython")
                    (at c-gl-ok 0)
@@ -755,10 +786,376 @@
                    (at c-pm 0))
               "header ABI check: rejects struct/fn-ptr/alien-lib-comma/post-brace/cb-fn collisions while allowing valid decls"))))
 
+;; Tests --target node end-to-end: scan, zero-C N-API build (alien-s + alien-lib), verify, bench, render, ABI checks, and cross-compile.
+(def- test-node-target ((adir str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "node_src"))
+         (_mk (sh/mkdir-p d))
+         (_wref (sh/write-atomic (sh/path-join d "ref_math.js")
+                  (cat "module.exports = {\n"
+                       "  sum_bytes(buf) { let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i]; return s; },\n"
+                       "  count_byte(buf, t) { const bt = BigInt(t); let c = 0; for (let i = 0; i < buf.length; i++) if (BigInt(buf[i]) === bt) c++; return c; },\n"
+                       "  dot_f64(a, b) { const n = Math.min(a.length, b.length); let s = 0; for (let i = 0; i < n; i++) s += a[i] * b[i]; return s; },\n"
+                       "  saxpy_inplace(alpha, x, y) { if (x.length !== y.length) throw new Error('len mismatch'); for (let i = 0; i < x.length; i++) y[i] += alpha * x[i]; return x.length; },\n"
+                       "};\n")
+                  nil))
+         (_wsc (sh/write-atomic (sh/path-join d "hot.js")
+                 "function hotLoop(n) { let s = 0; for (let i = 0; i < n; i++) s += (i * 31) ^ (i >>> 3); return s; }\nmodule.exports = { hotLoop };\n"
+                 nil))
+         (scn-r (scn/run-scan "node" nd d (cat "const h = require('" (sh/path-join d "hot.js") "'); for (let k = 0; k < 200; k++) h.hotLoop(20000);") ""))
+         (out-nm (sh/path-join tmp "out_node_math"))
+         (b-nm (bld/build-slice-target "examples/node_math/migrate.sexp" out-nm adir "python3" nd))
+         (sp-nm (at (sp/parse-slice-spec (sh/read-file-or "examples/node_math/migrate.sexp" "")) 1))
+         (vf-nm (if (at b-nm 0) (vrf/run-diff-fuzz nd sp-nm out-nm d "ref_math" 80) (vec nil "build failed" (map))))
+         (bn-nm (if (at b-nm 0)
+                  (bnc/run-ab-bench "node" nd ""
+                    (cat "const ref = require('" (sh/path-join d "ref_math.js") "');\n"
+                         "const aln = require('" (sh/path-join out-nm "node_math.js") "');\n"
+                         "const a = new Float64Array(4096), b = new Float64Array(4096);\n"
+                         "for (let i = 0; i < a.length; i++) { a[i] = i * 0.25; b[i] = (i % 7) - 3; }\n")
+                    "ref.dot_f64(a, b)" "aln.dot_f64(a, b)" 5 20 "node_math dot_f64")
+                  (vec nil "build failed" (map))))
+         (_wcp (sh/write-atomic (sh/path-join d "codec.aln") (sh/read-file-or "examples/text_codec/codec.aln" "") nil))
+         (_wnl (sh/write-atomic (sh/path-join d "codec_n.sexp")
+                 (cat "(migrate-slice (name \"text_codec_n\") (target node) (mode alien-lib)\n"
+                      "  (source \"codec.aln\")\n"
+                      "  (host-module \"text_codec_n\") (opt \"-O2\")\n"
+                      "  (exports (fn \"count_lines_view\" (c-name \"count_lines_view\") (params (buf bytes)) (return i64))\n"
+                      "           (fn \"clamp_val\" (c-name \"clamp_val\") (params (x int) (lo int) (hi int)) (return int))))\n")
+                 nil))
+         (out-nl (sh/path-join tmp "out_node_lib"))
+         (b-nl (bld/build-slice-target (sh/path-join d "codec_n.sexp") out-nl adir "python3" nd))
+         (p-nl (if (at b-nl 0)
+                 (sh/exec-cmd (list nd "-e"
+                   (cat "const m = require(process.argv[1]);\n"
+                        "const assert = require('assert');\n"
+                        "assert.strictEqual(m.BACKEND, 'alien');\n"
+                        "assert.strictEqual(m.count_lines_view(Buffer.from('a\\nb\\nc\\n')), 3);\n"
+                        "assert.strictEqual(m.clamp_val(50, 0, 10), 10);\n"
+                        "assert.throws(() => m.clamp_val(5, 10, 0));\n"
+                        "assert.throws(() => m.count_lines_view(123), TypeError);\n"
+                        "assert.throws(() => m.count_lines_view(), TypeError);\n"
+                        "assert.throws(() => m.count_lines_view(Buffer.from('a'), 1), TypeError);\n"
+                        "console.log('NODE_LIB_OK');\n")
+                   (sh/path-join out-nl "text_codec_n.js")) "")
+                 (vec 1 "" "")))
+         (c-ncol (abi/verify-kernel-header-abi sp-nm
+                   (cat "int64_t sum_bytes(const uint8_t *buf_base, size_t buf_len);\n"
+                        "int64_t count_byte(const uint8_t *buf_base, size_t buf_len, int64_t target);\n"
+                        "double dot_f64(const double *a_base, size_t a_len, const double *b_base, size_t b_len);\n"
+                        "int64_t saxpy_inplace(double alpha, const double *x_base, size_t x_len, double *y_base, size_t y_len);\n"
+                        "int64_t napi_create_int64(int64_t a);\n")))
+         (tools (bld/resolve-alien-tools adir))
+         (abin (at tools 1))
+         (nb-als (sh/path-join out-nm "node_math_nodebridge.als"))
+         (xa64 (if (at b-nm 0)
+                 (sh/exec-cmd (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
+                                    "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
+                                    "--file" nb-als "--out-obj" (sh/path-join tmp "node_a64.o")) "")
+                 (vec 1 "" "")))
+         (xmac (if (at b-nm 0)
+                 (sh/exec-cmd (list abin "--alien-s" "--target" "aarch64-apple-darwin" "-O2"
+                                    "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
+                                    "--file" nb-als "--out-obj" (sh/path-join tmp "node_mac.o")) "")
+                 (vec 1 "" ""))))
+    (and (chk (and (at scn-r 0) (equal (j/jget-str (at scn-r 2) "target" "") "node"))
+              "node scan: built-in V8 inspector CPU profiler discovers JS seams")
+         (chk (and (at b-nm 0)
+                   (not (sh/file-p (sh/path-join out-nm "node_math_nodebridge.c")))
+                   (sh/file-p (sh/path-join out-nm "_node_math_alien.node"))
+                   (sh/file-p (sh/path-join out-nm "node_math.d.ts"))
+                   (sh/file-p (sh/path-join out-nm "node_math.render.js")))
+              "node build (alien-s): zero-C N-API .node + .js + .d.ts + .render.js (0 .c, 0 cc, 0 node-gyp)")
+         (chk (at vf-nm 0) "node verify: differential fuzz 0 mismatches across Buffer/Uint8Array/Float64Array")
+         (chk (and (at bn-nm 0) (f64> (j/jget-f64 (at bn-nm 2) "speedup_x" 0.0) 0.0))
+              "node bench: interleaved A/B benchmark produces valid scorecard-compatible receipt")
+         (chk (and (at b-nl 0) (fx= (at p-nl 0) 0) (s/contains (at p-nl 1) "NODE_LIB_OK"))
+              "node build (alien-lib): zero-C N-API error propagation, type checks, and exact arity enforcement")
+         (chk (and (not (at c-ncol 0)) (s/contains (at c-ncol 1) "collides with reserved Node-API"))
+              "node header ABI check: reserved napi_* symbol collision rejected fail-closed")
+         (chk (and (fx= (at xa64 0) 0) (fx= (at xmac 0) 0))
+              "node zero-C N-API bridge: cross-compiles cleanly to aarch64-linux and aarch64-apple-darwin"))))
+
+;; Tests markupsafe (Python zero-C abi3) and escape-html (Node zero-C N-API) sharing html_escape.als offline.
+(def- test-shared-html-pilots ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((out-ms (sh/path-join tmp "out_markupsafe"))
+         (b-ms (bld/build-slice "examples/markupsafe_pilot/migrate.sexp" out-ms adir py "/nonexistent/cc"))
+         (p-ms (if (at b-ms 0)
+                 (sh/exec-cmd (list py "-c"
+                   (cat "import sys; sys.path.insert(0, sys.argv[1]); import markupsafe_alien as m\n"
+                        "assert m.BACKEND == 'alien'\n"
+                        "s = 'clean ascii text without entities'\n"
+                        "assert m.escape_inner(s) is s\n"
+                        "assert m.escape_inner('a&<b>\"\\'c') == 'a&amp;&lt;b&gt;&#34;&#39;c'\n"
+                        "assert m.escape_inner('x' + chr(0xd800) + '<&>') == 'x' + chr(0xd800) + '&lt;&amp;&gt;'\n"
+                        "print('MS_PILOT_OK')\n")
+                   out-ms) "")
+                 (vec 1 "" "")))
+         (out-eh (sh/path-join tmp "out_escape_html"))
+         (b-eh (bld/build-slice-target "examples/escape_html_pilot/migrate.sexp" out-eh adir py nd))
+         (p-eh (if (at b-eh 0)
+                 (sh/exec-cmd (list nd "-e"
+                   (cat "const m = require(process.argv[1]);\n"
+                        "const assert = require('assert');\n"
+                        "assert.strictEqual(m.BACKEND, 'alien');\n"
+                        "assert.strictEqual(m.escapeHtml(undefined), 'undefined');\n"
+                        "assert.strictEqual(m.escapeHtml(null), 'null');\n"
+                        "assert.strictEqual(m.escapeHtml(42), '42');\n"
+                        "assert.strictEqual(m.escapeHtml('a&<b>\"\\'c'), 'a&amp;&lt;b&gt;&quot;&#39;c');\n"
+                        "assert.strictEqual(m.escapeHtml('hello'.repeat(300)), 'hello'.repeat(300));\n"
+                        "console.log('EH_PILOT_OK');\n")
+                   (sh/path-join out-eh "escape_html_alien.js")) "")
+                 (vec 1 "" ""))))
+    (and (chk (and (at b-ms 0) (fx= (at p-ms 0) 0) (s/contains (at p-ms 1) "MS_PILOT_OK"))
+              "markupsafe_pilot (python): zero-C abi3 escape_inner zero-copy, entities, and lone-surrogate parity")
+         (chk (and (at b-eh 0) (fx= (at p-eh 0) 0) (s/contains (at p-eh 1) "EH_PILOT_OK"))
+              "escape_html_pilot (node): zero-C N-API escapeHtml sharing html_escape.als with full JS coercion"))))
+
+;; Tests R2 hardening across TOML, MarkupSafe, escape-html, and Node bridge/verify/bench/scan/spec/publish.
+(def- test-r2-hardening ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "r2"))
+         (_mk (sh/mkdir-p d))
+         (out-t2 (sh/path-join d "tomli2"))
+         (_bt2 (bld/build-slice "examples/tomli_pilot/slice2.sexp" out-t2 adir py "/nonexistent/cc"))
+         (p-t2 (sh/exec-cmd (list py "-B" "-c"
+                 (cat "import datetime, sys; sys.path.insert(0, sys.argv[1]); import tomli_tape as tt\n"
+                      "fb = lambda s, pf: {'fb': True}\n"
+                      "for off in range(150):\n"
+                      "    doc = ('#' + 'x' * (off - 2) + '\\n!') if off >= 2 else (' ' * off + '!')\n"
+                      "    assert tt.loads_fast(doc, float, fb) == {'fb': True}, f'failed at off={off}'\n"
+                      "LongCls = type('a' * 119 + '\\u00e9', (), {})\n"
+                      "try:\n"
+                      "    tt.loads_fast(LongCls(), float, fb)\n"
+                      "    raise AssertionError('expected TypeError')\n"
+                      "except TypeError:\n"
+                      "    pass\n"
+                      "orig_date = datetime.date\n"
+                      "try:\n"
+                      "    assert tt.loads_fast('d = 2026-12-29', float, fb)['d'] == orig_date(2026, 12, 29)\n"
+                      "    datetime.date = lambda y, m, d: ('patched', y, m, d)\n"
+                      "    assert tt.loads_fast('d = 2026-12-29', float, fb)['d'] == ('patched', 2026, 12, 29)\n"
+                      "finally:\n"
+                      "    datetime.date = orig_date\n"
+                      "print('TOMLI_R2_OK')\n")
+                 out-t2) ""))
+         (out-ms (sh/path-join d "ms2"))
+         (_bms (bld/build-slice "examples/markupsafe_pilot/migrate.sexp" out-ms adir py "/nonexistent/cc"))
+         (p-ms (sh/exec-cmd (list py "-B" "-c"
+                 (cat "import sys; sys.path.insert(0, sys.argv[1]); import markupsafe_alien as m\n"
+                      "class S(str): pass\n"
+                      "x = S('\\ud800')\n"
+                      "assert m.escape_inner(x) is x\n"
+                      "print('MS_R2_OK')\n")
+                 out-ms) ""))
+         (out-eh (sh/path-join d "eh2"))
+         (_beh (bld/build-slice-target "examples/escape_html_pilot/migrate.sexp" out-eh adir py nd))
+         (p-eh (sh/exec-cmd (list nd "-e"
+                 (cat "const m = require(process.argv[1]), assert = require('assert');\n"
+                      "assert.strictEqual(m.escapeHtml('\\ud800<&'), '\\ud800&lt;&amp;');\n"
+                      "assert.strictEqual(m.escapeHtml('\\ud800'), '\\ud800');\n"
+                      "assert.strictEqual(m.escapeHtml({ valueOf(){ return '<a>'; }, toString(){ return '<b>'; } }), '&lt;a&gt;');\n"
+                      "console.log('EH_R2_OK');\n")
+                 (sh/path-join out-eh "escape_html_alien.js")) ""))
+         (_wk (sh/write-atomic (sh/path-join d "edge_k.als")
+                (cat "(def id_i64 ((x i64)) -> i64 (return x))\n"
+                     "(def id_u64 ((x u64)) -> u64 (return x))\n"
+                     "(def mul_i64 ((a i64) (b i64)) -> i64 (return (* a b)))\n"
+                     "(def sum_b ((s (slice u8))) -> i64 (let ((i i64 0) (acc i64 0) (n i64 (len s))) (while (< i n) (set! acc (+ acc (at s i))) (set! i (+ i 1))) (return acc)))\n")
+                nil))
+         (_we (sh/write-atomic (sh/path-join d "edge.sexp")
+                (cat "(migrate-slice (name \"edge_n\") (target node) (mode alien-s) (source \"edge_k.als\")\n"
+                     "  (host-module \"edge_n\") (fallback-module \"@scope/escape-html\") (opt \"-O2\")\n"
+                     "  (exports (fn \"id_i64\" (params (x i64)) (return i64))\n"
+                     "           (fn \"id_u64\" (params (x u64)) (return u64))\n"
+                     "           (fn \"mul_i64\" (params (a i64) (b i64)) (return i64))\n"
+                     "           (fn \"sum_b\" (params (s bytes)) (return i64))))\n")
+                nil))
+         (out-ed (sh/path-join d "out_edge"))
+         (b-ed (bld/build-slice-target (sh/path-join d "edge.sexp") out-ed adir py nd))
+         (p-ed (sh/exec-cmd (list nd "-e"
+                 (cat "const m = require(process.argv[1]), assert = require('assert');\n"
+                      "assert.strictEqual(m.mul_i64(3037000499, 3037000499), 9223372030926249001n);\n"
+                      "assert.strictEqual(m.id_i64(9007199254740993n), 9007199254740993n);\n"
+                      "assert.strictEqual(m.id_i64(42), 42);\n"
+                      "for (const bad of [1.5, -0.5, NaN, Infinity, 1e300, 9007199254740992]) assert.throws(() => m.id_i64(bad), RangeError);\n"
+                      "for (const bad of [-0.5, -1, 1.5, NaN, Infinity, 2**64, 1n << 64n]) assert.throws(() => m.id_u64(bad), RangeError);\n"
+                      "assert.strictEqual(m.sum_b(Buffer.from([1, 2, 3])), 6);\n"
+                      "assert.strictEqual(m.sum_b(new Uint8Array([4, 5])), 9);\n"
+                      "assert.strictEqual(m.sum_b(new Int8Array([1, 2])), 3);\n"
+                      "for (const bad of [new DataView(new ArrayBuffer(8)), new Uint16Array(4), new Float64Array(2)]) assert.throws(() => m.sum_b(bad), TypeError);\n"
+                      "console.log('EDGE_NODE_OK');\n")
+                 (sh/path-join out-ed "edge_n.js")) ""))
+         (_wbadx (sh/write-atomic (sh/path-join d "bad_extra.als") "(def other_sym () -> i64 (return 0))\n" nil))
+         (_wbads (sh/write-atomic (sh/path-join d "bad_custom.sexp")
+                   (cat "(migrate-slice (name \"bad_cn\") (target node) (mode alien-s) (source \"edge_k.als\")\n"
+                        "  (als-extra \"bad_extra.als\") (host-module \"bad_cn\")\n"
+                        "  (exports (fn \"miss\" (custom-als \"am_missing_cb\") (params (x i64)) (return i64))))\n")
+                   nil))
+         (b-miss (bld/build-slice-target (sh/path-join d "bad_custom.sexp") (sh/path-join d "out_miss") adir py nd))
+         (esm-dir (sh/path-join d "esm_pkg"))
+         (_mkesm (sh/mkdir-p esm-dir))
+         (_wesm (sh/write-atomic (sh/path-join esm-dir "package.json") "{\"type\":\"module\"}\n" nil))
+         (b-esm (bld/build-slice-target (sh/path-join d "edge.sexp") (sh/path-join esm-dir "out") adir py nd))
+         (esm-cjs (sh/path-join esm-dir "out_cjs"))
+         (_mkec (sh/mkdir-p esm-cjs))
+         (_wec (sh/write-atomic (sh/path-join esm-cjs "package.json") "{\"type\":\"commonjs\"}\n" nil))
+         (b-ecjs (bld/build-slice-target (sh/path-join d "edge.sexp") esm-cjs adir py nd))
+         (esm-sym-tgt (sh/path-join esm-dir "sym_out"))
+         (_mkst (sh/mkdir-p esm-sym-tgt))
+         (esm-link (sh/path-join d "esm_sym_link"))
+         (_sl (sh/exec-cmd (list nd "-e" "require('fs').symlinkSync(process.argv[1], process.argv[2])" esm-sym-tgt esm-link) ""))
+         (b-esym (bld/build-slice-target (sh/path-join d "edge.sexp") esm-link adir py nd))
+         (sp-ed (at (sp/parse-slice-spec (sh/read-file-or (sh/path-join d "edge.sexp") "")) 1))
+         (v-self (vrf/run-diff-fuzz nd sp-ed out-ed out-ed "_edge_n_alien.node" 5))
+         (_wrefb (sh/write-atomic (sh/path-join d "bad_ref.js")
+                   (cat "class OtherError extends Error {}\n"
+                        "module.exports = { sum_bytes: b => { let s=0; for (const x of b) s+=x; return s; },\n"
+                        "  count_byte: (b, t) => { let c=0; for (const x of b) if (x===t) c++; return c; },\n"
+                        "  dot_f64: (a, b) => { let s=0; for (let i=0;i<Math.min(a.length,b.length);i++) s+=a[i]*b[i]; return s; },\n"
+                        "  saxpy_inplace: (al, x, y) => { if (x.length !== y.length) throw new OtherError('sub'); for (let i=0;i<x.length;i++) y[i]+=al*x[i]; return x.length; } };\n")
+                   nil))
+         (out-nm2 (sh/path-join d "out_nm2"))
+         (_bnm2 (bld/build-slice-target "examples/node_math/migrate.sexp" out-nm2 adir py nd))
+         (sp-nm2 (at (sp/parse-slice-spec (sh/read-file-or "examples/node_math/migrate.sexp" "")) 1))
+         (v-exc (vrf/run-diff-fuzz nd sp-nm2 out-nm2 d "bad_ref" 10))
+         (_wrefl (sh/write-atomic (sh/path-join d "lossy_ref.js")
+                   (cat "const m64 = (a,b) => { const r = BigInt.asIntN(64, BigInt(a) * BigInt(b)); return (r >= -9007199254740991n && r <= 9007199254740991n) ? Number(r) : r; };\n"
+                        "module.exports = { id_i64: x => Number(x), id_u64: x => BigInt(x), mul_i64: m64, sum_b: b => b.reduce((a,c)=>a+c,0) };\n")
+                   nil))
+         (v-lossy (vrf/run-diff-fuzz nd sp-ed out-ed d "lossy_ref" 5))
+         (bn-bi (bnc/run-ab-bench "node" nd "" (cat "const m = require('" (sh/path-join out-ed "edge_n.js") "');")
+                  "123n" "m.id_u64(123n)" 3 5 "bigint_bench"))
+         (bn-nan (bnc/run-ab-bench "node" nd "" "" "NaN" "Infinity" 3 5 "nan_inf_mismatch"))
+         (bn-dt (bnc/run-ab-bench "node" nd "" "" "new Date(0)" "new Date(123456)" 3 5 "date_mismatch"))
+         (bn-arr (bnc/run-ab-bench "node" nd "" "" "[1]" "({0: 1})" 3 5 "arr_obj_mismatch")))
+    (and (chk (and (fx= (at p-t2 0) 0) (s/contains (at p-t2 1) "TOMLI_R2_OK"))
+              "tomli R2: offset 0..150 sweep (incl. byte 89), UTF-8 type-name cap, and dynamic datetime lookup")
+         (chk (and (fx= (at p-ms 0) 0) (s/contains (at p-ms 1) "MS_R2_OK"))
+              "markupsafe R2: clean lone-surrogate str subclass preserves identity")
+         (chk (and (fx= (at p-eh 0) 0) (s/contains (at p-eh 1) "EH_R2_OK"))
+              "escape-html R2: UTF-16 preserves lone surrogates and exact JS '' + x default-hint coercion")
+         (chk (and (at b-ed 0) (fx= (at p-ed 0) 0) (s/contains (at p-ed 1) "EDGE_NODE_OK"))
+              "node R2: npm fallback specifiers, exact safe-int RangeError, lossless i64 BigInt, strict bytes TypedArray")
+         (chk (and (not (at b-miss 0)) (s/contains (at b-miss 1) "missing custom-als symbol"))
+              "node R2: missing custom-als symbol fails closed before linking")
+         (chk (and (not (at b-esm 0)) (s/contains (at b-esm 1) "ESM package") (not (sh/dir-p (sh/path-join esm-dir "out")))
+                   (not (at b-esym 0)) (s/contains (at b-esym 1) "ESM package") (at b-ecjs 0))
+              "node R2: ESM dir & existing symlink fail closed with ESM msg while output-dir commonjs package.json succeeds")
+         (chk (and (not (at v-self 0)) (not (at v-exc 0)) (not (at v-lossy 0)))
+              "node R2: verify refuses self-comparison, catches Error subclass mismatch, and isolates id_i64 BigInt rounding")
+         (chk (and (at bn-bi 0) (not (at bn-nan 0)) (not (at bn-dt 0)) (not (at bn-arr 0))
+                   (equal (j/jget-str (at bn-bi 2) "heap_metric" "") "signed_net_heap_used_delta"))
+              "node R2: bench handles BigInt parity, rejects NaN/Date/Array mismatches, reports signed net heap delta"))))
+
+;; Tests R3 hardening: scan boundary, CLI version/--cc, --preserve-symlinks rollback, BOM/node_modules, FIFO refusal, and plain-JS i64 verify.
+(def- test-node-r3-hardening ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "r3_node_hard"))
+         (_mk (sh/mkdir-p d))
+         (tools (bld/resolve-alien-tools adir))
+         (cli-bin (sh/path-join d "am_r3_cli"))
+         (_bc (sh/exec-cmd (list (at tools 1) "--lib-dir" (at tools 3) "--lib-dir" "src" "--file" "src/cli.aln" "--bin" cli-bin) ""))
+         (sr1 (sh/path-join d "scan-root"))
+         (sr2 (sh/path-join d "scan-root-other"))
+         (_mks1 (sh/mkdir-p sr1))
+         (_mks2 (sh/mkdir-p sr2))
+         (_ws2 (sh/write-atomic (sh/path-join sr2 "f.js") "exports.h = function foreignHot() { let x=1; for (let i=0; i<1e7; i++) x=(x^i)>>>0; return x; };\n" nil))
+         (scn-sib (scn/run-scan "node" nd sr1 (cat "require('" (sh/path-join sr2 "f.js") "').h();") ""))
+         (ver-f (s/trim (sh/read-file-or "VERSION" "")))
+         (cli-v (sh/exec-cmd (list cli-bin "--version") ""))
+         (cli-cc (sh/exec-cmd (list cli-bin "build" "--cc" "gcc") ""))
+         (_wk1 (sh/write-atomic (sh/path-join d "v1.als") "(def val () -> i64 (return 1))\n" nil))
+         (_wk2 (sh/write-atomic (sh/path-join d "v2.als") "(def val () -> i64 (return 2))\n" nil))
+         (_ws1 (sh/write-atomic (sh/path-join d "v1.sexp") "(migrate-slice (name \"psym\") (target node) (mode alien-s) (source \"v1.als\") (host-module \"psym\") (exports (fn \"val\" (params) (return i64))))\n" nil))
+         (_ws2b (sh/write-atomic (sh/path-join d "v2.sexp") "(migrate-slice (name \"psym\") (target node) (mode alien-s) (source \"v2.als\") (host-module \"psym\") (exports (fn \"val\" (params) (return i64))))\n" nil))
+         (cjs-real (sh/path-join d "cjs_real"))
+         (esm-box (sh/path-join d "esm_box"))
+         (_mkr (sh/mkdir-p cjs-real))
+         (_mke (sh/mkdir-p esm-box))
+         (_wpe (sh/write-atomic (sh/path-join esm-box "package.json") "{\"type\":\"module\"}\n" nil))
+         (ps-link (sh/path-join esm-box "link_out"))
+         (_sl (sh/exec-cmd (list nd "-e" "require('fs').symlinkSync(process.argv[1], process.argv[2])" cjs-real ps-link) ""))
+         (b-v1 (bld/build-slice-target (sh/path-join d "v1.sexp") cjs-real adir py nd))
+         (r-ps (sh/exec-cmd (list "env" "NODE_OPTIONS=--preserve-symlinks" cli-bin "build"
+                                  "--spec" (sh/path-join d "v2.sexp") "--out" ps-link
+                                  "--alien-dir" adir "--node" nd) ""))
+         (chk-v1 (sh/exec-cmd (list nd "-e" "const m = require(process.argv[1]); if (m.val() !== 1) process.exit(1); console.log('V1_PRESERVED');" (sh/path-join cjs-real "psym.js")) ""))
+         (esm-tgt (sh/path-join esm-box "real_esm_out"))
+         (_mket (sh/mkdir-p esm-tgt))
+         (cjs-link (sh/path-join d "cjs_to_esm_link"))
+         (_sl2 (sh/exec-cmd (list nd "-e" "require('fs').symlinkSync(process.argv[1], process.argv[2])" esm-tgt cjs-link) ""))
+         (r-ps-rev (sh/exec-cmd (list "env" "NODE_OPTIONS=--preserve-symlinks" cli-bin "build"
+                                      "--spec" (sh/path-join d "v1.sexp") "--out" cjs-link
+                                      "--alien-dir" adir "--node" nd) ""))
+         (nd-wrap (sh/path-join d "node_ps_wrap.sh"))
+         (_wnw (sh/write-atomic nd-wrap (cat "#!/bin/sh\nexec \"" nd "\" --preserve-symlinks \"$@\"\n") nil))
+         (_chw (sh/exec-cmd (list "chmod" "+x" nd-wrap) ""))
+         (r-wrap-rev (bld/build-slice-target (sh/path-join d "v1.sexp") cjs-link adir py nd-wrap))
+         (r-wrap-rej (bld/build-slice-target (sh/path-join d "v2.sexp") ps-link adir py nd-wrap))
+         (chk-v1w (sh/exec-cmd (list nd "-e" "const m = require(process.argv[1]); if (m.val() !== 1) process.exit(1); console.log('V1_STILL_OK');" (sh/path-join cjs-real "psym.js")) ""))
+         (esm-tmp (sh/path-join esm-box "tmp_in_esm"))
+         (_mke2 (sh/mkdir-p esm-tmp))
+         (r-esmtmp (sh/exec-cmd (list "env" (cat "TMPDIR=" esm-tmp) cli-bin "build"
+                                      "--spec" (sh/path-join d "v1.sexp") "--out" (sh/path-join d "out_esmtmp")
+                                      "--alien-dir" adir "--node" nd) ""))
+         (bom-dir (sh/path-join esm-box "bom_cjs"))
+         (_mkb (sh/mkdir-p bom-dir))
+         (_wbom (sh/exec-cmd (list nd "-e" "require('fs').writeFileSync(process.argv[1], '\\uFEFF{\"type\":\"commonjs\"}\\n')" (sh/path-join bom-dir "package.json")) ""))
+         (b-bom (bld/build-slice-target (sh/path-join d "v1.sexp") bom-dir adir py nd))
+         (nm-dir (sh/path-join esm-box "node_modules/untyped_pkg"))
+         (_mknm (sh/mkdir-p nm-dir))
+         (b-nm (bld/build-slice-target (sh/path-join d "v1.sexp") nm-dir adir py nd))
+         (fifo-dir (sh/path-join d "fifo_out"))
+         (_mkf (sh/mkdir-p fifo-dir))
+         (_mkp (sh/exec-cmd (list "mkfifo" (sh/path-join fifo-dir "psym.js")) ""))
+         (b-fifo (bld/build-slice-target (sh/path-join d "v1.sexp") fifo-dir adir py nd))
+         (_wkm (sh/write-atomic (sh/path-join d "plain_i64.als")
+                 "(def my_max ((a i64) (b i64)) -> i64 (if (> a b) (return a) (return b)))\n(def my_abs ((x i64)) -> i64 (if (< x 0) (return (- 0 x)) (return x)))\n(def id_u64 ((x u64)) -> u64 (return x))\n"
+                 nil))
+         (_wsm (sh/write-atomic (sh/path-join d "plain_i64.sexp")
+                 "(migrate-slice (name \"pl_i64\") (target node) (mode alien-s) (source \"plain_i64.als\") (host-module \"pl_i64\") (exports (fn \"my_max\" (params (a i64) (b i64)) (return i64)) (fn \"my_abs\" (params (x i64)) (return i64))))\n"
+                 nil))
+         (_wsu (sh/write-atomic (sh/path-join d "only_u64.sexp")
+                 "(migrate-slice (name \"pl_u64\") (target node) (mode alien-s) (source \"plain_i64.als\") (host-module \"pl_u64\") (exports (fn \"id_u64\" (params (x u64)) (return u64))))\n"
+                 nil))
+         (_wrm (sh/write-atomic (sh/path-join d "plain_ref.js")
+                 "module.exports = { my_max: (a, b) => Math.max(a, b), my_abs: x => Math.abs(x), id_u64: x => Math.abs(x) };\n"
+                 nil))
+         (_wru (sh/write-atomic (sh/path-join d "bug_ref.js")
+                 "module.exports = { my_max: (a, b) => Math.max(a, b), my_abs: x => (typeof x === 'bigint' ? BigInt.asIntN(64, Number(x)) : Math.abs(x)) };\n"
+                 nil))
+         (out-pl (sh/path-join d "out_pl"))
+         (b-pl (bld/build-slice-target (sh/path-join d "plain_i64.sexp") out-pl adir py nd))
+         (sp-pl (at (sp/parse-slice-spec (sh/read-file-or (sh/path-join d "plain_i64.sexp") "")) 1))
+         (v-pl (vrf/run-diff-fuzz nd sp-pl out-pl d "plain_ref" 15))
+         (v-bug (vrf/run-diff-fuzz nd sp-pl out-pl d "bug_ref" 15))
+         (out-u64 (sh/path-join d "out_u64"))
+         (b-u64 (bld/build-slice-target (sh/path-join d "only_u64.sexp") out-u64 adir py nd))
+         (sp-u64 (at (sp/parse-slice-spec (sh/read-file-or (sh/path-join d "only_u64.sexp") "")) 1))
+         (v-u64 (vrf/run-diff-fuzz nd sp-u64 out-u64 d "plain_ref" 5)))
+    (and (chk (and (at scn-sib 0) (fx= (len (j/jget-vec (at scn-sib 2) "candidates" (vec))) 0))
+              "node R2: scan enforces directory boundary and ignores sibling scan-root-other")
+         (chk (and (fx= (at cli-v 0) 0) (equal (s/trim (at cli-v 1)) (cat "alien-migrate " ver-f))
+                   (fx= (at cli-cc 0) 2))
+              "cli R2: --version matches VERSION file and removed --cc flag fails closed with exit 2")
+         (chk (and (at b-v1 0) (not (fx= (at r-ps 0) 0)) (s/contains (at r-ps 2) "ESM package")
+                   (fx= (at chk-v1 0) 0) (s/contains (at chk-v1 1) "V1_PRESERVED")
+                   (fx= (at r-ps-rev 0) 0) (at r-wrap-rev 0)
+                   (not (at r-wrap-rej 0)) (s/contains (at r-wrap-rej 1) "ESM package")
+                   (fx= (at chk-v1w 0) 0) (s/contains (at chk-v1w 1) "V1_STILL_OK")
+                   (fx= (at r-esmtmp 0) 0))
+              "node R3: --preserve-symlinks (NODE_OPTIONS and --node wrapper both dirs) and ESM TMPDIR match Node")
+         (chk (and (at b-bom 0) (at b-nm 0))
+              "node R3: BOM-prefixed commonjs package.json and untyped node_modules package succeed under ESM tree")
+         (chk (and (not (at b-fifo 0)) (s/contains (at b-fifo 1) "not a regular file or symlink"))
+              "node R3: FIFO at destination path fails closed immediately without hanging")
+         (chk (and (at b-pl 0) (at v-pl 0) (fx> (j/jget-int (at v-pl 2) "domain_rejected" 0) 0)
+                   (not (at v-bug 0)) (at b-u64 0) (not (at v-u64 0)))
+              "node R3: plain-JS i64 refs pass with domain_rejected while u64 and BigInt.asIntN bugs fail closed"))))
+
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
          (py (sh/getenv-or "PYTHON3" "python3"))
+         (nd (sh/getenv-or "NODE" "node"))
          (cc (sh/getenv-or "CC" "cc"))
          (tmp (sh/mktemp-dir "alien-migrate-test-"))
          (ref-dir (sh/path-join tmp "py_refs"))
@@ -775,8 +1172,12 @@
          (ok10 (test-abi-and-build-hardening adir py tmp))
          (ok11 (test-r3-hardening adir py cc tmp))
          (ok12 (test-r4-publish-and-collision adir py cc tmp))
+         (ok13 (test-node-target adir nd tmp))
+         (ok14 (test-shared-html-pilots adir py nd tmp))
+         (ok15 (test-r2-hardening adir py nd tmp))
+         (ok16 (test-node-r3-hardening adir py nd tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 

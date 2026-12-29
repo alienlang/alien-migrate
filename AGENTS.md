@@ -5,6 +5,7 @@ This repository follows the canonical Alien engineering standards defined in
 before making changes:
 
 - [Alien AGENTS.md](https://github.com/alienlang/alien/blob/main/AGENTS.md)
+- [Zero-C Rule (mandatory)](https://github.com/alienlang/alien/blob/main/AGENTS.md#zero-c-rule)
 - [Performance playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/perf.md)
 - [Compiler playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/compiler.md)
 - [Reviewer playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/reviewer.md)
@@ -18,11 +19,16 @@ before making changes:
   implemented host target; future host targets plug into the same
   `scan` / `build` / `render` / `verify` / `bench` / `scorecard` CLI and
   `(migrate-slice (target <lang>) ...)` manifest format.
-- **Pure-Alien Repo:** Keep all tracked source code, bridge emitters, scripts,
-  and tests in Pure Alien (`.aln` or Typed Alien-S `.als`). Host-language
-  bridges (such as CPython C-API `.c` shims, `.py` wrappers, `.pyi` stubs, and
-  rendered `.render.py` views) are generated into build output directories at
-  runtime, never tracked as hand-written C or Python source files.
+- **Pure-Alien & Zero-C Repo:** Follow the mandatory
+  [Zero-C Rule](https://github.com/alienlang/alien/blob/main/AGENTS.md#zero-c-rule).
+  Keep all tracked source code, bridge emitters, custom host materializers,
+  scripts, and tests in Pure Alien (`.aln` or Typed Alien-S `.als`). Never
+  generate `.c` files, invoke `cc`, or depend on `Python.h` or `node_api.h`:
+  compile all native bridges from Typed Alien-S `.als` under
+  `--allow-extern-c --allow-static-mut` and link directly with `ld`. Generated
+  host wrappers (`.py`, `.pyi`, `.render.py`, `.js`, `.d.ts`) are emitted into
+  build output directories at runtime, never tracked as hand-written host
+  source files.
 - **Verification commands:**
   - `make ALIEN_DIR=/path/to/alien check`
   - `make ALIEN_DIR=/path/to/alien test`

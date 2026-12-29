@@ -1,0 +1,173 @@
+# Tag-driven multi-platform release workflow producing standalone alien-migrate
+# archives for Linux x86-64, Linux AArch64, and macOS Apple Silicon.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    name: Bootstrap pinned Alien and cross-seeds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      alien_sha: ${{ steps.alien-rev.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read pinned ALIEN_REV
+        id: alien-rev
+        run: |
+          REV="$(tr -d ' \t\r\n' < ALIEN_REV)"
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout alienlang/alien at pinned ALIEN_REV
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ steps.alien-rev.outputs.sha }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Install Linux Stage-0 bootstrap C compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Build x86-64 Alien and cross-build ARM64/macOS seeds
+        working-directory: _alien
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          mkdir -p ../seeds/x64 ../seeds/arm ../seeds/mac
+          cp build/{alien,alien-compiler,alien-run,alien-fmt} ../seeds/x64/
+          build/alien --target aarch64-linux --file build/xa_compiler_all.aln --bin ../seeds/arm/alien-compiler
+          for pair in "cli:alien" "run:alien-run" "fmt:alien-fmt"; do
+            src="${pair%%:*}"
+            dst="${pair##*:}"
+            build/alien --target aarch64-linux --file "build/xa_${src}_all.aln" --bin "../seeds/arm/$dst"
+          done
+          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > build/compiler.manifest
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest build/compiler.manifest --out-obj ../seeds/mac/stage1.o
+
+      - name: Upload seeds
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-seeds
+          path: seeds/
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: [bootstrap]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, seed: x64, platform: linux-x86_64}
+          - {os: ubuntu-24.04-arm, seed: arm, platform: linux-aarch64}
+          - {os: macos-15, seed: mac, platform: darwin-arm64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout alienlang/alien at pinned ALIEN_REV
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ needs.bootstrap.outputs.alien_sha }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Download seeds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-seeds
+          path: _seeds
+
+      - name: Build native alien-migrate binary and archive
+        env:
+          SEED: ${{ matrix.seed }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$SEED" = "mac" ]; then
+            (cd _alien && make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o)
+          else
+            mkdir -p _alien/build
+            cp _seeds/"$SEED"/* _alien/build/
+            chmod 755 _alien/build/*
+          fi
+          make ALIEN_DIR="$PWD/_alien" build
+          VER="$(tr -d ' \t\r\n' < VERSION)"
+          OUT_VER="$(./build/alien-migrate --version)"
+          if [ "$OUT_VER" != "alien-migrate $VER" ]; then
+            echo "Version mismatch: binary reported '$OUT_VER', VERSION has '$VER'" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$VER" ]; then
+            echo "Tag mismatch: tag '${GITHUB_REF_NAME}' != v$VER" >&2
+            exit 1
+          fi
+          mkdir -p dist/alien-migrate/bin
+          cp build/alien-migrate dist/alien-migrate/bin/alien-migrate
+          chmod 755 dist/alien-migrate/bin/alien-migrate
+          cp VERSION README.md LICENSE dist/alien-migrate/
+          COPYFILE_DISABLE=1 tar -czf "dist/alien-migrate-${PLATFORM}.tar.gz" -C dist alien-migrate
+          rm -rf dist/alien-migrate
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/alien-migrate-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Compute SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum alien-migrate-*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          gh release create "$TAG" dist/alien-migrate-*.tar.gz dist/SHA256SUMS.txt \
+            --repo "$GH_REPO" \
+            --verify-tag \
+            --title "alien-migrate $TAG" \
+            --notes "Zero-C Pure Alien-S multi-target migration tool (Python abi3 + Node.js Node-API v8)."

@@ -7,7 +7,8 @@
   (fallback-env "ALIEN_MIGRATE_FALLBACK")
   (opt "-O2")
   (verify-ir t)
-  (c-extra "tomli_materializer.inc")
+  (allow-fp-simd t)
+  (als-extra "tomli_materializer.als")
   (exports
     (fn "lex_toml_tape"
       (c-name "lex_toml_tape")
@@ -17,9 +18,9 @@
       (doc "Lex a full UTF-8 TOML document into a flat 16-byte event tape with zero GC."))
     (fn "loads_fast"
       (c-name "lex_toml_tape")
-      (custom-c "py_loads_fast")
+      (custom-als "am_pyfn_loads_fast")
       (params (src str))
       (return i64)
       (gil-release nil)
       (py-sig "(s: str, parse_float: Callable[[str], Any], fallback: Callable[[str, Any], dict[str, Any]], /) -> dict[str, Any]")
-      (doc "Coalesced single-crossing TOML 1.0/1.1 parser backed by Typed Alien-S event tape."))))
+      (doc "Coalesced single-crossing TOML 1.0/1.1 parser backed by zero-C Typed Alien-S event tape."))))

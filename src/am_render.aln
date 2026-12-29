@@ -496,6 +496,8 @@
   (def- target->render-lang ((target str)) -> str
     (cond
       ((or (equal target "python") (equal target "py")) "py")
+      ((or (equal target "node") (equal target "js") (equal target "javascript")) "js")
+      ((or (equal target "ts") (equal target "typescript")) "ts")
       (t target)))
 
   ;; Renders an .aln (via alien-render --lang <target>) or .als (Python review view) file.
