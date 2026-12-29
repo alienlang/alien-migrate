@@ -43,36 +43,27 @@ Core design goals:
     setting, rollback env var, and typed `exports`.
   - Validates identifiers fail-closed (rejecting leading underscores, duplicate
     parameters, unsupported types, and unimplemented targets).
-- **Stage 3: Native Bridge Generation and Build (`src/am_py_bridge.aln`, `src/am_build.aln`):**
+- **Stage 3: Native Bridge Generation and Build (`src/am_py_als_bridge.aln`, `src/am_py_bridge.aln`, `src/am_build.aln`):**
   - Supports **two Alien compilation modes** from one toolchain:
-    - **`alien-s` (Typed Alien-S `.als`):** Compiles with
-      `alien --alien-s --target x86-64-none -O2 --hidden --header-size-t --verify-ir`
+    - **`alien-s` (Typed Alien-S `.als`):** Compiles for the detected host target (`x86-64-linux`, `aarch64-linux`, or `aarch64-apple-darwin`) with
+      `alien --alien-s --target <host-target> -O2 --hidden --header-size-t --verify-ir`
       (plus `--allow-fp-simd` when enabled). Zero GC, zero libc, zero lifecycle
       init, `1-12 KB` `.o` objects.
-    - **`alien-lib` (Hosted Pure Alien `.aln`):** Compiles with
-      `alien --lib --strict-c-abi --lib-tc=r15 --hidden --lib-prefix <name>_`.
+    - **`alien-lib` (Hosted Pure Alien `.aln`):** Compiles for the detected host target with
+      `alien --lib --target <host-target> --strict-c-abi --hidden --lib-prefix <name>_`
+      (adding `--lib-tc=r15` on `x86-64-linux`).
       Full Alien stdlib, `export-c`, zero-copy `c-bytes-view` / `c-mut-bytes`,
       automatic idempotent `<pfx>alien_lib_init()` in `PyInit_<mod>`, and
       `<pfx>alien_last_error()` propagation to Python `RuntimeError`.
-  - Emits a direct **CPython `METH_FASTCALL` C-API extension** rather than
-    `ctypes`:
-    - Zero-copy `PyObject_GetBuffer` with strict 1D C-contiguity, native format
-      (`d` for float64, `q`/`l` for int64, `B`/`b`/`c` for bytes), and pointer
-      alignment checks (compatible with `bytes`, `bytearray`, `memoryview`,
-      `array.array`, and NumPy arrays with zero compile-time NumPy dependency).
-    - Zero-copy ASCII fast path (`PyUnicode_IS_ASCII` -> `PyUnicode_1BYTE_DATA`)
-      with exact UTF-8 fallback (`PyUnicode_AsUTF8AndSize`) for `str`.
-    - Opt-in GIL release (`(gil-release t)`, default `nil`) that is rejected
-      for writable `mut-*` buffer parameters and dynamically verifies genuine
-      immutability (`PyBytes_CheckExact`) on byte buffer arguments before
-      releasing the GIL (holding the GIL for views or `bytes` subclasses that
-      may alias mutable storage).
-    - Compile-time C function-pointer ABI verification (`-Werror=incompatible-pointer-types`)
-      against the compiler-emitted `.h` header and every `custom-c` `METH_FASTCALL` entrypoint.
-    - Optional `(c-extra ...)` and `(custom-c ...)` hooks for coalesced
-      structured event-tape slices (such as `examples/tomli_pilot/slice2.sexp`)
-      where Alien-S parses an entire document in one GIL-free call and a small
-      C materializer builds host objects from the flat tape.
+  - **Zero-C Pure Typed Alien-S `abi3` Bridge (Default for all standard slices):**
+    - Emits `<slice>_pybridge.als` targeting CPython's Stable Limited API (`PYTHON_ABI_VERSION = 3`, `_<slice>_alien.abi3.so`), compiles it with `alien --alien-s --allow-extern-c --allow-static-mut` into `<slice>_pybridge.o`, and links `<slice>.o` + `<slice>_pybridge.o` directly with `ld -shared` (Linux) or `ld -dylib -arch arm64 -platform_version macos 14.0 <sdk-ver> -syslibroot <sdk> -undefined dynamic_lookup -lSystem` (macOS Apple Silicon) with **zero `.c` files, zero `cc`, and zero `Python.h`**.
+    - **Two-object trust boundary and compile-time header ABI verification:** Pure computational kernels remain `--verify-ir`-certified `.o` objects, while host CPython `abi3` shims compile separately under `--allow-extern-c --allow-static-mut`. Before linking, `src/am_abi_check.aln` parses the compiler-emitted `<slice>.h` header and verifies every manifest export's symbol ownership, expanded C parameter count, exact C parameter types (including `const` vs writable `mut-*` and element widths), and exact return type (for `alien-s`, `bool` maps to 64-bit `int64_t` with `!= 0` truthiness; for `alien-lib`, `bool` matches C `bool`).
+    - Zero-copy `PyObject_GetBuffer` with strict 1D C-contiguity (`PyBuffer_IsContiguous`), native format (`d` for float64, `q`/`l` for int64, `B`/`b`/`c` for bytes, reading NUL-terminated format bytes without over-reads), and 8-byte pointer alignment checks, plus structured nested `alloca-fixed` LIFO `PyBuffer_Release` cleanup on every path. Builds stage and smoke-import in an isolated temporary directory under the output path's nearest existing writable ancestor, preflight destination conflicts and module shadowing, publish files via temporary copies and `os.replace` (invalidating stale `__pycache__` entries), remove stale sibling `_<slice>_alien.*.so` / `.dylib` binaries last, and verify destination import resolution.
+    - Stable `abi3` UTF-8 extraction via `PyUnicode_AsUTF8AndSize` for `str`.
+    - Strict ABI fail-closed gating: the zero-C `abi3` bridge requires GIL-enabled 64-bit CPython 3.11+ with `.abi3.so` support and fails closed before creating output directories on unsupported ABIs (such as free-threaded `Py_GIL_DISABLED` builds).
+    - Opt-in GIL release (`(gil-release t)`, default `nil`) rejected for writable `mut-*` parameters and dynamically guarded by exact `ob_type == &PyBytes_Type` checks (via `extern-data` PIC GOT load) before calling `PyEval_SaveThread`/`PyEval_RestoreThread`.
+    - Portable `static-data :ro (c-struct ...)` init pointer tables (`static-addr` + `leaf-addr`) populating writable `static-buf` `PyModuleDef`/`PyMethodDef` tables inside `PyInit__<slice>_alien` (working identically on ELF64 x86-64/AArch64 and Apple Mach-O64).
+    - Optional `(c-extra ...)` and `(custom-c ...)` escape hatch (`src/am_py_bridge.aln`) retained for coalesced structured event-tape slices (such as `examples/tomli_pilot/slice2.sexp`) where Alien-S parses an entire document in one GIL-free call and a custom C materializer constructs host objects via `Python.h` + `cc`.
   - Emits `<mod>.py` (with co-located `.so` loading and `ALIEN_MIGRATE_FALLBACK=1` rollback), `<mod>.pyi`
     (PEP 484 positional-only `/` type stub), `<mod>.render.py`, and `build_receipt.json`, then
     checks syntax with `compile(..., 'exec')` and smoke-imports the compiled `.so`.
@@ -111,10 +102,7 @@ Core design goals:
   of times for 200 ns of work yields modest gains (`1.10x` in `tomli` Slice 1).
   Coalescing adjacent slices into coarse seams (`18.65x` in `tomli` Slice 2)
   is where large wins materialize.
-- **Current host platform scope:** The prototype currently builds `x86-64-none`
-  and `x86-64-linux` native extensions on Linux hosts with `cc` and CPython
-  headers. Detecting host `aarch64` / macOS `aarch64-apple-darwin` and
-  packaging wheels (`pyproject.toml` build backend) are natural next steps.
+- **Current host platform scope:** `alien-migrate` auto-detects Linux `x86_64`, Linux `aarch64`, and macOS Apple Silicon (`aarch64-apple-darwin`) for zero-C `abi3` extensions (`ld` only, no `cc` or `Python.h` needed for standard slices). Linux `x86_64` is verified end-to-end (compile, link, import, and CI); Linux `aarch64` and macOS `aarch64-apple-darwin` object emission are cross-compiled in tests while Darwin SDK linker flags (`xcrun --show-sdk-path`, `-arch arm64`, `-platform_version macos 14.0 <sdk-ver>`) are wired for macOS hosts. Packaging wheels (`pyproject.toml` build backend) and Windows COFF `abi3` linking remain natural next steps.
 - **Upstream compiler observation:** In Typed Alien-S on `x86-64-none`,
   variable-indexed reads on a stack `(local-buf ...)` inside a framed function
   that issues `call-leaf` currently trip `alien-ir-verify`'s R4 frame-SIB

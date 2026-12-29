@@ -18,7 +18,7 @@ Alien-S rendering) so reviewers can read migrated code in familiar syntax.
 
 All numbers below are live interleaved A/B medians measured end to end across
 the real CPython C-API call boundary on Linux x86-64 (Python 3.14, Alien `-O2`,
-zero-copy `Py_buffer` / ASCII fast-path `str`, GIL released on immutable
+zero-copy `Py_buffer` and UTF-8 `str` views, GIL released on immutable
 `str`/`bytes` and scalars):
 
 - **Real OSS Pilot: [`hukkin/tomli`](https://github.com/hukkin/tomli) (938 LOC pure-Python TOML parser, MIT):**
@@ -34,7 +34,7 @@ zero-copy `Py_buffer` / ASCII fast-path `str`, GIL released on immutable
 ## How Piecemeal Migration Works
 
 1. **`scan` (Profile-Guided Seam Discovery):** Runs `cProfile` plus Python AST analysis over a real workload, separates repo Python time from external C time, grades candidate seams (`[A]` through `[D]`), warns on chatty FFI leaves, and recommends coarse coalescing seams.
-2. **`build` (Zero-Copy Native Bridge Generation):** Compiles either a zero-GC Typed Alien-S `.als` slice (`--alien-s --out-obj --verify-ir`) or a hosted Pure-Alien `.aln` slice (`--lib --strict-c-abi --lib-tc=r15`), emits a `METH_FASTCALL` CPython C-API extension (not `ctypes`), compiles `_<slice>_alien<EXT_SUFFIX>`, and generates a drop-in `<mod>.py` wrapper (with an `ALIEN_MIGRATE_FALLBACK=1` rollback toggle), `<mod>.pyi` PEP 484 stub, and `<mod>.render.py` readability view.
+2. **`build` (Zero-C Native `abi3` Bridge Generation):** Compiles either a zero-GC Typed Alien-S `.als` slice (`--alien-s --out-obj --verify-ir`) or a hosted Pure-Alien `.aln` slice (`--lib --strict-c-abi`, with `--lib-tc=r15` on Linux x86-64), emits a Pure Typed Alien-S CPython Limited API (`abi3`) `METH_FASTCALL` bridge (`<slice>_pybridge.als`, compiled under `--allow-extern-c --allow-static-mut` while keeping computational kernels `--verify-ir`-certified in their own `.o`), links `_<slice>_alien.abi3.so` directly with `ld` (zero `.c` files, zero `cc`, zero `Python.h`), and generates a drop-in `<mod>.py` wrapper (with an `ALIEN_MIGRATE_FALLBACK=1` rollback toggle), `<mod>.pyi` PEP 484 stub, and `<mod>.render.py` readability view. Manifests that explicitly opt into `(c-extra ...)` / `(custom-c ...)` (such as `tomli` Slice 2's custom Python AST materializer) remain supported via `cc` + `Python.h`.
 3. **`render` (Target-Language Readability Views):** Delegates `.aln` files to `alien-render --lang <target>` and renders Typed Alien-S `.als` files into `compile(..., 'exec')`-verified Python 3.12+ review views, with optional side-by-side comparison against the original source.
 4. **`verify` (Differential Equivalence and Semantic Cliffs):** Fuzzes the Alien-backed drop-in against the pure-Python reference across empty inputs, 61-bit/64-bit/unbounded integers, float `NaN`/`-0.0`/`Inf`, UTF-8 vs Unicode codepoints, in-place mutable buffers, and exact exception classes.
 5. **`bench` and `scorecard` (Honest Cumulative Gains):** Runs interleaved `A,B / B,A` timing rounds across the real host call boundary, reports wall time, Python call-count reduction, and `tracemalloc` peak heap delta, and combines multi-slice JSON receipts into a cumulative scorecard.
@@ -44,7 +44,8 @@ zero-copy `Py_buffer` / ASCII fast-path `str`, GIL released on immutable
 Prerequisites:
 
 - [Alien](https://github.com/alienlang/alien) toolchain (`alien`, `alien-compiler`, `alien-run`, `alien-fmt`, `alien-test`, `alien-render`, `alien-ir-verify`) built from the commit pinned in `ALIEN_REV` and either placed on `PATH` or pointed to via `ALIEN_DIR`.
-- Python 3.11+ (generated extensions target CPython 3.10+), CPython headers (such as `python3-dev`), and a C compiler (`cc`).
+- Python 3.11+ and a system linker (`ld`). Standard slices build **100% zero-C `abi3` extensions** (`_<slice>_alien.abi3.so`) with no C compiler and no `python3-dev` / `Python.h` headers required.
+- Optional: a C compiler (`cc`) and CPython headers (`python3-dev`) are needed only for slices that explicitly opt into `(c-extra ...)` / `(custom-c ...)` (such as `examples/tomli_pilot/slice2.sexp`).
 
 Build and install the standalone native `alien-migrate` binary into `~/.local/bin` (or override `PREFIX=/usr/local`):
 

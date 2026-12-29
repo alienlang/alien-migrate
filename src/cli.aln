@@ -131,6 +131,7 @@
              (write-stdout (cat "[OK] Built slice '" (j/jget-str info "slice" "")
                                 "' (target=" (j/jget-str info "target" "")
                                 ", mode=" (j/jget-str info "mode" "")
+                                ", bridge=" (j/jget-str info "bridge" "")
                                 ", obj=" (str (j/jget-int info "obj_bytes" 0)) " B"
                                 ", so=" (str (j/jget-int info "so_bytes" 0)) " B"
                                 ", backend=" (j/jget-str info "backend" "") ")\n"))

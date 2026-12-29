@@ -1,0 +1,393 @@
+;;; src/am_abi_check.aln -- Compile-time kernel header ABI verification for alien-migrate.
+;;; Parses the compiler-emitted C header (<slice>.h) and verifies every manifest export's
+;;; symbol ownership, expanded C parameter arity, exact parameter types, and return type.
+(module am_abi_check
+  (export verify-kernel-header-abi)
+  (import str :as s)
+  (import am_spec :as sp)
+
+  ;; True if byte b is a C identifier character [A-Za-z0-9_].
+  (def- cid-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)))
+
+  ;; True if byte b is ASCII whitespace.
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Strips all /* ... */ block comments from a single header line.
+  (def- strip-block-comments-loop ((s0 str) (i i64) (n i64) (in-c bool) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      (in-c
+       (if (and (fx< (fx+ i 1) n) (fx= (at s0 i) 42) (fx= (at s0 (fx+ i 1)) 47))
+         (strip-block-comments-loop s0 (fx+ i 2) n nil (strbuf-push-byte! sb 32))
+         (strip-block-comments-loop s0 (fx+ i 1) n t sb)))
+      ((and (fx< (fx+ i 1) n) (fx= (at s0 i) 47) (fx= (at s0 (fx+ i 1)) 42))
+       (strip-block-comments-loop s0 (fx+ i 2) n t sb))
+      (t
+       (strip-block-comments-loop s0 (fx+ i 1) n nil (strbuf-push-byte! sb (at s0 i))))))
+
+  ;; Normalizes a C type string (collapses whitespace, canonicalizes pointer stars as " *").
+  (def- norm-c-type-loop ((s0 str) (i i64) (n i64) (need-sp bool) (has-any bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (cond
+          ((ws-byte-p b)
+           (norm-c-type-loop s0 (fx+ i 1) n (if has-any t nil) has-any sb))
+          ((fx= b 42)
+           (if has-any
+             (norm-c-type-loop s0 (fx+ i 1) n nil t (strbuf-push-byte! (strbuf-push-byte! sb 32) 42))
+             (norm-c-type-loop s0 (fx+ i 1) n nil t (strbuf-push-byte! sb 42))))
+          (t
+           (if (and need-sp has-any)
+             (norm-c-type-loop s0 (fx+ i 1) n nil t (strbuf-push-byte! (strbuf-push-byte! sb 32) b))
+             (norm-c-type-loop s0 (fx+ i 1) n nil t (strbuf-push-byte! sb b))))))))
+
+  ;; Normalizes a C type string.
+  (def- norm-c-type ((raw str)) -> str
+    (norm-c-type-loop raw 0 (len raw) nil nil (strbuf-new (len raw))))
+
+  ;; Scans backward from end index j (exclusive) to find the start of a trailing C identifier.
+  (def- rfind-id-start ((s0 str) (j i64)) -> i64
+    (if (and (fx> j 0) (cid-byte-p (at s0 (fx- j 1))))
+      (rfind-id-start s0 (fx- j 1))
+      j))
+
+  ;; Splits "<ret-type> <sym>" into (vec ok sym ret-type).
+  (def- split-ret-and-sym ((head str)) -> (vec any)
+    (let* ((h (s/trim head))
+           (n (len h))
+           (k (rfind-id-start h n)))
+      (if (or (fx= n 0) (fx>= k n) (fx= k 0))
+        (vec nil "" "")
+        (let ((sym (sub h k n))
+              (rty (norm-c-type (sub h 0 k))))
+          (if (or (fx= (len sym) 0) (fx= (len rty) 0))
+            (vec nil "" "")
+            (vec t sym rty))))))
+
+  ;; Extracts the canonical C type from a parameter chunk "<type> <name>" or bare "<type>".
+  (def- parse-one-param-ty ((chunk str)) -> str
+    (let* ((c (s/trim chunk))
+           (n (len c)))
+      (if (fx= n 0)
+        ""
+        (let ((k (rfind-id-start c n)))
+          (if (fx= k 0)
+            (norm-c-type c)
+            (let ((pre (s/trim (sub c 0 k))))
+              (if (fx= (len pre) 0)
+                (norm-c-type c)
+                (norm-c-type pre))))))))
+
+  ;; Parses a comma-separated C parameter list into canonical C type strings.
+  (def- parse-param-list-loop ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (parse-param-list-loop (cdr xs) (cons (parse-one-param-ty (car xs)) acc))))
+
+  ;; Parses the interior of "(...)" in a C prototype.
+  (def- parse-c-params ((inside str)) -> (list str)
+    (let ((t0 (s/trim inside)))
+      (if (or (fx= (len t0) 0) (equal t0 "void"))
+        nil
+        (parse-param-list-loop (s/split-char t0 44) nil))))
+
+  ;; Parses a single header line into (vec ok sym ret-ty param-tys).
+  (def- parse-header-line ((line str) (res-pfx str)) -> (vec any)
+    (let ((clean (s/trim (strip-block-comments-loop line 0 (len line) nil (strbuf-new (len line))))))
+      (cond
+        ((or (fx= (len clean) 0)
+             (s/starts-with clean "#")
+             (s/starts-with clean "typedef ")
+             (s/starts-with clean "struct ")
+             (s/starts-with clean "extern \"C\"")
+             (not (s/ends-with clean ");")))
+         (vec nil "" "" nil))
+        (t
+         (let ((lp (s/index-of clean "(")))
+           (if (fx< lp 0)
+             (vec nil "" "" nil)
+             (let* ((head (sub clean 0 lp))
+                    (inside (sub clean (fx+ lp 1) (fx- (len clean) 2)))
+                    (rs (split-ret-and-sym head)))
+               (if (not (at rs 0))
+                 (vec nil "" "" nil)
+                 (let ((sym (at rs 1)))
+                   (if (and (fx> (len res-pfx) 0) (s/starts-with sym res-pfx))
+                     (vec nil "" "" nil)
+                     (vec t sym (at rs 2) (parse-c-params inside))))))))))))
+
+  ;; Parses all top-level function prototypes from hdr-text into map sym -> (vec ret-ty param-tys).
+  (def- parse-header-decls-loop ((lines (list str)) (res-pfx str) (m (map str any))) -> (map str any)
+    (if (null lines)
+      m
+      (let ((p (parse-header-line (car lines) res-pfx)))
+        (if (at p 0)
+          (parse-header-decls-loop (cdr lines) res-pfx (put m (at p 1) (vec (at p 2) (at p 3))))
+          (parse-header-decls-loop (cdr lines) res-pfx m)))))
+
+  ;; Returns acceptable C header return types for manifest return type rty and compilation mode.
+  (def- ret-ty-ok-p ((mode str) (rty str) (hdr-rty str)) -> bool
+    (cond
+      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")) (equal hdr-rty "int64_t"))
+      ((equal rty "u64") (equal hdr-rty "uint64_t"))
+      ((equal rty "f64") (equal hdr-rty "double"))
+      ((equal rty "void") (equal hdr-rty "void"))
+      ((equal rty "bool")
+       (if (equal mode "alien-lib")
+         (equal hdr-rty "bool")
+         (equal hdr-rty "int64_t")))
+      (t nil)))
+
+  ;; Human-readable expected C return type for error diagnostics.
+  (def- expected-ret-desc ((mode str) (rty str)) -> str
+    (cond
+      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")) "int64_t")
+      ((equal rty "u64") "uint64_t")
+      ((equal rty "f64") "double")
+      ((equal rty "void") "void")
+      ((equal rty "bool") (if (equal mode "alien-lib") "bool" "int64_t"))
+      (t rty)))
+
+  ;; Expands manifest parameter list into expected canonical C type slots (using "size_t|int64_t" for slice lengths).
+  (def- expand-expected-params ((mode str) (ps (list sp/ParamSpec)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (let* ((ty (sp/paramspec-ty (car ps)))
+             (nxt
+               (cond
+                 ((or (equal ty "i64") (equal ty "int")) (cons "int64_t" acc))
+                 ((equal ty "u64") (cons "uint64_t" acc))
+                 ((equal ty "f64") (cons "double" acc))
+                 ((equal ty "bool") (cons (if (equal mode "alien-lib") "bool" "int64_t") acc))
+                 ((or (equal ty "bytes") (equal ty "str")) (cons "size_t|int64_t" (cons "const uint8_t *" acc)))
+                 ((equal ty "mut-bytes") (cons "size_t|int64_t" (cons "uint8_t *" acc)))
+                 ((equal ty "f64-slice") (cons "size_t|int64_t" (cons "const double *" acc)))
+                 ((equal ty "mut-f64-slice") (cons "size_t|int64_t" (cons "double *" acc)))
+                 ((equal ty "i64-slice") (cons "size_t|int64_t" (cons "const int64_t *" acc)))
+                 ((equal ty "mut-i64-slice") (cons "size_t|int64_t" (cons "int64_t *" acc)))
+                 (t (cons "int64_t" acc)))))
+        (expand-expected-params mode (cdr ps) nxt))))
+
+  ;; True if an actual header C parameter type matches an expected slot token.
+  (def- param-slot-ok-p ((exp str) (act str)) -> bool
+    (if (equal exp "size_t|int64_t")
+      (or (equal act "size_t") (equal act "int64_t"))
+      (equal exp act)))
+
+  ;; True when C symbol sym collides with a CPython abi3 import or bridge-reserved symbol.
+  (def- reserved-bridge-sym-p ((sym str) (ext-mod str)) -> bool
+    (or (equal sym (cat "PyInit_" ext-mod))
+        (s/starts-with sym "PyInit_")
+        (s/starts-with sym "am_pyfn_")
+        (s/starts-with sym "am_g_")
+        (equal sym "am_py_init_mod")
+        (equal sym "PyModule_Create2")
+        (equal sym "PyLong_AsLongLong")
+        (equal sym "PyLong_FromLongLong")
+        (equal sym "PyLong_AsUnsignedLongLong")
+        (equal sym "PyLong_FromUnsignedLongLong")
+        (equal sym "PyFloat_AsDouble")
+        (equal sym "PyFloat_FromDouble")
+        (equal sym "PyObject_IsTrue")
+        (equal sym "PyBool_FromLong")
+        (equal sym "PyUnicode_AsUTF8AndSize")
+        (equal sym "PyObject_GetBuffer")
+        (equal sym "PyBuffer_IsContiguous")
+        (equal sym "PyBuffer_Release")
+        (equal sym "PyErr_Occurred")
+        (equal sym "PyErr_SetString")
+        (equal sym "PyEval_SaveThread")
+        (equal sym "PyEval_RestoreThread")
+        (equal sym "Py_IncRef")
+        (equal sym "PyExc_TypeError")
+        (equal sym "PyExc_ValueError")
+        (equal sym "PyExc_OverflowError")
+        (equal sym "PyExc_RuntimeError")
+        (equal sym "PyExc_IndexError")
+        (equal sym "PyBytes_Type")
+        (equal sym "_Py_NoneStruct")))
+
+  ;; Advances past leading ASCII whitespace starting at index i.
+  (def- skip-ws-fwd ((s0 str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (at s0 i)))
+      (skip-ws-fwd s0 (fx+ i 1) n)
+      i))
+
+  ;; Advances past trailing C identifier characters [A-Za-z0-9_].
+  (def- scan-c-ident-end ((s0 str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (cid-byte-p (at s0 i)))
+      (scan-c-ident-end s0 (fx+ i 1) n)
+      i))
+
+  ;; Updates brace nesting depth across string s0 (ignoring comments already stripped).
+  (def- brace-delta-loop ((s0 str) (i i64) (n i64) (d i64)) -> i64
+    (if (fx>= i n)
+      d
+      (let ((b (at s0 i)))
+        (cond
+          ((fx= b 123) (brace-delta-loop s0 (fx+ i 1) n (fx+ d 1)))
+          ((fx= b 125) (brace-delta-loop s0 (fx+ i 1) n (fx- d 1)))
+          (t (brace-delta-loop s0 (fx+ i 1) n d))))))
+
+  ;; Strips any trailing "=..." initializer or "[...]" array suffix from a variable declarator chunk.
+  (def- strip-var-decl-tail ((s0 str)) -> str
+    (let* ((eqp (s/index-of s0 "="))
+           (s1 (if (fx>= eqp 0) (sub s0 0 eqp) s0))
+           (brp (s/index-of s1 "["))
+           (s2 (if (fx>= brp 0) (sub s1 0 brp) s1)))
+      (s/trim s2)))
+
+  ;; Extracts trailing C identifier from a single declarator chunk (without scanning parameters).
+  (def- trailing-c-ident ((s0 str)) -> str
+    (let* ((t0 (s/trim s0))
+           (n (len t0))
+           (k (rfind-id-start t0 n)))
+      (if (and (fx> n 0) (fx< k n)) (sub t0 k n) "")))
+
+  ;; Extracts variable/global declarator symbol names from comma-separated chunks (no '(' present).
+  (def- extract-var-syms-loop ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((sym (trailing-c-ident (strip-var-decl-tail (car xs)))))
+        (extract-var-syms-loop (cdr xs) (if (fx> (len sym) 0) (cons sym acc) acc)))))
+
+  ;; Advances past leading ASCII whitespace, '(' and '*' in a parenthesized declarator like "(*(*sym)(...))".
+  (def- skip-decl-stars ((s0 str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (at s0 i)))
+        (if (or (ws-byte-p b) (fx= b 40) (fx= b 42))
+          (skip-decl-stars s0 (fx+ i 1) n)
+          i))))
+
+  ;; Extracts declared symbol name(s) from one top-level C declaration fragment ending in ';'.
+  ;; Never scans parameter lists inside "(...)": inspects the declarator at top level so callback
+  ;; parameters like "int64_t f(int64_t (*cb)(int64_t));" check "f" (not "cb"), while function-pointer
+  ;; returns/variables like "int64_t (*sym(void))(int64_t);" check "sym".
+  (def- extract-decl-syms ((decl str)) -> (list str)
+    (let* ((body (s/trim (sub decl 0 (fx- (len decl) 1))))
+           (n (len body))
+           (lp (s/index-of body "(")))
+      (if (fx>= lp 0)
+        (let* ((a0 (skip-ws-fwd body (fx+ lp 1) n))
+               (b0 (if (fx< a0 n) (at body a0) 0)))
+          (if (or (fx= b0 42) (fx= b0 40))
+            (let* ((p0 (skip-decl-stars body a0 n))
+                   (p1 (scan-c-ident-end body p0 n)))
+              (if (fx> p1 p0) (list (sub body p0 p1)) nil))
+            (let ((sym (trailing-c-ident (sub body 0 lp))))
+              (if (fx> (len sym) 0) (list sym) nil))))
+        (extract-var-syms-loop (s/split-char body 44) nil))))
+
+  ;; Checks extracted declared symbol names against reserved bridge symbols (skipping only matching res-pfx symbols).
+  (def- check-sym-collisions ((syms (list str)) (res-pfx str) (ext-mod str)) -> (vec any)
+    (if (null syms)
+      (vec t "")
+      (let ((sym (car syms)))
+        (cond
+          ((and (fx> (len res-pfx) 0) (s/starts-with sym res-pfx))
+           (check-sym-collisions (cdr syms) res-pfx ext-mod))
+          ((reserved-bridge-sym-p sym ext-mod)
+           (vec nil (cat "ABI mismatch: kernel header declaration '" sym
+                         "' collides with reserved CPython abi3 bridge symbol")))
+          (t (check-sym-collisions (cdr syms) res-pfx ext-mod))))))
+
+  ;; Extracts the top-level declaration fragment from clean (handling trailing "} sym;" after a struct closing brace).
+  (def- line-decl-fragment ((clean str) (depth i64) (dnext i64)) -> str
+    (let ((rb (s/last-index-of clean "}")))
+      (cond
+        ((or (fx= (len clean) 0)
+             (s/starts-with clean "#")
+             (s/starts-with clean "typedef ")
+             (s/starts-with clean "extern \"C\"")
+             (not (s/ends-with clean ";")))
+         "")
+        ((and (fx>= rb 0) (fx= dnext 0))
+         (let ((tail (s/trim (sub clean (fx+ rb 1) (len clean)))))
+           (if (fx> (len tail) 1) tail "")))
+        ((or (fx> depth 0) (s/contains clean "{") (s/contains clean "}"))
+         "")
+        (t clean))))
+
+  ;; Checks every top-level declaration (depth 0, ending in ';') for collisions with reserved bridge symbols.
+  (def- check-reserved-collisions-loop ((lines (list str)) (depth i64) (res-pfx str) (ext-mod str)) -> (vec any)
+    (if (null lines)
+      (vec t "")
+      (let* ((clean (s/trim (strip-block-comments-loop (car lines) 0 (len (car lines)) nil
+                              (strbuf-new (len (car lines))))))
+             (d1 (if (s/starts-with clean "extern \"C\"")
+                   depth
+                   (fx+ depth (brace-delta-loop clean 0 (len clean) 0))))
+             (dnext (if (fx< d1 0) 0 d1))
+             (frag (line-decl-fragment clean depth dnext)))
+        (if (fx= (len frag) 0)
+          (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod)
+          (let ((r (check-sym-collisions (extract-decl-syms frag) res-pfx ext-mod)))
+            (if (not (at r 0))
+              r
+              (check-reserved-collisions-loop (cdr lines) dnext res-pfx ext-mod)))))))
+
+  ;; Checks all top-level kernel header declarations for collisions with bridge CPython imports or PyInit_*.
+  (def- check-reserved-collisions ((lines (list str)) (res-pfx str) (ext-mod str)) -> (vec any)
+    (check-reserved-collisions-loop lines 0 res-pfx ext-mod))
+
+  ;; Compares expected vs actual C parameter type lists slot by slot.
+  (def- check-param-slots ((fn-nm str) (idx i64) (exps (list str)) (acts (list str))) -> (vec any)
+    (cond
+      ((and (null exps) (null acts)) (vec t ""))
+      ((or (null exps) (null acts))
+       (vec nil (cat "ABI mismatch in " fn-nm ": C parameter count differs from kernel header")))
+      ((not (param-slot-ok-p (car exps) (car acts)))
+       (vec nil (cat "ABI mismatch in " fn-nm " C param " (str idx)
+                     ": manifest expects '" (car exps) "', kernel header has '" (car acts) "'")))
+      (t (check-param-slots fn-nm (fx+ idx 1) (cdr exps) (cdr acts)))))
+
+  ;; Verifies one non-custom-c manifest export against parsed header declarations.
+  (def- verify-one-fn ((mode str) (f sp/FnSpec) (decls (map str any))) -> (vec any)
+    (if (fx> (len (sp/fnspec-custom-c f)) 0)
+      (vec t "")
+      (let ((cnm (sp/fnspec-c-name f))
+            (pnm (sp/fnspec-host-name f)))
+        (if (not (has decls cnm))
+          (vec nil (cat "ABI mismatch: export '" pnm "' (c-name '" cnm "') is not declared in kernel header"))
+          (let* ((d (get decls cnm))
+                 (hdr-ret (at d 0))
+                 (hdr-ps (at d 1))
+                 (rty (sp/fnspec-ret f))
+                 (exp-ps (expand-expected-params mode (sp/fnspec-params f) nil)))
+            (cond
+              ((not (ret-ty-ok-p mode rty hdr-ret))
+               (vec nil (cat "ABI mismatch in '" pnm "' ('" cnm "') return type: manifest expects '"
+                             (expected-ret-desc mode rty) "', kernel header has '" hdr-ret "'")))
+              ((not (fx= (len exp-ps) (len hdr-ps)))
+               (vec nil (cat "ABI mismatch in '" pnm "' ('" cnm "'): manifest expects "
+                             (str (len exp-ps)) " C parameter(s), kernel header has " (str (len hdr-ps)))))
+              (t (check-param-slots (cat "'" pnm "' ('" cnm "')") 0 exp-ps hdr-ps))))))))
+
+  ;; Verifies all exports in fs against decls.
+  (def- verify-fns-loop ((mode str) (fs (list sp/FnSpec)) (decls (map str any))) -> (vec any)
+    (if (null fs)
+      (vec t "")
+      (let ((r (verify-one-fn mode (car fs) decls)))
+        (if (not (at r 0))
+          r
+          (verify-fns-loop mode (cdr fs) decls)))))
+
+  ;; Verifies all non-custom-c exports in spec against compiler-emitted C header text hdr-text.
+  (def verify-kernel-header-abi ((spec sp/SliceSpec) (hdr-text str)) -> (vec any)
+    (let* ((mode (sp/slicespec-mode spec))
+           (nm (sp/slicespec-name spec))
+           (ext-mod (cat "_" nm "_alien"))
+           (res-pfx (if (equal mode "alien-lib") (cat nm "_alien_") ""))
+           (lines (s/split-char hdr-text 10))
+           (col (check-reserved-collisions lines res-pfx ext-mod)))
+      (if (not (at col 0))
+        col
+        (let ((decls (parse-header-decls-loop lines res-pfx (map))))
+          (verify-fns-loop mode (sp/slicespec-exports spec) decls))))))
