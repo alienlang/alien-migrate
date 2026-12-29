@@ -1,7 +1,7 @@
 ;;; src/am_build.aln -- Target-dispatched zero-C slice builder (Python abi3 and Node.js N-API v8).
 ;;; Compiles Alien .o/.h, generates zero-C Typed Alien-S bridge linked via ld, drop-in wrapper, stubs, and render view.
 (module am_build
-  (export detect-python-config detect-node-config resolve-alien-tools build-slice build-slice-target)
+  (export detect-python-config detect-node-config resolve-alien-tools build-slice build-slice-target nm-p-has-sym)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -382,23 +382,47 @@
       (let ((ca (sp/fnspec-custom-als (car fs))))
         (custom-als-syms-loop (cdr fs) (if (fx> (len ca) 0) (cons ca acc) acc)))))
 
-  ;; True when sym appears as an external defined symbol in nm -g --defined-only output (handles Mach-O '_' prefix).
-  (def- nm-has-sym-loop ((lines (list str)) (sym str)) -> bool
+  ;; True when byte ch is ASCII space or horizontal tab.
+  (def- ascii-ws-p ((ch i64)) -> bool
+    (or (fx= ch 32) (fx= ch 9)))
+
+  ;; Advances index i past spaces/tabs in s.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-ws-p (at s i)))
+      (skip-ws s (fx+ i 1) n)
+      i))
+
+  ;; Advances index i to the next space/tab (or n) in s.
+  (def- scan-nonws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ascii-ws-p (at s i))))
+      (scan-nonws s (fx+ i 1) n)
+      i))
+
+  ;; True when a POSIX `nm -g -P` type code denotes a defined external function (ELF and Mach-O).
+  (def- nm-defined-fn-type-p ((ty str)) -> bool
+    (or (equal ty "T") (equal ty "W")))
+
+  ;; True when sym appears as a defined external function in POSIX `nm -g -P` output (spaces/tabs, Mach-O '_' prefix).
+  (def nm-p-has-sym ((lines (list str)) (sym str)) -> bool
     (if (null lines)
       nil
       (let* ((ln (s/trim (car lines)))
-             (sp (s/last-index-of ln " "))
-             (nm0 (if (fx>= sp 0) (sub ln (fx+ sp 1) (len ln)) ln))
+             (n (len ln))
+             (e0 (scan-nonws ln 0 n))
+             (s1 (skip-ws ln e0 n))
+             (e1 (scan-nonws ln s1 n))
+             (nm0 (sub ln 0 e0))
+             (ty (sub ln s1 e1))
              (nm1 (if (s/starts-with nm0 "_") (sub nm0 1 (len nm0)) nm0)))
-        (if (or (equal nm0 sym) (equal nm1 sym))
+        (if (and (nm-defined-fn-type-p ty) (or (equal nm0 sym) (equal nm1 sym)))
           t
-          (nm-has-sym-loop (cdr lines) sym)))))
+          (nm-p-has-sym (cdr lines) sym)))))
 
-  ;; Checks every declared custom-als symbol exists in nm output.
+  ;; Checks every declared custom-als symbol exists in POSIX `nm -g -P` output.
   (def- check-custom-syms-loop ((syms (list str)) (lines (list str))) -> (vec any)
     (cond
       ((null syms) (vec t ""))
-      ((nm-has-sym-loop lines (car syms))
+      ((nm-p-has-sym lines (car syms))
        (check-custom-syms-loop (cdr syms) lines))
       (t
        (vec nil (cat "missing custom-als symbol '" (car syms) "' in compiled als-extra object")))))
@@ -411,7 +435,7 @@
         ((fx= (len eobj-path) 0)
          (vec nil (cat "custom-als symbol '" (car syms) "' requires (als-extra \"<file>.als\")")))
         (t
-         (let ((nm-r (sh/exec-cmd (list "nm" "-g" "--defined-only" eobj-path) "")))
+         (let ((nm-r (sh/exec-cmd (list "nm" "-g" "-P" eobj-path) "")))
            (if (not (fx= (at nm-r 0) 0))
              (vec nil (cat "failed to inspect als-extra symbols via nm: " (at nm-r 2)))
              (check-custom-syms-loop syms (s/split-lines (at nm-r 1)))))))))
