@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import am_spec :as sp)
+(import am_abi_check :as abi)
 (import am_render :as rnd)
 (import am_build :as bld)
 (import am_scan :as scn)
@@ -115,12 +116,16 @@
                   nil)))
     (and ms-ok ms-bad ms-miss tc-ok)))
 
-;; Tests math_stats (.als alien-s): build, format validation, diff-fuzz fail-closed, and bench receipt.
-(def- test-math-stats ((adir str) (py str) (cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
+;; Tests math_stats (.als alien-s): zero-C abi3 build (no cc/Python.h), format checks, diff-fuzz, and bench.
+(def- test-math-stats ((adir str) (py str) (_cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((out (sh/path-join tmp "out_math"))
          (spec-p "examples/math_stats/migrate.sexp")
-         (br (bld/build-slice spec-p out adir py cc)))
-    (if (not (chk (at br 0) "math_stats (alien-s): build + --verify-ir + RTLD_NOW smoke import"))
+         (br (bld/build-slice spec-p out adir py "/nonexistent/cc")))
+    (if (not (chk (and (at br 0)
+                       (equal (j/jget-str (at br 2) "bridge" "") "alien-s-abi3")
+                       (sh/file-p (sh/path-join out "math_stats_pybridge.als"))
+                       (not (sh/file-p (sh/path-join out "math_stats_pybridge.c"))))
+                  "math_stats (alien-s): zero-C abi3 build (no cc) + --verify-ir + RTLD_NOW smoke import"))
       nil
       (let* ((sp-r (sp/parse-slice-spec (sh/read-file-or spec-p "")))
              (spec (at sp-r 1))
@@ -161,12 +166,16 @@
              (chk (and (at bench-r 0) (f64> (j/jget-f64 (at bench-r 2) "baseline_median_ms" 0.0) 0.0))
                   "math_stats: interleaved A/B bench produces valid receipt"))))))
 
-;; Tests text_codec (.aln alien-lib): build, alien-render --lang py, diff-fuzz, and bench receipt.
-(def- test-text-codec ((adir str) (py str) (cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
+;; Tests text_codec (.aln alien-lib): zero-C abi3 build (no cc), alien-render --lang py, diff-fuzz, and bench.
+(def- test-text-codec ((adir str) (py str) (_cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((out (sh/path-join tmp "out_codec"))
          (spec-p "examples/text_codec/migrate.sexp")
-         (br (bld/build-slice spec-p out adir py cc)))
-    (if (not (chk (at br 0) "text_codec (alien-lib): build + native alien-render --lang py + smoke import"))
+         (br (bld/build-slice spec-p out adir py "/nonexistent/cc")))
+    (if (not (chk (and (at br 0)
+                       (equal (j/jget-str (at br 2) "bridge" "") "alien-s-abi3")
+                       (sh/file-p (sh/path-join out "text_codec_pybridge.als"))
+                       (not (sh/file-p (sh/path-join out "text_codec_pybridge.c"))))
+                  "text_codec (alien-lib): zero-C abi3 build (no cc) + alien-render --lang py + smoke import"))
       nil
       (let* ((sp-r (sp/parse-slice-spec (sh/read-file-or spec-p "")))
              (spec (at sp-r 1))
@@ -223,7 +232,7 @@
          (_mk2 (sh/mkdir-p s2-out))
          (_wm (sh/write-atomic (sh/path-join s2-out "tomli_materializer.inc")
                                (tce/emit-tomli-materializer-c) nil))
-         (b1 (bld/build-slice "examples/tomli_pilot/slice1.sexp" s1-out adir py cc))
+         (b1 (bld/build-slice "examples/tomli_pilot/slice1.sexp" s1-out adir py "/nonexistent/cc"))
          (b2 (bld/build-slice "examples/tomli_pilot/slice2.sexp" s2-out adir py cc))
          (py-chk
            (cat "import sys, threading, tomllib\n"
@@ -418,6 +427,334 @@
          (chk (and (fx= (at r-btc 0) 0) (s/contains (at r-btc 1) "backend=alien")) "native binary: alien-lib text_codec builds via FHS PATH (share/alien/lib + alien-render)")
          (chk (and (not (fx= (at r-bnr 0) 0)) (s/contains (at r-bnr 2) "alien-render") (not (sh/dir-p out-nr))) "native binary: missing alien-render fails before creating out-dir on .aln build"))))
 
+;; Tests zero-C Pure Alien-S abi3 bridge across types, diagnostics, LIFO release, and AArch64/Mach-O cross-compile.
+(def- test-zero-c-abi3-matrix ((adir str) (py str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((mdir (sh/path-join tmp "abi3_mat_src"))
+         (mout (sh/path-join tmp "abi3_mat_out"))
+         (_mk (sh/mkdir-p mdir))
+         (_ws (sh/write-atomic (sh/path-join mdir "mat.als")
+                (cat "(def zero_arg () -> i64 (return 777))\n"
+                     "(def add_u64 ((a u64) (b u64)) -> u64 (return (+ a b)))\n"
+                     "(def invert_bool ((x i64)) -> i64 (return (if (= x 0) 1 0)))\n"
+                     "(def xor_bytes_inplace ((dst (slice u8 mut)) (mask i64)) -> i64\n"
+                     "  (let* ((n i64 (len dst)) (i i64 0))\n"
+                     "    (while (< i n) (put! dst i (bit-xor (at dst i) (bit-and mask 255))) (set! i (+ i 1)))\n"
+                     "    (return n)))\n"
+                     "(def inc_i64_inplace ((dst (ptr i64 mut)) (n i64) (delta i64)) -> void\n"
+                     "  (let ((i i64 0))\n"
+                     "    (while (< i n) (ptr-put-i64! dst i (+ (ptr-load-i64 dst i) delta)) (set! i (+ i 1)))\n"
+                     "    (return)))\n"
+                     "(def sum_f64_one ((x (slice f64))) -> f64\n"
+                     "  (if (= (len x) 0) (return 0.0) (return (load-f64 x 0))))\n"
+                     "(def check_err ((x i64)) -> i64 (return x))\n"
+                     "(def str_len_utf8 ((s (slice u8))) -> i64 (return (len s)))\n"
+                     "(def two_bufs ((a (slice u8)) (b (slice u8))) -> i64 (return (+ (len a) (len b))))\n")
+                nil))
+         (sp-p (sh/path-join mdir "migrate.sexp"))
+         (_wm (sh/write-atomic sp-p
+                (cat "(migrate-slice\n"
+                     "  (name \"abi3_matrix\") (target python) (mode alien-s)\n"
+                     "  (source \"mat.als\") (host-module \"abi3_matrix\")\n"
+                     "  (allow-fp-simd t) (opt \"-O2\") (verify-ir t)\n"
+                     "  (exports\n"
+                     "    (fn \"zero_arg\" (c-name \"zero_arg\") (params) (return i64))\n"
+                     "    (fn \"add_u64\" (c-name \"add_u64\") (params (a u64) (b u64)) (return u64))\n"
+                     "    (fn \"invert_bool\" (c-name \"invert_bool\") (params (x bool)) (return bool))\n"
+                     "    (fn \"xor_bytes_inplace\" (c-name \"xor_bytes_inplace\") (params (dst mut-bytes) (mask i64)) (return i64))\n"
+                     "    (fn \"inc_i64_inplace\" (c-name \"inc_i64_inplace\") (params (dst mut-i64-slice) (delta i64)) (return void))\n"
+                     "    (fn \"sum_f64_one\" (c-name \"sum_f64_one\") (params (x f64-slice)) (return f64))\n"
+                     "    (fn \"check_err\" (c-name \"check_err\") (params (x i64)) (return err-i64) (err-exc \"ValueError\"))\n"
+                     "    (fn \"str_len_utf8\" (c-name \"str_len_utf8\") (params (s str)) (return i64))\n"
+                     "    (fn \"two_bufs\" (c-name \"two_bufs\") (params (a bytes) (b bytes)) (return i64))))\n")
+                nil))
+         (br (bld/build-slice sp-p mout adir py "/nonexistent/cc"))
+         (ok-b (and (at br 0)
+                    (equal (j/jget-str (at br 2) "bridge" "") "alien-s-abi3")
+                    (sh/file-p (sh/path-join mout "abi3_matrix_pybridge.als"))
+                    (not (sh/file-p (sh/path-join mout "abi3_matrix_pybridge.c")))))
+         (pr (if ok-b
+               (sh/exec-cmd (list py "-c"
+                 (cat "import array, sys; sys.path.insert(0, sys.argv[1]); import abi3_matrix as m\n"
+                      "assert m.zero_arg() == 777\n"
+                      "assert m.add_u64(0, 0) == 0 and m.add_u64((1 << 64) - 10, 9) == (1 << 64) - 1\n"
+                      "try: m.add_u64(-1, 0); raise AssertionError('u64 -1')\n"
+                      "except OverflowError: pass\n"
+                      "assert m.invert_bool(False) is True and m.invert_bool(True) is False and m.invert_bool(42) is False\n"
+                      "ba = bytearray(b'ABC'); assert m.xor_bytes_inplace(ba, 0x20) == 3 and ba == bytearray(b'abc')\n"
+                      "try: m.xor_bytes_inplace(b'ABC', 1); raise AssertionError('ro bytes')\n"
+                      "except BufferError: pass\n"
+                      "try: m.xor_bytes_inplace(memoryview(bytearray(b'ABCD'))[::2], 1); raise AssertionError('strided')\n"
+                      "except ValueError as e: assert \"'dst'\" in str(e), str(e)\n"
+                      "aq = array.array('q', [10, -20, 30])\n"
+                      "r0 = sys.getrefcount(None)\n"
+                      "assert m.inc_i64_inplace(aq, 5) is None and list(aq) == [15, -15, 35]\n"
+                      "for _ in range(1000): assert m.inc_i64_inplace(aq, 0) is None\n"
+                      "assert sys.getrefcount(None) == r0\n"
+                      "try: m.inc_i64_inplace(array.array('d', [1.0]), 1); raise AssertionError('f64 as i64')\n"
+                      "except ValueError as e: assert \"'dst'\" in str(e), str(e)\n"
+                      "mis = memoryview(bytearray(16))[1:9].cast('d')\n"
+                      "try: m.sum_f64_one(mis); raise AssertionError('misaligned f64')\n"
+                      "except ValueError as e: assert \"'x'\" in str(e), str(e)\n"
+                      "assert m.check_err(0) == 0 and m.check_err(9) == 9\n"
+                      "try: m.check_err(-42); raise AssertionError('err -42')\n"
+                      "except ValueError as e: assert '-42' in str(e), str(e)\n"
+                      "try: m.check_err(-(1 << 63)); raise AssertionError('err INT64_MIN')\n"
+                      "except ValueError as e: assert '-9223372036854775808' in str(e), str(e)\n"
+                      "try: m.add_u64(1); raise AssertionError('arity')\n"
+                      "except TypeError as e: assert 'got 1' in str(e), str(e)\n"
+                      "assert m.str_len_utf8('') == 0 and m.str_len_utf8('a\\x00b') == 3 and m.str_len_utf8('\\u00e9') == 2\n"
+                      "try: m.str_len_utf8(123); raise AssertionError('non-str')\n"
+                      "except TypeError: pass\n"
+                      "ba2 = bytearray(b'hello')\n"
+                      "try: m.two_bufs(ba2, 123); raise AssertionError('2nd bad')\n"
+                      "except TypeError: pass\n"
+                      "ba2.extend(b'!')\n"
+                      "assert ba2 == bytearray(b'hello!')\n"
+                      "print('ABI3_MAT_OK')\n")
+                 mout) "")
+               (vec 1 "" "build failed")))
+         (tools (bld/resolve-alien-tools adir))
+         (abin (at tools 1))
+         (bals (sh/path-join mout "abi3_matrix_pybridge.als"))
+         (xa64 (if ok-b
+                 (sh/exec-cmd (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
+                                    "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
+                                    "--file" bals "--out-obj" (sh/path-join tmp "mat_a64.o")) "")
+                 (vec 1 "" "")))
+         (xmac (if ok-b
+                 (sh/exec-cmd (list abin "--alien-s" "--target" "aarch64-apple-darwin" "-O2"
+                                    "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
+                                    "--file" bals "--out-obj" (sh/path-join tmp "mat_mac.o")) "")
+                 (vec 1 "" ""))))
+    (and (chk ok-b "zero-C abi3 matrix: builds with /nonexistent/cc (0 .c files, bridge=alien-s-abi3)")
+         (chk (and (fx= (at pr 0) 0) (s/contains (at pr 1) "ABI3_MAT_OK"))
+              "zero-C abi3 matrix: types, err-i64 codes (incl. INT64_MIN), param/arity msgs, str NUL/UTF-8, LIFO release")
+         (chk (and (fx= (at xa64 0) 0) (fx= (at xmac 0) 0))
+              "zero-C abi3 matrix: bridge cross-compiles cleanly to aarch64-linux and aarch64-apple-darwin"))))
+
+;; Tests compile-time header ABI checks, stale extension cleanup, LD resolution, and incompatible Python ABI rejection.
+(def- test-abi-and-build-hardening ((adir str) (py str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((adir-m (sh/path-join tmp "abi_neg_src"))
+         (_mk (sh/mkdir-p adir-m))
+         (_wk (sh/write-atomic (sh/path-join adir-m "k.als")
+                (cat "(def f_bytes ((s (slice u8)) (n i64)) -> i64 (return (+ (len s) n)))\n"
+                     "(def f_add2 ((a i64) (b i64)) -> i64 (return (+ a b)))\n"
+                     "(def f_dbl ((x f64)) -> f64 (return x))\n")
+                nil))
+         (mk-neg (lambda (tag exports-txt)
+                   (let* ((sp (sh/path-join adir-m (cat tag ".sexp")))
+                          (od (sh/path-join tmp (cat "out_" tag)))
+                          (_w (sh/write-atomic sp
+                                (cat "(migrate-slice (name \"ab_" tag "\") (target python) (mode alien-s)\n"
+                                     "  (source \"k.als\") (host-module \"ab_" tag "\")\n"
+                                     "  (allow-fp-simd t) (opt \"-O2\") (verify-ir t)\n"
+                                     "  (exports " exports-txt "))\n")
+                                nil)))
+                     (bld/build-slice sp od adir py "/nonexistent/cc"))))
+         (n-swap (mk-neg "swap" "(fn \"f_bytes\" (c-name \"f_bytes\") (params (n i64) (s bytes)) (return i64))"))
+         (n-arity (mk-neg "arity" "(fn \"f_add2\" (c-name \"f_add2\") (params (a i64)) (return i64))"))
+         (n-ret (mk-neg "ret" "(fn \"f_dbl\" (c-name \"f_dbl\") (params (x f64)) (return i64))"))
+         (n-elem (mk-neg "elem" "(fn \"f_bytes\" (c-name \"f_bytes\") (params (s f64-slice) (n i64)) (return i64))"))
+         (n-miss (mk-neg "miss" "(fn \"hijack\" (c-name \"Py_IsInitialized\") (params) (return i64))"))
+         (st-out (sh/path-join tmp "stale_upgrade_out"))
+         (_mkst (sh/mkdir-p st-out))
+         (pycfg (bld/detect-python-config py))
+         (stale-so (sh/path-join st-out (cat "_math_stats_alien" (at pycfg 2))))
+         (_wst (sh/write-atomic stale-so "not-a-valid-elf" nil))
+         (b-upg (bld/build-slice "examples/math_stats/migrate.sexp" st-out adir py "/nonexistent/cc"))
+         (upg-ok (and (at b-upg 0) (not (sh/file-p stale-so))
+                      (sh/file-p (sh/path-join st-out "_math_stats_alien.abi3.so"))))
+         (cli-bin (sh/path-join tmp "am_cli_ld"))
+         (tools (bld/resolve-alien-tools adir))
+         (_bc (sh/exec-cmd (list (at tools 1) "--lib-dir" (at tools 3) "--lib-dir" "src"
+                                 "--file" "src/cli.aln" "--bin" cli-bin) ""))
+         (out-ldok (sh/path-join tmp "out_ld_bare"))
+         (r-ldok (sh/exec-cmd (list "env" "LD=ld" cli-bin "build"
+                                    "--spec" "examples/math_stats/migrate.sexp" "--out" out-ldok
+                                    "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+         (out-ldbad (sh/path-join tmp "out_ld_bad"))
+         (r-ldbad (sh/exec-cmd (list "env" "LD=/nonexistent/ld" cli-bin "build"
+                                     "--spec" "examples/math_stats/migrate.sexp" "--out" out-ldbad
+                                     "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+         (ft-py (sh/path-join tmp "fake_ft_py.sh"))
+         (_wft (sh/write-atomic ft-py
+                 "#!/bin/sh\nprintf '{\"inc\":\"/nonexistent\",\"ext\":\".cpython-314t.so\",\"abi3\":\"\",\"abi3_err\":\"gil_disabled=True\",\"ver\":\"3.14.0\"}\\n'\n"
+                 nil))
+         (_chft (sh/exec-cmd (list "chmod" "+x" ft-py) ""))
+         (out-ft (sh/path-join tmp "out_ft_abi"))
+         (r-ft (bld/build-slice "examples/math_stats/migrate.sexp" out-ft adir ft-py "/nonexistent/cc")))
+    (and (chk (and (not (at n-swap 0)) (s/contains (at n-swap 1) "ABI mismatch"))
+              "header ABI check: swapped params rejected fail-closed")
+         (chk (and (not (at n-arity 0)) (s/contains (at n-arity 1) "ABI mismatch"))
+              "header ABI check: wrong C arity rejected fail-closed")
+         (chk (and (not (at n-ret 0)) (s/contains (at n-ret 1) "ABI mismatch"))
+              "header ABI check: f64-vs-i64 return mismatch rejected fail-closed")
+         (chk (and (not (at n-elem 0)) (s/contains (at n-elem 1) "ABI mismatch"))
+              "header ABI check: f64-slice vs uint8_t* mismatch rejected fail-closed")
+         (chk (and (not (at n-miss 0)) (s/contains (at n-miss 1) "ABI mismatch"))
+              "header ABI check: missing export / CPython symbol hijack rejected fail-closed")
+         (chk upg-ok "stale extension cleanup: rebuild removes stale EXT_SUFFIX .so and verifies exact .abi3.so")
+         (chk (fx= (at r-ldok 0) 0) "linker override: bare LD=ld resolves via PATH and builds cleanly")
+         (chk (and (not (fx= (at r-ldbad 0) 0)) (not (sh/dir-p out-ldbad)))
+              "linker override: missing LD=/nonexistent/ld fails closed before creating out-dir")
+         (chk (and (not (at r-ft 0)) (s/contains (at r-ft 1) "gil_disabled=True") (not (sh/dir-p out-ft)))
+              "Python ABI gate: free-threaded / non-abi3 interpreter fails closed before creating out-dir"))))
+
+;; Tests R3 hardening: bridge-symbol collision, c-extra typed adapter, atomic rebuild on failure, and long-name diagnostics.
+(def- test-r3-hardening ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "r3_hard_src"))
+         (_mk (sh/mkdir-p d))
+         (_wc (sh/write-atomic (sh/path-join d "col.aln")
+                (cat "(module col_mod\n"
+                     "  (def ok-fn ((x int)) -> int x)\n"
+                     "  (def fake-py ((x int)) -> int 0)\n"
+                     "  (export-c \"ok_fn\" ok-fn ((x i64)) -> i64)\n"
+                     "  (export-c \"PyObject_IsTrue\" fake-py ((x i64)) -> i64))\n")
+                nil))
+         (sp-col (sh/path-join d "col.sexp"))
+         (_wsc (sh/write-atomic sp-col
+                 (cat "(migrate-slice (name \"col_slice\") (target python) (mode alien-lib)\n"
+                      "  (source \"col.aln\") (host-module \"col_slice\") (opt \"-O2\")\n"
+                      "  (exports (fn \"ok_fn\" (c-name \"ok_fn\") (params (x int)) (return int))))\n")
+                 nil))
+         (r-col (bld/build-slice sp-col (sh/path-join tmp "out_col") adir py "/nonexistent/cc"))
+         (_wca (sh/write-atomic (sh/path-join d "cex.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n" nil))
+         (_wci (sh/write-atomic (sh/path-join d "cex_extra.inc")
+                 "static int64_t add2_adapter(int64_t a, int64_t b) { return raw_add(a, b) + 1; }\n" nil))
+         (sp-cex (sh/path-join d "cex.sexp"))
+         (_wsx (sh/write-atomic sp-cex
+                 (cat "(migrate-slice (name \"cex_adap\") (target python) (mode alien-s)\n"
+                      "  (source \"cex.als\") (host-module \"cex_adap\") (opt \"-O2\") (verify-ir t)\n"
+                      "  (c-extra \"cex_extra.inc\")\n"
+                      "  (exports (fn \"add2\" (c-name \"add2_adapter\") (params (a i64) (b i64)) (return i64))))\n")
+                 nil))
+         (out-cex (sh/path-join tmp "out_cex"))
+         (r-cex (bld/build-slice sp-cex out-cex adir py cc))
+         (p-cex (if (at r-cex 0)
+                  (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import cex_adap; assert cex_adap.add2(20, 21) == 42; print('CEX_OK')" out-cex) "")
+                  (vec 1 "" "")))
+         (cli-bin (sh/path-join tmp "am_cli_r3"))
+         (tools (bld/resolve-alien-tools adir))
+         (_bc (sh/exec-cmd (list (at tools 1) "--lib-dir" (at tools 3) "--lib-dir" "src"
+                                 "--file" "src/cli.aln" "--bin" cli-bin) ""))
+         (out-at (sh/path-join tmp "out_atomic"))
+         (r-at1 (bld/build-slice "examples/math_stats/migrate.sexp" out-at adir py "/nonexistent/cc"))
+         (r-at2 (sh/exec-cmd (list "env" "LD=/usr/bin/false" cli-bin "build"
+                                   "--spec" "examples/math_stats/migrate.sexp" "--out" out-at
+                                   "--alien-dir" adir "--python" py "--cc" "/nonexistent/cc") ""))
+         (p-at (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import math_stats as m; assert m.sum_bytes(b'abc') == 294; print('ATOMIC_OK')" out-at) ""))
+         (lnm "long_export_name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_end")
+         (_wln (sh/write-atomic (sh/path-join d "long.als") (cat "(def " lnm " ((x i64)) -> i64 (return x))\n") nil))
+         (sp-ln (sh/path-join d "long.sexp"))
+         (_wsl (sh/write-atomic sp-ln
+                 (cat "(migrate-slice (name \"long_diag\") (target python) (mode alien-s)\n"
+                      "  (source \"long.als\") (host-module \"long_diag\") (opt \"-O2\") (verify-ir t)\n"
+                      "  (exports (fn \"" lnm "\" (c-name \"" lnm "\") (params (x i64)) (return err-i64) (err-exc \"ValueError\"))))\n")
+                 nil))
+         (out-ln (sh/path-join tmp "out_long"))
+         (r-ln (bld/build-slice sp-ln out-ln adir py "/nonexistent/cc"))
+         (p-ln (if (at r-ln 0)
+                 (sh/exec-cmd (list py "-c"
+                   (cat "import sys; sys.path.insert(0, sys.argv[1]); import long_diag as m\n"
+                        "f = getattr(m, sys.argv[2])\n"
+                        "try:\n"
+                        "    f()\n"
+                        "    raise AssertionError('expected TypeError')\n"
+                        "except TypeError as e: assert 'got 0' in str(e), str(e)\n"
+                        "try:\n"
+                        "    f(-42)\n"
+                        "    raise AssertionError('expected ValueError')\n"
+                        "except ValueError as e: assert 'failed with error code -42' in str(e), str(e)\n"
+                        "print('LONG_OK')\n")
+                   out-ln lnm) "")
+                 (vec 1 "" ""))))
+    (and (chk (and (not (at r-col 0)) (s/contains (at r-col 1) "collides with reserved CPython"))
+              "header ABI check: extra kernel export PyObject_IsTrue rejected fail-closed")
+         (chk (and (at r-cex 0) (fx= (at p-cex 0) 0) (s/contains (at p-cex 1) "CEX_OK"))
+              "c-extra adapter: typed C adapter not in kernel header builds and runs via cc")
+         (chk (and (at r-at1 0) (not (fx= (at r-at2 0) 0))
+                   (s/contains (cat (at r-at2 1) (at r-at2 2)) "zero-C abi3 ld link failed")
+                   (fx= (at p-at 0) 0) (s/contains (at p-at 1) "ATOMIC_OK"))
+              "atomic rebuild: failed LD=/usr/bin/false link preserves existing working extension")
+         (chk (and (at r-ln 0) (fx= (at p-ln 0) 0) (s/contains (at p-ln 1) "LONG_OK"))
+              "long export name: 141-char name raises and preserves 'got 0' and 'failed with error code -42'"))))
+
+;; Tests publish transaction safety, package shadowing detection, and struct/fn-ptr collision scanning.
+(def- test-r4-publish-and-collision ((adir str) (py str) (cc str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "r4_src"))
+         (_mk (sh/mkdir-p d))
+         (_wk (sh/write-atomic (sh/path-join d "k.als") "(def raw_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n" nil))
+         (_wi (sh/write-atomic (sh/path-join d "extra.inc")
+                "static int64_t add2_adapter(int64_t a, int64_t b) { return raw_add(a, b) + 1; }\n" nil))
+         (sp-c (sh/path-join d "with_c.sexp"))
+         (_w1 (sh/write-atomic sp-c
+                (cat "(migrate-slice (name \"pub_s\") (target python) (mode alien-s)\n"
+                     "  (source \"k.als\") (host-module \"pub_s\") (opt \"-O2\") (verify-ir t)\n"
+                     "  (c-extra \"extra.inc\")\n"
+                     "  (exports (fn \"add2\" (c-name \"add2_adapter\") (params (a i64) (b i64)) (return i64))))\n")
+                nil))
+         (sp-z (sh/path-join d "zero_c.sexp"))
+         (_w2 (sh/write-atomic sp-z
+                (cat "(migrate-slice (name \"pub_s\") (target python) (mode alien-s)\n"
+                     "  (source \"k.als\") (host-module \"pub_s\") (opt \"-O2\") (verify-ir t)\n"
+                     "  (exports (fn \"raw_add\" (c-name \"raw_add\") (params (a i64) (b i64)) (return i64))))\n")
+                nil))
+         (out-p (sh/path-join tmp "out_pub_coll"))
+         (r1 (bld/build-slice sp-c out-p adir py cc))
+         (_mb (sh/mkdir-p (sh/path-join out-p "_pub_s_alien.abi3.so")))
+         (r2 (bld/build-slice sp-z out-p adir py "/nonexistent/cc"))
+         (p-ok (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import pub_s; assert pub_s.add2(20, 21) == 42; print('PUB_OK')" out-p) ""))
+         (out-s (sh/path-join tmp "out_shadow"))
+         (_ms (sh/mkdir-p (sh/path-join out-s "math_stats")))
+         (_ws (sh/write-atomic (sh/path-join (sh/path-join out-s "math_stats") "__init__.py") "BACKEND='fake'\n" nil))
+         (r-sh (bld/build-slice "examples/math_stats/migrate.sexp" out-s adir py "/nonexistent/cc"))
+         (out-es (sh/path-join tmp "out_ext_shadow"))
+         (_mes (sh/mkdir-p (sh/path-join out-es "_math_stats_alien")))
+         (r-esh (bld/build-slice "examples/math_stats/migrate.sexp" out-es adir py "/nonexistent/cc"))
+         (out-rc (sh/path-join tmp "out_rcpt_dir"))
+         (r-rc1 (bld/build-slice sp-c out-rc adir py cc))
+         (_rmrc (sh/rm-rf (sh/path-join out-rc "build_receipt.json")))
+         (_mkrc (sh/mkdir-p (sh/path-join out-rc "build_receipt.json")))
+         (r-rc2 (bld/build-slice sp-z out-rc adir py "/nonexistent/cc"))
+         (p-rc (sh/exec-cmd (list py "-c" "import sys; sys.path.insert(0, sys.argv[1]); import pub_s; assert pub_s.add2(20, 21) == 42; print('RCPT_OK')" out-rc) ""))
+         (sp-ab (at (sp/parse-slice-spec (sh/read-file-or "examples/math_stats/migrate.sexp" "")) 1))
+         (sp-tc (at (sp/parse-slice-spec (sh/read-file-or "examples/text_codec/migrate.sexp" "")) 1))
+         (base-h (cat "int64_t sum_bytes(const uint8_t *buf_base, size_t buf_len);\n"
+                      "int64_t count_byte(const uint8_t *buf_base, size_t buf_len, int64_t target);\n"
+                      "double dot_f64(const double *a_base, size_t a_len, const double *b_base, size_t b_len);\n"
+                      "int64_t saxpy_inplace(double alpha, const double *x_base, size_t x_len, double *y_base, size_t y_len);\n"))
+         (base-tc (cat "int32_t text_codec_alien_lib_init(void);\n"
+                       "void text_codec_alien_lib_shutdown(void);\n"
+                       "int64_t count_lines_view(const uint8_t *buf_ptr, size_t buf_len);\n"
+                       "int64_t hash_bytes_view(const uint8_t *buf_ptr, size_t buf_len);\n"
+                       "int64_t clamp_val(int64_t x, int64_t lo, int64_t hi);\n"))
+         (c-st (abi/verify-kernel-header-abi sp-ab (cat base-h "struct Foo *am_g_unused(void);\n")))
+         (c-fp (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t (*am_pyfn_unused(void))(int64_t);\n")))
+         (c-gl-ok (abi/verify-kernel-header-abi sp-tc (cat base-tc "extern int64_t text_codec_alien_x;\n")))
+         (c-gl (abi/verify-kernel-header-abi sp-tc (cat base-tc "extern int64_t text_codec_alien_x, am_g_bad;\n")))
+         (c-br (abi/verify-kernel-header-abi sp-ab (cat base-h "struct Foo { int x; } am_g_bad;\n")))
+         (c-cb1 (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t am_g_bad(int64_t (*callback)(int64_t));\n")))
+         (c-cb2 (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t helper_ok(int64_t (*am_g_input)(int64_t));\n")))
+         (c-pm (abi/verify-kernel-header-abi sp-ab (cat base-h "int64_t helper_ok(int64_t am_g_input);\n"))))
+    (and (chk (and (at r1 0) (not (at r2 0)) (fx= (at p-ok 0) 0) (s/contains (at p-ok 1) "PUB_OK"))
+              "publish preflight: destination directory collision preserves previous c-extra extension intact")
+         (chk (and (at r-rc1 0) (not (at r-rc2 0)) (fx= (at p-rc 0) 0) (s/contains (at p-rc 1) "RCPT_OK"))
+              "publish preflight: build_receipt.json directory collision preserves previous extension intact")
+         (chk (and (not (at r-sh 0)) (s/contains (at r-sh 1) "shadowing"))
+              "destination gate: existing package directory shadowing wrapper fails closed before publish")
+         (chk (and (not (at r-esh 0)) (s/contains (at r-esh 1) "shadowing")
+                   (not (sh/file-p (sh/path-join out-es "math_stats.py"))))
+              "destination gate: existing _<slice>_alien/ package directory fails closed before publish")
+         (chk (and (not (at c-st 0)) (s/contains (at c-st 1) "collides with reserved CPython")
+                   (not (at c-fp 0)) (s/contains (at c-fp 1) "collides with reserved CPython")
+                   (at c-gl-ok 0)
+                   (not (at c-gl 0)) (s/contains (at c-gl 1) "collides with reserved CPython")
+                   (not (at c-br 0)) (s/contains (at c-br 1) "collides with reserved CPython")
+                   (not (at c-cb1 0)) (s/contains (at c-cb1 1) "collides with reserved CPython")
+                   (at c-cb2 0)
+                   (at c-pm 0))
+              "header ABI check: rejects struct/fn-ptr/alien-lib-comma/post-brace/cb-fn collisions while allowing valid decls"))))
+
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
@@ -434,8 +771,12 @@
          (ok6 (test-tomli-pilot-offline adir py cc tmp))
          (ok7 (test-cli-gates adir tmp))
          (ok8 (test-native-binary-and-path adir py cc tmp))
+         (ok9 (test-zero-c-abi3-matrix adir py tmp))
+         (ok10 (test-abi-and-build-hardening adir py tmp))
+         (ok11 (test-r3-hardening adir py cc tmp))
+         (ok12 (test-r4-publish-and-collision adir py cc tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 
