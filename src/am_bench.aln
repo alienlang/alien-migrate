@@ -143,25 +143,76 @@
       "        'baseline_calls': py_calls, 'alien_calls': al_calls, 'call_reduction_pct': round(call_red_pct, 2),\n"
       "    }, fh)\n"))
 
-  ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark and returns #(ok msg json-map).
-  (def run-ab-bench ((target str) (py-bin str) (pypath str) (setup-code str)
+  ;; Returns inline Node.js interleaved A/B benchmark script producing the canonical receipt schema.
+  (def- bench-node-script () -> str
+    (cat
+      "const fs = require('fs');\n"
+      "const path = require('path');\n"
+      "const { isDeepStrictEqual } = require('util');\n"
+      "const [nodePath, setupCode, baseStmt, alienStmt, roundsS, innerS, label, outJson] = process.argv.slice(1);\n"
+      "const rounds = parseInt(roundsS, 10), inner = parseInt(innerS, 10);\n"
+      "if (nodePath) {\n"
+      "  process.env.NODE_PATH = nodePath + (process.env.NODE_PATH ? path.delimiter + process.env.NODE_PATH : '');\n"
+      "  require('module').Module._initPaths();\n"
+      "}\n"
+      "const factory = new Function('require', 'process', 'Buffer', setupCode + '\\nreturn { base: () => (' + baseStmt + '), alien: () => (' + alienStmt + ') };');\n"
+      "const { base: fnBase, alien: fnAlien } = factory(require, process, Buffer);\n"
+      "const r0 = fnBase(), r1 = fnAlien();\n"
+      "if (!isDeepStrictEqual(r0, r1)) {\n"
+      "  console.error('benchmark parity mismatch: baseline != alien'); process.exit(1);\n"
+      "}\n"
+      "for (let i = 0; i < Math.min(20, inner); i++) { fnBase(); fnAlien(); }\n"
+      "const tBase = [], tAlien = [];\n"
+      "for (let r = 0; r < rounds; r++) {\n"
+      "  const runB = () => { const s = process.hrtime.bigint(); for (let i = 0; i < inner; i++) fnBase(); return Number(process.hrtime.bigint() - s) / 1e6 / inner; };\n"
+      "  const runA = () => { const s = process.hrtime.bigint(); for (let i = 0; i < inner; i++) fnAlien(); return Number(process.hrtime.bigint() - s) / 1e6 / inner; };\n"
+      "  if (r % 2 === 0) { tBase.push(runB()); tAlien.push(runA()); } else { tAlien.push(runA()); tBase.push(runB()); }\n"
+      "}\n"
+      "const med = xs => { const s = xs.slice().sort((a,b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2; };\n"
+      "const medB = med(tBase), medA = med(tAlien);\n"
+      "const speedup = medA > 0 ? medB / medA : 0.0;\n"
+      "const pctFaster = medB > 0 ? (1.0 - medA / medB) * 100.0 : 0.0;\n"
+      "const h0 = process.memoryUsage().heapUsed; fnBase(); const hb = process.memoryUsage().heapUsed - h0;\n"
+      "const h1 = process.memoryUsage().heapUsed; fnAlien(); const ha = process.memoryUsage().heapUsed - h1;\n"
+      "const memRed = (hb > 0 && ha >= 0) ? Math.round((((hb - ha) / hb) * 100.0) * 100) / 100 : null;\n"
+      "fs.writeFileSync(outJson, JSON.stringify({\n"
+      "  target: 'node', label, rounds, inner,\n"
+      "  baseline_median_ms: medB, alien_median_ms: medA,\n"
+      "  speedup_x: Math.round(speedup * 1e6) / 1e6,\n"
+      "  wall_reduction_pct: Math.round(pctFaster * 1e4) / 1e4,\n"
+      "  heap_metric: 'signed_net_heap_used_delta',\n"
+      "  baseline_net_heap_bytes: hb, alien_net_heap_bytes: ha,\n"
+      "  mem_reduction_pct: memRed,\n"
+      "  calls_measured: false,\n"
+      "}), 'utf8');\n"))
+
+  ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark (python or node) and returns #(ok msg json-map).
+  (def run-ab-bench ((target str) (host-bin str) (host-path str) (setup-code str)
                      (base-stmt str) (alien-stmt str) (rounds i64) (inner i64) (label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (if (not (or (equal target "python") (equal target "py")))
-      (vec nil (cat "bench target '" target "' is planned; python is the first implemented target") (map))
-      (let* ((tmp (sh/mktemp-dir "am-bench-"))
-             (out-j (sh/path-join tmp "bench.json"))
-             (r (sh/exec-cmd
-                  (list py-bin "-c" (bench-python-script)
-                        pypath setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
-                  ""))
-             (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
-             (_rm (sh/rm-rf tmp)))
-        (if (not (fx= (at r 0) 0))
-          (vec nil (cat "benchmark failed: " (s/trim (at r 2))) (map))
-          (let ((dec (j/decode (s/trim raw-j))))
-            (if (not (eq (car dec) 'ok))
-              (vec nil "failed to decode benchmark JSON" (map))
-              (vec t "ok" (cdr dec))))))))
+    (let ((is-py (or (equal target "python") (equal target "py")))
+          (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
+                       (equal target "ts") (equal target "typescript"))))
+      (if (not (or is-py is-node))
+        (vec nil (cat "bench target '" target "' is planned; implemented targets are python and node") (map))
+        (let* ((tmp (sh/mktemp-dir "am-bench-"))
+               (out-j (sh/path-join tmp "bench.json"))
+               (r (if is-py
+                    (sh/exec-cmd
+                      (list host-bin "-c" (bench-python-script)
+                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
+                      "")
+                    (sh/exec-cmd
+                      (list host-bin "-e" (bench-node-script)
+                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
+                      "")))
+               (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+               (_rm (sh/rm-rf tmp)))
+          (if (not (fx= (at r 0) 0))
+            (vec nil (cat "benchmark failed: " (s/trim (at r 2))) (map))
+            (let ((dec (j/decode (s/trim raw-j))))
+              (if (not (eq (car dec) 'ok))
+                (vec nil "failed to decode benchmark JSON" (map))
+                (vec t "ok" (cdr dec)))))))))
 
   ;; Formats a signed reduction percentage with honest direction wording (fewer vs more).
   (def- fmt-dir-pct ((pct f64) (noun str)) -> str
@@ -189,11 +240,26 @@
            (ab (j/jget-int m "alien_peak_bytes" 0))
            (mp (j/jget-f64 m "mem_reduction_pct" 0.0))
            (rds (j/jget-int m "rounds" 0))
-           (inn (j/jget-int m "inner" 0)))
+           (inn (j/jget-int m "inner" 0))
+           (tgt (j/jget-str m "target" "python"))
+           (is-node (equal tgt "node"))
+           (nb (if is-node (j/jget-int m "baseline_net_heap_bytes" pb) pb))
+           (na (if is-node (j/jget-int m "alien_net_heap_bytes" ab) ab))
+           (call-line (if is-node
+                        ""
+                        (cat "- Host call delta: " (fmt-dir-pct cp "calls") " (" (str pc) " -> " (str ac) " calls/iter)\n")))
+           (mem-line (if is-node
+                       (if (and (has m "mem_reduction_pct") (or (f64p (get m "mem_reduction_pct")) (numberp (get m "mem_reduction_pct"))))
+                         (cat "- Signed net V8 heapUsed delta (single call): " (fmt-dir-pct mp "bytes")
+                              " (" (str nb) " B -> " (str na) " B; does not measure native heap)\n")
+                         (cat "- Signed net V8 heapUsed delta (single call): "
+                              (str nb) " B baseline vs " (str na) " B Alien (GC/release observed; does not measure native heap)\n"))
+                       (cat "- Peak host heap delta: " (fmt-dir-pct mp "bytes")
+                            " (" (str pb) " B -> " (str ab) " B via tracemalloc)\n"))))
       (cat "=== At a Glance: " lbl " ===\n"
            "- End-to-end speedup: " (s/fmt-f64-2 sx) "x (" (fmt-wall-pct wp) ")\n"
-           "- Host call delta: " (fmt-dir-pct cp "calls") " (" (str pc) " -> " (str ac) " calls/iter)\n"
-           "- Peak host heap delta: " (fmt-dir-pct mp "bytes") " (" (str pb) " B -> " (str ab) " B via tracemalloc)\n"
+           call-line
+           mem-line
            "- Interleaved medians (" (str rds) " rounds x " (str inn) " iters): "
            (s/fmt-f64-2 pm) " ms baseline vs " (s/fmt-f64-2 am) " ms Alien native bridge\n")))
 
@@ -203,6 +269,7 @@
       acc
       (let* ((m (car ms))
              (lbl (j/jget-str m "label" (cat "slice-" (str idx))))
+             (tgt (j/jget-str m "target" "python"))
              (sx (j/jget-f64 m "speedup_x" 0.0))
              (wp (j/jget-f64 m "wall_reduction_pct" 0.0))
              (pm (j/jget-f64 m "baseline_median_ms" 0.0))
@@ -211,10 +278,12 @@
              (ac (j/jget-int m "alien_calls" 0))
              (cp (j/jget-f64 m "call_reduction_pct" 0.0))
              (sp-dir (if (f64< sx 1.0) "x (slower; " "x faster ("))
+             (call-tail (if (equal tgt "node")
+                          ")"
+                          (cat "; " (fmt-dir-pct cp "host calls") ": " (str pc) " -> " (str ac) ")")))
              (ln (cat "- Slice " (str idx) " (" lbl "): " (s/fmt-f64-2 sx) sp-dir
                       (fmt-wall-pct wp) "; " (s/fmt-f64-2 pm) " ms -> "
-                      (s/fmt-f64-2 am) " ms; " (fmt-dir-pct cp "host calls") ": "
-                      (str pc) " -> " (str ac) ")\n")))
+                      (s/fmt-f64-2 am) " ms" call-tail "\n")))
         (fmt-scorecard-loop (cdr ms) (fx+ idx 1) (cons ln acc)))))
 
   ;; Formats multiple slice JSON results into a cumulative At-a-Glance migration scorecard.

@@ -22,7 +22,7 @@
                        "name" (sp/fnspec-host-name f))
                        "params" (params-types-vec (sp/fnspec-params f) (vec)))
                        "ret" (sp/fnspec-ret f))
-                       "custom_c" (sp/fnspec-custom-c f))))
+                       "custom_als" (sp/fnspec-custom-als f))))
         (exports-json-vec (cdr fs) (vec-push acc m)))))
 
   ;; Returns part 1 of the inline Python semantic-cliff differential fuzzer script (stdlib only).
@@ -73,8 +73,8 @@
       "if not fns:\n"
       "    raise SystemExit('verify requires at least one exported function')\n"
       "for fd in fns:\n"
-      "    if fd.get('custom_c'):\n"
-      "        raise SystemExit(f\"verify cannot auto-fuzz custom-c export '{fd['name']}'; provide domain test harness\")\n"
+      "    if fd.get('custom_als'):\n"
+      "        raise SystemExit(f\"verify cannot auto-fuzz custom-als export '{fd['name']}'; provide domain test harness\")\n"
       "rng = random.Random(20261227)\n"))
 
   ;; Returns part 2 of the inline Python semantic-cliff differential fuzzer script.
@@ -196,20 +196,152 @@
       "with open(out_json, 'w', encoding='utf-8') as fh:\n"
       "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend}, fh)\n"))
 
-  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module.
-  (def run-diff-fuzz ((py-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
+  ;; Returns inline Node.js semantic-cliff differential fuzzer script comparing Alien .node addon vs JS ref.
+  (def- fuzz-node-script () -> str
+    (cat
+      "const fs = require('fs');\n"
+      "const path = require('path');\n"
+      "const [alienDir, hostMod, refDir, refMod, mode, descJson, nRandS, fbEnv, outJson] = process.argv.slice(1);\n"
+      "const nRand = parseInt(nRandS, 10);\n"
+      "if (fbEnv) delete process.env[fbEnv];\n"
+      "const aDirAbs = path.resolve(alienDir);\n"
+      "const aJs = path.join(aDirAbs, hostMod + '.js');\n"
+      "if (!fs.existsSync(aJs)) { console.error('Alien Node module not found: ' + aJs); process.exit(1); }\n"
+      "const modAln = require(aJs);\n"
+      "if (modAln.BACKEND !== 'alien') { console.error('verify refused non-alien backend: ' + modAln.BACKEND); process.exit(1); }\n"
+      "const np = fs.realpathSync(modAln._nativePath || '');\n"
+      "if (!np.startsWith(fs.realpathSync(aDirAbs) + path.sep) || !np.endsWith('.node')) {\n"
+      "  console.error('verify refused native addon outside --out: ' + np); process.exit(1);\n"
+      "}\n"
+      "const refPath = refDir ? path.resolve(refDir, (refMod.endsWith('.js') || refMod.endsWith('.cjs') || refMod.endsWith('.node')) ? refMod : refMod + '.js') : refMod;\n"
+      "let refResolved = refPath;\n"
+      "try { refResolved = require.resolve(refPath); } catch {}\n"
+      "if (fs.existsSync(refResolved)) {\n"
+      "  const refReal = fs.realpathSync(refResolved);\n"
+      "  if (refReal === fs.realpathSync(aJs) || refReal === np) {\n"
+      "    console.error('verify refused self-comparison on identical file: ' + refReal); process.exit(1);\n"
+      "  }\n"
+      "}\n"
+      "const modRef = require(refPath);\n"
+      "if (modRef === modAln || modRef === modAln._impl) {\n"
+      "  console.error('verify refused self-comparison on identical module object'); process.exit(1);\n"
+      "}\n"
+      "const fns = JSON.parse(descJson);\n"
+      "if (!fns.length) { console.error('verify requires at least one exported function'); process.exit(1); }\n"
+      "for (const fd of fns) { if (fd.custom_als) { console.error('verify cannot auto-fuzz custom-als export: ' + fd.name); process.exit(1); } }\n"
+      "let seed = 20261229;\n"
+      "const nextRand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };\n"
+      "const randInt = (lo, hi) => lo + Math.floor(nextRand() * (hi - lo + 1));\n"
+      "function edgePool(ty) {\n"
+      "  if (ty === 'i64' || ty === 'int') {\n"
+      "    const base = [0, 1, -1, 42, -42, 2147483647, -2147483648];\n"
+      "    if (ty === 'i64' && mode !== 'alien-lib') {\n"
+      "      base.push(9007199254740991, -9007199254740991, 9007199254740993n, -9007199254740993n, 9223372036854775807n, -9223372036854775808n);\n"
+      "    }\n"
+      "    return base;\n"
+      "  }\n"
+      "  if (ty === 'u64') return [0n, 1n, 255n, 4294967295n, (1n << 64n) - 1n];\n"
+      "  if (ty === 'f64') return [0.0, -0.0, 1.0, -1.0, 0.5, 1e-12, 1e12, NaN, Infinity, -Infinity];\n"
+      "  if (ty === 'bool') return [false, true];\n"
+      "  if (ty === 'bytes') return [new Uint8Array(0), Uint8Array.from([0]), Buffer.from('hello world\\n'), Uint8Array.from({length:256}, (_,i)=>i)];\n"
+      "  if (ty === 'mut-bytes') return [new Uint8Array(0), Uint8Array.from([1,2,3]), Uint8Array.from({length:64}, (_,i)=>i)];\n"
+      "  if (ty === 'str') return ['', 'a', 'hello\\t\\n', 'cafe\\u00e9', '\\u4e2d\\u6587', '\\u{1f680}ascii'];\n"
+      "  if (ty === 'f64-slice' || ty === 'mut-f64-slice') return [new Float64Array(0), new Float64Array([0, -0]), new Float64Array([-1.5, 0, 2.25, 100])];\n"
+      "  if (ty === 'i64-slice' || ty === 'mut-i64-slice') return [new BigInt64Array(0), new BigInt64Array([0n]), new BigInt64Array([-5n, 0n, 7n, 1024n])];\n"
+      "  return [0];\n"
+      "}\n"
+      "function randVal(ty) {\n"
+      "  if (ty === 'i64' || ty === 'int') return randInt(-100000, 100000);\n"
+      "  if (ty === 'u64') return BigInt(randInt(0, 100000));\n"
+      "  if (ty === 'f64') return (nextRand() - 0.5) * 2000;\n"
+      "  if (ty === 'bool') return nextRand() >= 0.5;\n"
+      "  if (ty === 'bytes' || ty === 'mut-bytes') { const n = randInt(0, 256); const a = new Uint8Array(n); for (let i=0;i<n;i++) a[i]=randInt(0,255); return a; }\n"
+      "  if (ty === 'str') { const al = 'abcXYZ0123 \\t\\n#\"\\'=_-\\u00e9'; let s=''; const n=randInt(0,64); for (let i=0;i<n;i++) s+=al[randInt(0,al.length-1)]; return s; }\n"
+      "  if (ty === 'f64-slice' || ty === 'mut-f64-slice') { const n=randInt(0,64); const a=new Float64Array(n); for (let i=0;i<n;i++) a[i]=(nextRand()-0.5)*100; return a; }\n"
+      "  if (ty === 'i64-slice' || ty === 'mut-i64-slice') { const n=randInt(0,64); const a=new BigInt64Array(n); for (let i=0;i<n;i++) a[i]=BigInt(randInt(-1000,1000)); return a; }\n"
+      "  return 0;\n"
+      "}\n"
+      "function cloneArg(v) {\n"
+      "  if (v instanceof Uint8Array) return new Uint8Array(v);\n"
+      "  if (v instanceof Float64Array) return new Float64Array(v);\n"
+      "  if (v instanceof BigInt64Array) return new BigInt64Array(v);\n"
+      "  return v;\n"
+      "}\n"
+      "const fb64 = new DataView(new ArrayBuffer(8)), gb64 = new DataView(new ArrayBuffer(8));\n"
+      "function sameVal(a, b) {\n"
+      "  if (typeof a !== typeof b) return false;\n"
+      "  if (typeof a === 'number') {\n"
+      "    if (Number.isNaN(a) && Number.isNaN(b)) return true;\n"
+      "    fb64.setFloat64(0, a, true); gb64.setFloat64(0, b, true);\n"
+      "    return fb64.getBigUint64(0, true) === gb64.getBigUint64(0, true);\n"
+      "  }\n"
+      "  if (a instanceof Uint8Array && b instanceof Uint8Array) return a.length === b.length && a.every((x,i)=>x===b[i]);\n"
+      "  if (a instanceof Float64Array && b instanceof Float64Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
+      "  if (a instanceof BigInt64Array && b instanceof BigInt64Array) return a.length === b.length && a.every((x,i)=>x===b[i]);\n"
+      "  return a === b;\n"
+      "}\n"
+      "let total = 0, domainRejected = 0, mismatchCount = 0; const mismatches = [];\n"
+      "const fmtVal = v => typeof v === 'bigint' ? (v + 'n') : String(v);\n"
+      "for (const fd of fns) {\n"
+      "  const fa = modAln[fd.name], fr = modRef[fd.name];\n"
+      "  if (typeof fa !== 'function' || typeof fr !== 'function') { console.error('missing export: ' + fd.name); process.exit(1); }\n"
+      "  if (fa === fr) { console.error('verify refused self-comparison on identical function: ' + fd.name); process.exit(1); }\n"
+      "  const allowNumOnlyBigInt = fd.params.includes('i64') && !fd.params.includes('u64');\n"
+      "  let fnCompared = 0;\n"
+      "  const pools = fd.params.map(edgePool);\n"
+      "  const cases = [];\n"
+      "  const maxP = pools.length ? Math.max(...pools.map(p => p.length)) : 1;\n"
+      "  for (let i = 0; i < maxP; i++) cases.push(pools.map(p => p[i % p.length]));\n"
+      "  for (let i = 0; i < nRand; i++) cases.push(fd.params.map(randVal));\n"
+      "  for (const args of cases) {\n"
+      "    total++;\n"
+      "    const aa = args.map(cloneArg), ar = args.map(cloneArg);\n"
+      "    let oa, or_, ea = null, er = null, refErr = null;\n"
+      "    const excSig = e => ((e && e.constructor && e.constructor.name) || typeof e) + ':' + ((e && e.name) || 'Error');\n"
+      "    try { oa = fa(...aa); } catch (e) { ea = excSig(e); }\n"
+      "    try { or_ = fr(...ar); } catch (e) { er = excSig(e); refErr = e; }\n"
+      "    if (allowNumOnlyBigInt && ea === null && (refErr instanceof TypeError) && args.some(x => typeof x === 'bigint') && /^Cannot (convert a BigInt value to a number|mix BigInt and other types)/.test(String(refErr.message || ''))) {\n"
+      "      domainRejected++;\n"
+      "      continue;\n"
+      "    }\n"
+      "    fnCompared++;\n"
+      "    let ok = (ea === null && er === null) ? sameVal(oa, or_) : (ea !== null && er !== null && ea === er);\n"
+      "    if (ok && ea === null) {\n"
+      "      for (let k = 0; k < fd.params.length; k++) {\n"
+      "        if (fd.params[k].startsWith('mut-') && !sameVal(aa[k], ar[k])) { ok = false; break; }\n"
+      "      }\n"
+      "    }\n"
+      "    if (!ok) {\n"
+      "      mismatchCount++;\n"
+      "      if (mismatches.length < 10) mismatches.push({ fn: fd.name, ea, er, oa: fmtVal(oa), or: fmtVal(or_) });\n"
+      "    }\n"
+      "  }\n"
+      "  if (fnCompared === 0) {\n"
+      "    mismatchCount++;\n"
+      "    if (mismatches.length < 10) mismatches.push({ fn: fd.name, ea: null, er: '0 cases compared (all domain_rejected)', oa: '', or: '' });\n"
+      "  }\n"
+      "}\n"
+      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND }), 'utf8');\n"))
+
+  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python or node).
+  (def run-diff-fuzz ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
                       (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
-           (py-mod (sp/slicespec-host-module spec))
+           (tgt (sp/slicespec-target spec))
+           (host-mod (sp/slicespec-host-module spec))
            (mode (sp/slicespec-mode spec))
            (fb-env (sp/slicespec-fallback-env spec))
            (tmp (sh/mktemp-dir "am-verify-"))
            (out-j (sh/path-join tmp "verify.json"))
-           (script (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3)))
-           (r (sh/exec-cmd
-                (list py-bin "-c" script
-                      alien-dir py-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
-                ""))
+           (r (if (equal tgt "node")
+                (sh/exec-cmd
+                  (list host-bin "-e" (fuzz-node-script)
+                        alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
+                  "")
+                (sh/exec-cmd
+                  (list host-bin "-c" (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3))
+                        alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
+                  "")))
            (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
            (_rm (sh/rm-rf tmp)))
       (if (not (fx= (at r 0) 0))

@@ -64,22 +64,27 @@
 (def- resolve-python ((m (map str str))) -> str (!fs-ro !exec)
   (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
 
-;; Resolves C compiler from --cc flag, CC env, or cc.
-(def- resolve-cc ((m (map str str))) -> str (!fs-ro !exec)
-  (flag-or m "--cc" (sh/getenv-or "CC" "cc")))
+;; Resolves Node.js runtime from --node flag, NODE env, or node.
+(def- resolve-node ((m (map str str))) -> str (!fs-ro !exec)
+  (flag-or m "--node" (sh/getenv-or "NODE" "node")))
+
+;; True when target name refers to Node.js / JS / TS.
+(def- node-target-p ((tgt str)) -> bool
+  (or (equal tgt "node") (equal tgt "js") (equal tgt "javascript")
+      (equal tgt "ts") (equal tgt "typescript")))
 
 ;; Prints concise CLI usage help and returns exit code 0.
 (def- print-usage () -> i64 !io
   (progn
     (write-stdout
-      (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool\n"
-           "Implemented targets: python (default)\n\n"
+      (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool (100% zero-C)\n"
+           "Implemented targets: python (default), node (aliases: js, ts)\n\n"
            "Commands:\n"
-           "  scan       --repo <dir> --workload <code> [--target python] [--pythonpath <p>] [--json <out>]\n"
-           "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--cc <cc>]\n"
-           "  render     --file <src.aln|src.als> [--target python] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>]\n"
-           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>]\n"
-           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>]\n"
+           "  scan       --repo <dir> --workload <code> [--target python|node] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
+           "  render     --file <src.aln|src.als> [--target python|node] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
+           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
+           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  scorecard  --inputs <a.json,b.json,...>\n"))
     0))
 
@@ -97,10 +102,10 @@
         (wl (flag-or m "--workload" ""))
         (pp (flag-or m "--pythonpath" ""))
         (jout (flag-or m "--json" ""))
-        (py (resolve-python m)))
+        (host-bin (if (node-target-p (flag-or m "--target" "python")) (resolve-node m) (resolve-python m))))
     (if (or (fx= (len repo) 0) (fx= (len wl) 0))
       (progn (print-err "scan requires --repo <dir> and --workload <code>") 1)
-      (let ((res (scn/run-scan tgt py repo wl pp)))
+      (let ((res (scn/run-scan tgt host-bin repo wl pp)))
         (if (not (at res 0))
           (progn (print-err (at res 1)) 1)
           (let* ((data (at res 2))
@@ -117,14 +122,14 @@
         (out (flag-or m "--out" ""))
         (adir (resolve-alien-dir m))
         (py (resolve-python m))
-        (cc (resolve-cc m)))
+        (nd (resolve-node m)))
     (cond
       ((and (has m "--alien-dir") (fx= (len (get m "--alien-dir")) 0))
        (progn (print-err "--alien-dir cannot be empty") 2))
       ((or (fx= (len spec) 0) (fx= (len out) 0))
        (progn (print-err "build requires --spec <migrate.sexp> and --out <dir>") 1))
       (t
-       (let ((res (bld/build-slice spec out adir py cc)))
+       (let ((res (bld/build-slice-target spec out adir py nd)))
          (if (not (at res 0))
            (progn (print-err (at res 1)) 1)
            (let ((info (at res 2)))
@@ -191,7 +196,8 @@
         (ref-m (flag-or m "--ref" (flag-or m "--py-ref" "")))
         (ref-d (flag-or m "--ref-dir" ""))
         (n-str (flag-or m "--fuzz-cases" "200"))
-        (py (resolve-python m)))
+        (py (resolve-python m))
+        (nd (resolve-node m)))
     (cond
       ((and (has m "--ref") (has m "--py-ref"))
        (progn (print-err "conflicting alias flags: --ref and --py-ref") 2))
@@ -203,7 +209,9 @@
               (n-rand (s/parse-pos-int n-str)))
          (if (not (at pr 0))
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
-           (let ((vr (vrf/run-diff-fuzz py (at pr 1) out-d ref-d ref-m (if (fx> n-rand 0) n-rand 200))))
+           (let* ((spec (at pr 1))
+                  (hbin (if (equal (sp/slicespec-target spec) "node") nd py))
+                  (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-rand 0) n-rand 200))))
              (if (not (at vr 0))
                (progn
                  (print-err (cat "[FAIL] " (at vr 1)))
@@ -229,7 +237,7 @@
         (inn-s (flag-or m "--inner" "50"))
         (lbl (flag-or m "--label" "slice"))
         (jout (flag-or m "--json" ""))
-        (py (resolve-python m)))
+        (hbin (if (node-target-p (flag-or m "--target" "python")) (resolve-node m) (resolve-python m))))
     (cond
       ((and (has m "--baseline-stmt") (has m "--py-stmt"))
        (progn (print-err "conflicting alias flags: --baseline-stmt and --py-stmt") 2))
@@ -238,7 +246,7 @@
       (t
        (let* ((rds (s/parse-pos-int rds-s))
               (inn (s/parse-pos-int inn-s))
-              (br (bnc/run-ab-bench tgt py pp setup bst alst
+              (br (bnc/run-ab-bench tgt hbin pp setup bst alst
                     (if (fx> rds 0) rds 7) (if (fx> inn 0) inn 50) lbl)))
          (if (not (at br 0))
            (progn (print-err (at br 1)) 1)
@@ -335,20 +343,22 @@
       (let ((cmd (car args)) (rest (cdr args)))
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
+          ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
+           (progn (write-stdout "alien-migrate 0.2.0\n") 0))
           ((equal cmd "scan")
-           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "build")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--cc") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "render")
-           (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-render (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "verify")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--python") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-verify (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "bench")
-           (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-bench (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "scorecard")
            (let ((pr (parse-flags-strict rest (list "--inputs") (make-map))))

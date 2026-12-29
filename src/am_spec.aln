@@ -4,10 +4,10 @@
   (export
     ParamSpec make-ParamSpec paramspec-name paramspec-ty
     FnSpec make-FnSpec fnspec-host-name fnspec-c-name fnspec-params fnspec-ret
-    fnspec-gil-release fnspec-err-exc fnspec-doc fnspec-custom-c fnspec-py-sig
+    fnspec-gil-release fnspec-err-exc fnspec-doc fnspec-custom-als fnspec-py-sig
     SliceSpec make-SliceSpec slicespec-name slicespec-target slicespec-mode slicespec-source
     slicespec-host-module slicespec-fallback-module slicespec-fallback-env
-    slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-c-extra
+    slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-als-extra
     slicespec-exports
     valid-c-ident-p valid-env-ident-p valid-dotted-mod-p valid-target-p supported-target-p
     valid-param-type-p valid-ret-type-p parse-slice-spec)
@@ -27,7 +27,7 @@
     (gil-release bool)
     (err-exc str)
     (doc str)
-    (custom-c str)
+    (custom-als str)
     (py-sig str))
 
   ;; Complete validated migration slice manifest parsed from migrate.sexp.
@@ -42,7 +42,7 @@
     (allow-fp-simd bool)
     (opt str)
     (verify-ir bool)
-    (c-extra str)
+    (als-extra str)
     (exports (list FnSpec)))
 
   ;; True when byte b is an ASCII letter [A-Za-z] or underscore '_'.
@@ -121,19 +121,52 @@
       t
       (dotted-parts-ok-p (s/split-char s0 46))))
 
+  ;; True when byte b is allowed in a Node.js package or relative module specifier segment.
+  (def- node-mod-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 64)))
+
+  ;; Checks every byte of s0[i..n) is allowed in a Node.js module specifier.
+  (def- node-mod-bytes-ok-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (and (node-mod-byte-p (at s0 i))
+           (node-mod-bytes-ok-p s0 (fx+ i 1) n))))
+
+  ;; True when s0 is empty or a valid Node.js module specifier (e.g. "escape-html", "@scope/pkg", "./ref").
+  (def valid-node-mod-p ((s0 str)) -> bool
+    (let ((n (len s0)))
+      (cond
+        ((fx= n 0) t)
+        ((not (node-mod-bytes-ok-p s0 0 n)) nil)
+        ((or (s/starts-with s0 "/") (s/ends-with s0 "/") (s/contains s0 "//") (s/contains s0 "..")) nil)
+        ((s/starts-with s0 "@")
+         (let ((sl (s/index-of s0 "/")))
+           (and (fx> sl 1) (fx< (fx+ sl 1) n))))
+        (t t))))
+
   ;; True when s0 is a recognized host target language in the alien-migrate architecture.
   (def valid-target-p ((s0 str)) -> bool
     (or (equal s0 "python") (equal s0 "py")
-        (equal s0 "ts") (equal s0 "js") (equal s0 "go")
-        (equal s0 "rust") (equal s0 "cpp") (equal s0 "swift") (equal s0 "kotlin")))
+        (equal s0 "node") (equal s0 "js") (equal s0 "javascript")
+        (equal s0 "ts") (equal s0 "typescript")
+        (equal s0 "go") (equal s0 "rust") (equal s0 "cpp")
+        (equal s0 "swift") (equal s0 "kotlin")))
 
-  ;; True when s0 has an implemented end-to-end bridge/scan/verify backend today (python is target #1).
+  ;; True when s0 has an implemented end-to-end bridge/scan/verify backend today (python and node).
   (def supported-target-p ((s0 str)) -> bool
-    (or (equal s0 "python") (equal s0 "py")))
+    (or (equal s0 "python") (equal s0 "py")
+        (equal s0 "node") (equal s0 "js") (equal s0 "javascript")
+        (equal s0 "ts") (equal s0 "typescript")))
 
-  ;; Canonicalizes short target aliases (for example "py" -> "python").
+  ;; Canonicalizes short target aliases ("py" -> "python", "js"/"ts"/... -> "node").
   (def- canon-target ((s0 str)) -> str
-    (if (equal s0 "py") "python" s0))
+    (cond
+      ((equal s0 "py") "python")
+      ((or (equal s0 "js") (equal s0 "javascript") (equal s0 "ts") (equal s0 "typescript")) "node")
+      (t s0)))
 
   ;; True when s0 is a supported parameter type name in migrate.sexp.
   (def valid-param-type-p ((s0 str)) -> bool
@@ -219,7 +252,7 @@
          ((not (valid-c-ident-p h-nm)) (vec nil nil (cat "invalid host fn name: " h-nm)))
          ((not (valid-c-ident-p c-nm)) (vec nil nil (cat "invalid C export name: " c-nm)))
          ((and (fx> (len cust) 0) (not (valid-c-ident-p cust)))
-          (vec nil nil (cat "invalid custom-c identifier: " cust)))
+          (vec nil nil (cat "invalid custom-als identifier: " cust)))
          ((not (valid-ret-type-p ret)) (vec nil nil (cat "unsupported return type: " ret)))
          ((not (valid-exc-p exc)) (vec nil nil (cat "unsupported err-exc: " exc)))
          ((and gil (has-mut-param-p ps))
@@ -265,14 +298,16 @@
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
                       (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig)
                       (vec nil nil "doc expects one string argument")))
-                   ((eq k 'custom-c)
+                   ((eq k 'custom-als)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
                       (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig)
-                      (vec nil nil "custom-c expects one string argument")))
-                   ((eq k 'py-sig)
+                      (vec nil nil "custom-als expects one string argument")))
+                   ((eq k 'custom-c)
+                    (vec nil nil "custom-c is removed under the Zero-C Rule (AGENTS.md#zero-c-rule); use (custom-als \"<sym>\")"))
+                   ((or (eq k 'py-sig) (eq k 'ts-sig))
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
                       (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v))
-                      (vec nil nil "py-sig expects one string argument")))
+                      (vec nil nil "py-sig/ts-sig expects one string argument")))
                    (t (vec nil nil (cat "unknown fn clause: " ks))))))))))))
 
   ;; Parses an `(exports (fn ...) ...)` list with O(1) map duplicate detection.
@@ -292,6 +327,13 @@
                 (vec nil nil (cat "duplicate exported fn name: " hnm)))
                (t (parse-exports-loop (cdr xs) (put seen hnm t) (cons (at fr 1) acc))))))))))
 
+  ;; True when any export in fs declares a custom-als entrypoint.
+  (def- exports-have-custom-als-p ((fs (list FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((fx> (len (fnspec-custom-als (car fs))) 0) t)
+      (t (exports-have-custom-als-p (cdr fs)))))
+
   ;; Parses top-level clauses of `(migrate-slice ...)` fail-closed on duplicates and bad identifiers.
   (def- parse-slice-clauses ((cs any) (seen (map str bool)) (nm str) (tgt str) (mode str) (src str)
                              (hmod str) (fbm str) (fbe str) (fpsimd bool) (opt str) (vir bool)
@@ -304,15 +346,18 @@
            ((not (valid-c-ident-p nm)) (vec nil nil (cat "invalid slice name: " nm)))
            ((not (valid-target-p eff-tgt)) (vec nil nil (cat "unknown target language: " tgt)))
            ((not (supported-target-p eff-tgt))
-            (vec nil nil (cat "target '" eff-tgt "' is planned; python is the first implemented target")))
+            (vec nil nil (cat "target '" eff-tgt "' is planned; implemented targets are python and node")))
            ((not (or (equal mode "alien-s") (equal mode "alien-lib")))
             (vec nil nil (cat "mode must be alien-s or alien-lib, got: " mode)))
            ((fx= (len src) 0) (vec nil nil "missing required (source \"...\") clause"))
            ((not (valid-c-ident-p eff-hmod)) (vec nil nil (cat "invalid host-module: " eff-hmod)))
-           ((not (valid-dotted-mod-p fbm)) (vec nil nil (cat "invalid fallback-module: " fbm)))
+           ((not (if (equal eff-tgt "node") (valid-node-mod-p fbm) (valid-dotted-mod-p fbm)))
+            (vec nil nil (cat "invalid fallback-module: " fbm)))
            ((not (valid-env-ident-p fbe)) (vec nil nil (cat "invalid fallback-env: " fbe)))
            ((not (valid-opt-p opt)) (vec nil nil (cat "invalid opt level: " opt)))
            ((null exps) (vec nil nil "exports must contain at least one (fn ...)"))
+           ((and (exports-have-custom-als-p exps) (fx= (len cex) 0))
+            (vec nil nil "custom-als export requires (als-extra \"<file>.als\")"))
            (t (vec t (make-SliceSpec nm eff-tgt mode src eff-hmod fbm fbe fpsimd opt vir cex exps) "")))))
       ((not (pairp cs)) (vec nil nil "malformed migrate-slice body"))
       (t
@@ -372,10 +417,12 @@
                           (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt (at br 1) cex exps)
                           (vec nil nil "verify-ir expects boolean t/nil")))
                       (vec nil nil "verify-ir expects one argument")))
-                   ((eq k 'c-extra)
+                   ((eq k 'als-extra)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
                       (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir (car v) exps)
-                      (vec nil nil "c-extra expects one string argument")))
+                      (vec nil nil "als-extra expects one string argument")))
+                   ((eq k 'c-extra)
+                    (vec nil nil "c-extra is removed under the Zero-C Rule (AGENTS.md#zero-c-rule); use (als-extra \"<file>.als\")"))
                    ((eq k 'exports)
                     (let ((er (parse-exports-loop v (make-map) nil)))
                       (if (at er 0)

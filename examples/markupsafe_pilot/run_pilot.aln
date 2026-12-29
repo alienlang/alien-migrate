@@ -1,0 +1,164 @@
+#!/usr/bin/env alien-run
+;;; examples/markupsafe_pilot/run_pilot.aln -- Zero-C piecemeal migration pilot on pallets/markupsafe.
+;;; Builds the zero-C Pure Alien-S abi3 escape_inner replacement (0 .c, 0 cc, 0 Python.h),
+;;; runs pallets/markupsafe upstream tests with zero pytest dependency, and runs A/B benchmarks.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_bench :as bnc)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m or fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Returns Python test harness exercising upstream pallets/markupsafe test cases against Alien escape_inner.
+(def- test-script () -> str
+  (cat
+    "import gc, importlib, json, os, sys, tracemalloc, types\n"
+    "ms_root, out_dir, out_json = sys.argv[1:4]\n"
+    "sys.path.insert(0, out_dir)\n"
+    "sys.path.insert(0, os.path.join(ms_root, 'src'))\n"
+    "import markupsafe_alien as msa\n"
+    "import markupsafe\n"
+    "import markupsafe._native as msn\n"
+    "orig_inner = msn._escape_inner\n"
+    "markupsafe._escape_inner = msa.escape_inner\n"
+    "passed = 0\n"
+    "# 1. Upstream test_escape.py cases (empty, ASCII, 2-byte CJK, 4-byte emoji, proxy, subclass, surrogates)\n"
+    "cases = [\n"
+    "    ('', ''),\n"
+    "    ('abcd&><\\'\"efgh', 'abcd&amp;&gt;&lt;&#39;&#34;efgh'),\n"
+    "    ('&><\\'\"efgh', '&amp;&gt;&lt;&#39;&#34;efgh'),\n"
+    "    ('abcd&><\\'\"', 'abcd&amp;&gt;&lt;&#39;&#34;'),\n"
+    "    ('\\u3053\\u3093\\u306b\\u3061\\u306f&><\\'\"\\u3053\\u3093\\u3070\\u3093\\u306f',\n"
+    "     '\\u3053\\u3093\\u306b\\u3061\\u306f&amp;&gt;&lt;&#39;&#34;\\u3053\\u3093\\u3070\\u3093\\u306f'),\n"
+    "    ('&><\\'\"\\u3053\\u3093\\u3070\\u3093\\u306f', '&amp;&gt;&lt;&#39;&#34;\\u3053\\u3093\\u3070\\u3093\\u306f'),\n"
+    "    ('\\u3053\\u3093\\u306b\\u3061\\u306f&><\\'\"', '\\u3053\\u3093\\u306b\\u3061\\u306f&amp;&gt;&lt;&#39;&#34;'),\n"
+    "    ('\\U0001f363\\U0001f362&><\\'\"\\U0001f37a xyz', '\\U0001f363\\U0001f362&amp;&gt;&lt;&#39;&#34;\\U0001f37a xyz'),\n"
+    "    ('&><\\'\"\\U0001f37a xyz', '&amp;&gt;&lt;&#39;&#34;\\U0001f37a xyz'),\n"
+    "    ('\\U0001f363\\U0001f362&><\\'\"', '\\U0001f363\\U0001f362&amp;&gt;&lt;&#39;&#34;'),\n"
+    "    ('clean text with no entities at all ' * 200, 'clean text with no entities at all ' * 200),\n"
+    "    ('a&b' * 500, 'a&amp;b' * 500),\n"
+    "    ('surr_' + chr(0xd800) + '<&>', 'surr_' + chr(0xd800) + '&lt;&amp;&gt;'),\n"
+    "]\n"
+    "for val, exp in cases:\n"
+    "    got = markupsafe.escape(val)\n"
+    "    assert got == markupsafe.Markup(exp) and str(got) == orig_inner(val), (val, got, exp)\n"
+    "    passed += 1\n"
+    "# 2. Proxy and str-subclass tests from upstream test_escape.py\n"
+    "class Proxy:\n"
+    "    def __init__(self, v): self.__v = v\n"
+    "    @property\n"
+    "    def __class__(self): return self.__v.__class__\n"
+    "    def __str__(self): return str(self.__v)\n"
+    "class ReferenceStr(str):\n"
+    "    def __str__(self): return self\n"
+    "assert markupsafe.escape(Proxy('test<&>')) == markupsafe.Markup('test&lt;&amp;&gt;')\n"
+    "assert markupsafe.escape(ReferenceStr('test<&>')) == markupsafe.Markup('test&lt;&amp;&gt;')\n"
+    "s_surr = ReferenceStr('clean' + chr(0xd800))\n"
+    "assert msa.escape_inner(s_surr) is s_surr\n"
+    "passed += 3\n"
+    "# 3. Upstream Markup operations (test_markupsafe.py core coverage)\n"
+    "M = markupsafe.Markup\n"
+    "assert M('<em>%s</em>') % '<foo>' == M('<em>&lt;foo&gt;</em>')\n"
+    "assert M('<em>{}</em>').format('<foo>') == M('<em>&lt;foo&gt;</em>')\n"
+    "assert M('<em>{a}</em>').format(a='\"x\"') == M('<em>&#34;x&#34;</em>')\n"
+    "assert M(', ').join(['<a>', '<b>']) == M('&lt;a&gt;, &lt;b&gt;')\n"
+    "assert M('a') + '<b&c>' == M('a&lt;b&amp;c&gt;')\n"
+    "assert '<b&c>' + M('a') == M('&lt;b&amp;c&gt;a')\n"
+    "assert markupsafe.escape_silent(None) == M('')\n"
+    "assert markupsafe.escape_silent('<x>') == M('&lt;x&gt;')\n"
+    "assert M('<a>b</a>').striptags() == 'b'\n"
+    "assert M('&lt;foo&gt;').unescape() == '<foo>'\n"
+    "passed += 10\n"
+    "# 4. Upstream test_leak.py (tracemalloc stability across 20,000 calls)\n"
+    "for i in range(200): markupsafe.escape(f'warmup & <w> {i}')\n"
+    "gc.collect()\n"
+    "tracemalloc.start()\n"
+    "c0, _ = tracemalloc.get_traced_memory()\n"
+    "for i in range(20000):\n"
+    "    markupsafe.escape('foo')\n"
+    "    markupsafe.escape('<foo>')\n"
+    "    markupsafe.escape(f'hello & <world> {i}')\n"
+    "    markupsafe.escape('surr_' + chr(0xd800) + '<a>')\n"
+    "gc.collect()\n"
+    "c1, _ = tracemalloc.get_traced_memory()\n"
+    "tracemalloc.stop()\n"
+    "assert abs(c1 - c0) < 16384, f'possible memory leak: {c1 - c0} B'\n"
+    "passed += 1\n"
+    "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+    "    json.dump({'passed': passed}, fh)\n"))
+
+;; Returns inline Python benchmark setup for clean, mixed, and large HTML documents.
+(def- bench-setup ((ms-root str) (out-dir str) (kind str)) -> str
+  (let ((cfg-j (j/encode (put (put (put (make-map) "ms_root" ms-root) "out_dir" out-dir) "kind" kind))))
+    (cat
+      "import json, os, sys\n"
+      "_cfg = json.loads(" (j/encode cfg-j) ")\n"
+      "sys.path.insert(0, _cfg['out_dir'])\n"
+      "sys.path.insert(0, os.path.join(_cfg['ms_root'], 'src'))\n"
+      "import markupsafe._native as msn\n"
+      "import markupsafe_alien as msa\n"
+      "kind = _cfg['kind']\n"
+      "if kind == 'clean':\n"
+      "    items = [f'The quick brown fox jumps over the lazy dog paragraph {i} ' * 4 for i in range(200)]\n"
+      "elif kind == 'html':\n"
+      "    items = [f'<div class=\"card\" data-id=\"{i}\">Hello & welcome to <a href=\"/p?a=1&b=2\">user\\'s page</a></div>' for i in range(200)]\n"
+      "else:\n"
+      "    items = ['<p class=\"lead\">Welcome &amp; enjoy \"Alien\" in <b>Python</b>: x < y && y > z!</p>\\n' * 800]\n"
+      "def run_baseline():\n"
+      "    fn = msn._escape_inner\n"
+      "    return [fn(x) for x in items]\n"
+      "def run_alien():\n"
+      "    fn = msa.escape_inner\n"
+      "    return [fn(x) for x in items]\n")))
+
+;; Runs the complete pallets/markupsafe zero-C pilot and prints verified tests + scorecard.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (ms-dir (flag-or m "--markupsafe-dir" ""))
+         (out-dir (flag-or m "--out" ""))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (py (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/markupsafe_pilot")))
+    (if (or (fx= (len ms-dir) 0) (fx= (len out-dir) 0))
+      (progn (print-err "Usage: run_pilot.aln --markupsafe-dir <path> --out <dir> [--alien-dir <dir>] [--python <py>]") 1)
+      (let* ((s-out (sh/path-join out-dir "slice"))
+             (b (bld/build-slice (sh/path-join pilot-dir "migrate.sexp") s-out adir py "/nonexistent/cc")))
+        (if (not (at b 0))
+          (progn (print-err (cat "markupsafe build failed: " (at b 1))) 1)
+          (let* ((info (at b 2))
+                 (tj (sh/path-join out-dir "tests.json"))
+                 (_p0 (write-stdout (cat "[OK] Built markupsafe zero-C abi3 slice: obj="
+                                         (str (j/jget-int info "obj_bytes" 0)) " B, so="
+                                         (str (j/jget-int info "so_bytes" 0)) " B\n")))
+                 (tr (sh/exec-cmd (list py "-c" (test-script) ms-dir s-out tj) "")))
+            (if (not (fx= (at tr 0) 0))
+              (progn (print-err (cat "markupsafe tests FAILED:\n" (at tr 2))) 1)
+              (let* ((c (cdr (j/decode (sh/read-file-or tj "{}"))))
+                     (_pt (write-stdout (cat "[OK] pallets/markupsafe parity & leak checks passed: "
+                                             (str (j/jget-int c "passed" 0)) " assertions\n\n")))
+                     (r1 (bnc/run-ab-bench "python" py "" (bench-setup ms-dir s-out "clean") "run_baseline()" "run_alien()" 9 200 "MarkupSafe clean text (200 x 240 B, zero-copy)"))
+                     (r2 (bnc/run-ab-bench "python" py "" (bench-setup ms-dir s-out "html") "run_baseline()" "run_alien()" 9 200 "MarkupSafe HTML snippets (200 x 95 B)"))
+                     (r3 (bnc/run-ab-bench "python" py "" (bench-setup ms-dir s-out "large") "run_baseline()" "run_alien()" 9 50 "MarkupSafe large HTML page (64 KB)")))
+                (if (or (not (at r1 0)) (not (at r2 0)) (not (at r3 0)))
+                  (progn (print-err (cat "Bench failed: " (at r1 1) " " (at r2 1) " " (at r3 1))) 1)
+                  (let ((d1 (at r1 2)) (d2 (at r2 2)) (d3 (at r3 2)))
+                    (write-stdout (bnc/format-bench-report d1)) (write-stdout "\n")
+                    (write-stdout (bnc/format-bench-report d2)) (write-stdout "\n")
+                    (write-stdout (bnc/format-bench-report d3)) (write-stdout "\n")
+                    (write-stdout (bnc/format-cumulative-scorecard (list d1 d2 d3)))
+                    0))))))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

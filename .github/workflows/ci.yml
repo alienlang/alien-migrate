@@ -1,5 +1,7 @@
-# Starter CI workflow: checks out alienlang/alien at pinned ALIEN_REV, installs
-# immutable trusted hooks, and runs make check + make test.
+# Multi-platform CI workflow: bootstraps pinned Alien once on Linux x86-64,
+# cross-builds AArch64 Linux tools and Apple Silicon bootstrap seed, then runs
+# make check + make test live with CC=/nonexistent/cc across Linux x86-64,
+# Linux AArch64, and macOS Apple Silicon.
 
 name: CI
 
@@ -17,19 +19,18 @@ permissions:
   contents: read
 
 jobs:
-  check-and-test:
-    name: Check and Test
+  bootstrap-alien:
+    name: Bootstrap pinned Alien and cross-seeds
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      alien_sha: ${{ steps.alien-rev.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
-
-      - name: Ensure refs/remotes/origin/main exists
-        run: git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
 
       - name: Read pinned ALIEN_REV
         id: alien-rev
@@ -52,25 +53,100 @@ jobs:
           path: _alien
           persist-credentials: false
 
-      - name: Install host build tools
+      - name: Install Linux Stage-0 bootstrap C compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential python3-dev
+          sudo apt-get install -y -qq build-essential
 
-      - name: Build pinned Alien toolchain
+      - name: Build x86-64 Alien toolchain and cross-build ARM64/macOS seeds
         working-directory: _alien
         run: |
-          make bootstrap
-          NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test build/alien-render build/alien-ir-verify
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          NO_RENDER=1 make -j4 build/alien-render build/alien-test build/alien-ir-verify
+          mkdir -p ../seeds/x64 ../seeds/arm ../seeds/mac
+          cp build/{alien,alien-compiler,alien-run,alien-fmt,alien-render,alien-test,alien-ir-verify} ../seeds/x64/
+          build/alien --target aarch64-linux --file build/xa_compiler_all.aln --bin ../seeds/arm/alien-compiler
+          for pair in "cli:alien" "run:alien-run" "fmt:alien-fmt" "render:alien-render" "self_test:alien-test" "ir_verify:alien-ir-verify"; do
+            src="${pair%%:*}"
+            dst="${pair##*:}"
+            build/alien --target aarch64-linux --file "build/xa_${src}_all.aln" --bin "../seeds/arm/$dst"
+          done
+          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > build/compiler.manifest
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest build/compiler.manifest --out-obj ../seeds/mac/stage1.o
 
-      - name: Install trusted hooks and run checks and tests
+      - name: Upload Alien toolchain seeds
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alien-seeds
+          path: seeds/
+          if-no-files-found: error
+          overwrite: true
+
+  check-and-test:
+    name: Check and Test (${{ matrix.label }})
+    needs: [bootstrap-alien]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, seed: x64, label: Linux x86-64}
+          - {os: ubuntu-24.04-arm, seed: arm, label: Linux AArch64}
+          - {os: macos-15, seed: mac, label: macOS ARM64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure refs/remotes/origin/main exists
+        run: git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+
+      - name: Checkout alienlang/alien at pinned ALIEN_REV
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ needs.bootstrap-alien.outputs.alien_sha }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Download Alien toolchain seeds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alien-seeds
+          path: _seeds
+
+      - name: Prepare native Alien toolchain
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          if [ "$SEED" = "mac" ]; then
+            cd _alien
+            make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o
+            NO_RENDER=1 make -j4 build/alien-render build/alien-test build/alien-ir-verify
+          else
+            mkdir -p _alien/build
+            cp _seeds/"$SEED"/* _alien/build/
+            chmod 755 _alien/build/*
+          fi
+          python3 --version
+          node --version
+
+      - name: Install trusted hooks and run zero-C checks and tests
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SHA: ${{ github.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CC: /nonexistent/cc
         run: |
+          set -euo pipefail
           CHECK_TARGET="$EVENT_SHA"
           CHECK_BASE_SHA="$PUSH_BEFORE"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
@@ -78,5 +154,6 @@ jobs:
             CHECK_BASE_SHA="$PR_BASE_SHA"
           fi
           make ALIEN_DIR="$PWD/_alien" install-hooks
+          make ALIEN_DIR="$PWD/_alien" build
           make ALIEN_DIR="$PWD/_alien" CHECK_BASE="$CHECK_BASE_SHA" CHECK_HEAD="$CHECK_TARGET" check
           make ALIEN_DIR="$PWD/_alien" CHECK_BASE="$CHECK_BASE_SHA" CHECK_HEAD="$CHECK_TARGET" test

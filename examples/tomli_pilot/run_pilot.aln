@@ -7,7 +7,6 @@
 (import sjson :as j)
 (import am_build :as bld)
 (import am_bench :as bnc)
-(import tomli_c_extra :as tce)
 
 ;; Parses --flag value pairs from argv into a string map.
 (def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
@@ -209,75 +208,70 @@
          (out-dir (flag-or m "--out" ""))
          (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
          (py (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
-         (cc (flag-or m "--cc" (sh/getenv-or "CC" "cc")))
          (pilot-dir (flag-or m "--pilot-dir" "examples/tomli_pilot")))
     (if (or (fx= (len tomli-dir) 0) (fx= (len out-dir) 0))
       (progn
-        (print-err "Usage: run_pilot.aln --tomli-dir <path> --out <dir> [--alien-dir <dir>] [--python <py>] [--cc <cc>]")
+        (print-err "Usage: run_pilot.aln --tomli-dir <path> --out <dir> [--alien-dir <dir>] [--python <py>]")
         1)
       (let* ((s1-out (sh/path-join out-dir "slice1"))
              (s2-out (sh/path-join out-dir "slice2"))
              (_mk1 (sh/mkdir-p s1-out))
              (_mk2 (sh/mkdir-p s2-out))
-             (wmat (sh/write-atomic (sh/path-join s2-out "tomli_materializer.inc")
-                                    (tce/emit-tomli-materializer-c) nil)))
-        (if (not wmat)
-          (progn (print-err (cat "Failed to write tomli_materializer.inc into " s2-out)) 1)
-          (let ((b1 (bld/build-slice (sh/path-join pilot-dir "slice1.sexp") s1-out adir py cc))
-                (b2 (bld/build-slice (sh/path-join pilot-dir "slice2.sexp") s2-out adir py cc)))
-            (cond
-              ((not (at b1 0)) (progn (print-err (cat "Slice 1 build failed: " (at b1 1))) 1))
-              ((not (at b2 0)) (progn (print-err (cat "Slice 2 build failed: " (at b2 1))) 1))
-              (t
-               (let* ((i1 (at b1 2)) (i2 (at b2 2))
-                      (j1-p (sh/path-join out-dir "s1_tests.json"))
-                      (j2-p (sh/path-join out-dir "s2_tests.json"))
-                      (_p0 (write-stdout
-                             (cat "[OK] Built Slice 1: obj=" (str (j/jget-int i1 "obj_bytes" 0))
-                                  " B, so=" (str (j/jget-int i1 "so_bytes" 0)) " B\n"
-                                  "[OK] Built Slice 2: obj=" (str (j/jget-int i2 "obj_bytes" 0))
-                                  " B, so=" (str (j/jget-int i2 "so_bytes" 0)) " B\n\n")))
-                      (t1 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s1-out "slice1" j1-p) ""))
-                      (t2 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s2-out "slice2" j2-p) "")))
-                 (cond
-                   ((not (fx= (at t1 0) 0))
-                    (progn (print-err (cat "Slice 1 hukkin/tomli unittest FAILED:\n" (at t1 2))) 1))
-                   ((not (fx= (at t2 0) 0))
-                    (progn (print-err (cat "Slice 2 hukkin/tomli unittest FAILED:\n" (at t2 2))) 1))
-                   (t
-                    (let* ((c2 (cdr (j/decode (sh/read-file-or j2-p "{}"))))
-                           (_pt (write-stdout
-                                  (cat "[OK] hukkin/tomli unittest passed: "
-                                       (str (j/jget-int c2 "passed" 0)) " passed, "
-                                       (str (j/jget-int c2 "skipped" 0)) " skipped ("
-                                       (str (j/jget-int c2 "tests_run" 0)) " discovered)\n"
-                                       "[OK] BurntSushi audit (Slice 2): "
-                                       (str (j/jget-int c2 "valid_native" 0)) " valid native ("
-                                       (str (j/jget-int c2 "valid_fallback" 0)) " fallbacks), "
-                                       (str (j/jget-int c2 "invalid_fallback_rejected" 0)) " invalid UTF-8 rejected via fallback, "
-                                       (str (j/jget-int c2 "invalid_utf8_skipped" 0)) " non-UTF-8 skipped\n\n")))
-                           (setup-off (bench-setup-code tomli-dir s1-out s2-out 0))
-                           (setup-400 (bench-setup-code tomli-dir s1-out s2-out 400))
-                           (r1 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice1()" 9 100 "tomli Slice 1 (Leaf Scanners, 4 KB official data.toml)"))
-                           (r2 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice2()" 9 100 "tomli Slice 2 (Coalesced Tape Parser, 4 KB official data.toml)"))
-                           (r3 (bnc/run-ab-bench "python" py "" setup-400 "run_baseline()" "run_slice2()" 7 25 "tomli Slice 2 (Coalesced Tape Parser, 400-section scaled doc)")))
-                      (if (or (not (at r1 0)) (not (at r2 0)) (not (at r3 0)))
-                        (progn (print-err (cat "Bench failed: " (at r1 1) " " (at r2 1) " " (at r3 1))) 1)
-                        (let* ((d1 (at r1 2)) (d2 (at r2 2)) (d3 (at r3 2))
-                               (w1 (sh/write-atomic (sh/path-join out-dir "slice1_bench.json") (cat (j/encode-pretty d1) "\n") nil))
-                               (w2 (sh/write-atomic (sh/path-join out-dir "slice2_bench.json") (cat (j/encode-pretty d2) "\n") nil))
-                               (w3 (sh/write-atomic (sh/path-join out-dir "slice2_400_bench.json") (cat (j/encode-pretty d3) "\n") nil)))
-                          (if (not (and w1 w2 w3))
-                            (progn (print-err (cat "failed to write benchmark receipt JSON files into " out-dir)) 1)
-                            (progn
-                              (write-stdout (bnc/format-bench-report d1))
-                              (write-stdout "\n")
-                              (write-stdout (bnc/format-bench-report d2))
-                              (write-stdout "\n")
-                              (write-stdout (bnc/format-bench-report d3))
-                              (write-stdout "\n")
-                              (write-stdout (bnc/format-cumulative-scorecard (list d1 d2 d3)))
-                              0))))))))))))))))
+             (b1 (bld/build-slice (sh/path-join pilot-dir "slice1.sexp") s1-out adir py ""))
+             (b2 (bld/build-slice (sh/path-join pilot-dir "slice2.sexp") s2-out adir py "")))
+        (cond
+          ((not (at b1 0)) (progn (print-err (cat "Slice 1 build failed: " (at b1 1))) 1))
+          ((not (at b2 0)) (progn (print-err (cat "Slice 2 build failed: " (at b2 1))) 1))
+          (t
+           (let* ((i1 (at b1 2)) (i2 (at b2 2))
+                  (j1-p (sh/path-join out-dir "s1_tests.json"))
+                  (j2-p (sh/path-join out-dir "s2_tests.json"))
+                  (_p0 (write-stdout
+                         (cat "[OK] Built Slice 1: obj=" (str (j/jget-int i1 "obj_bytes" 0))
+                              " B, so=" (str (j/jget-int i1 "so_bytes" 0)) " B\n"
+                              "[OK] Built Slice 2: obj=" (str (j/jget-int i2 "obj_bytes" 0))
+                              " B, so=" (str (j/jget-int i2 "so_bytes" 0)) " B\n\n")))
+                  (t1 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s1-out "slice1" j1-p) ""))
+                  (t2 (sh/exec-cmd (list py "-c" (patch-and-test-script) tomli-dir s2-out "slice2" j2-p) "")))
+             (cond
+               ((not (fx= (at t1 0) 0))
+                (progn (print-err (cat "Slice 1 hukkin/tomli unittest FAILED:\n" (at t1 2))) 1))
+               ((not (fx= (at t2 0) 0))
+                (progn (print-err (cat "Slice 2 hukkin/tomli unittest FAILED:\n" (at t2 2))) 1))
+               (t
+                (let* ((c2 (cdr (j/decode (sh/read-file-or j2-p "{}"))))
+                       (_pt (write-stdout
+                              (cat "[OK] hukkin/tomli unittest passed: "
+                                   (str (j/jget-int c2 "passed" 0)) " passed, "
+                                   (str (j/jget-int c2 "skipped" 0)) " skipped ("
+                                   (str (j/jget-int c2 "tests_run" 0)) " discovered)\n"
+                                   "[OK] BurntSushi audit (Slice 2): "
+                                   (str (j/jget-int c2 "valid_native" 0)) " valid native ("
+                                   (str (j/jget-int c2 "valid_fallback" 0)) " fallbacks), "
+                                   (str (j/jget-int c2 "invalid_fallback_rejected" 0)) " invalid UTF-8 rejected via fallback, "
+                                   (str (j/jget-int c2 "invalid_utf8_skipped" 0)) " non-UTF-8 skipped\n\n")))
+                       (setup-off (bench-setup-code tomli-dir s1-out s2-out 0))
+                       (setup-400 (bench-setup-code tomli-dir s1-out s2-out 400))
+                       (r1 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice1()" 9 100 "tomli Slice 1 (Leaf Scanners, 4 KB official data.toml)"))
+                       (r2 (bnc/run-ab-bench "python" py "" setup-off "run_baseline()" "run_slice2()" 9 100 "tomli Slice 2 (Coalesced Tape Parser, 4 KB official data.toml)"))
+                       (r3 (bnc/run-ab-bench "python" py "" setup-400 "run_baseline()" "run_slice2()" 7 25 "tomli Slice 2 (Coalesced Tape Parser, 400-section scaled doc)")))
+                  (if (or (not (at r1 0)) (not (at r2 0)) (not (at r3 0)))
+                    (progn (print-err (cat "Bench failed: " (at r1 1) " " (at r2 1) " " (at r3 1))) 1)
+                    (let* ((d1 (at r1 2)) (d2 (at r2 2)) (d3 (at r3 2))
+                           (w1 (sh/write-atomic (sh/path-join out-dir "slice1_bench.json") (cat (j/encode-pretty d1) "\n") nil))
+                           (w2 (sh/write-atomic (sh/path-join out-dir "slice2_bench.json") (cat (j/encode-pretty d2) "\n") nil))
+                           (w3 (sh/write-atomic (sh/path-join out-dir "slice2_400_bench.json") (cat (j/encode-pretty d3) "\n") nil)))
+                      (if (not (and w1 w2 w3))
+                        (progn (print-err (cat "failed to write benchmark receipt JSON files into " out-dir)) 1)
+                        (progn
+                          (write-stdout (bnc/format-bench-report d1))
+                          (write-stdout "\n")
+                          (write-stdout (bnc/format-bench-report d2))
+                          (write-stdout "\n")
+                          (write-stdout (bnc/format-bench-report d3))
+                          (write-stdout "\n")
+                          (write-stdout (bnc/format-cumulative-scorecard (list d1 d2 d3)))
+                          0))))))))))))))
 
 ;; CLI entrypoint returning main's exit code.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)

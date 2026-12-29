@@ -1,0 +1,108 @@
+#!/usr/bin/env alien-run
+;;; examples/escape_html_pilot/run_pilot.aln -- Zero-C Node.js migration pilot on component/escape-html.
+;;; Builds the zero-C Pure Alien-S Node-API (.node) addon sharing html_escape.als, runs 100% of
+;;; upstream component/escape-html/test/index.js without npm, and runs interleaved A/B benchmarks.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_bench :as bnc)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m or fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Returns Node.js harness executing upstream component/escape-html/test/index.js against Alien escapeHtml.
+(def- test-script () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const Module = require('module');\n"
+    "const path = require('path');\n"
+    "const [ehRoot, outDir, outJson] = process.argv.slice(1);\n"
+    "const alienMod = require(path.resolve(outDir, 'escape_html_alien.js'));\n"
+    "if (alienMod.BACKEND !== 'alien') throw new Error('expected BACKEND=alien');\n"
+    "const origPath = path.resolve(ehRoot, 'index.js');\n"
+    "const origFn = require(origPath);\n"
+    "// Patch require('..') inside upstream test/index.js to return Alien escapeHtml\n"
+    "const origResolve = Module._resolveFilename;\n"
+    "require.cache[origPath] = { id: origPath, filename: origPath, loaded: true, exports: alienMod.escapeHtml };\n"
+    "let passed = 0;\n"
+    "const stack = [];\n"
+    "global.describe = (name, fn) => { stack.push(name); fn(); stack.pop(); };\n"
+    "global.it = (name, fn) => { fn(); passed++; };\n"
+    "require(path.resolve(ehRoot, 'test', 'index.js'));\n"
+    "// Additional large-string & UTF-8 parity checks against original component/escape-html\n"
+    "for (const s of ['hello world'.repeat(500), '<div class=\"a\">x & \\'y\\' > z</div>'.repeat(200), '\\u4e2d\\u6587<>&\"\\'\\u{1f680}']) {\n"
+    "  if (alienMod.escapeHtml(s) !== origFn(s)) throw new Error('parity mismatch on: ' + s.slice(0, 40));\n"
+    "  passed++;\n"
+    "}\n"
+    "fs.writeFileSync(outJson, JSON.stringify({ passed }), 'utf8');\n"))
+
+;; Returns Node.js benchmark setup comparing pure-JS component/escape-html vs zero-C Alien-S Node-API.
+(def- bench-setup ((eh-root str) (out-dir str) (kind str)) -> str
+  (let ((cfg-j (j/encode (put (put (put (make-map) "eh_root" eh-root) "out_dir" out-dir) "kind" kind))))
+    (cat
+      "const path = require('path');\n"
+      "const _cfg = JSON.parse(" (j/encode cfg-j) ");\n"
+      "const origEscape = require(path.resolve(_cfg.eh_root, 'index.js'));\n"
+      "const alienMod = require(path.resolve(_cfg.out_dir, 'escape_html_alien.js'));\n"
+      "const alienEscape = alienMod.escapeHtml;\n"
+      "let items;\n"
+      "if (_cfg.kind === 'clean') {\n"
+      "  items = Array.from({ length: 200 }, (_, i) => ('The quick brown fox jumps over the lazy dog ' + i + ' ').repeat(4));\n"
+      "} else if (_cfg.kind === 'html') {\n"
+      "  items = Array.from({ length: 200 }, (_, i) => '<div class=\"card\" data-id=\"' + i + '\">Hello & welcome to <a href=\"/p?a=1&b=2\">user\\'s page</a></div>');\n"
+      "} else {\n"
+      "  items = ['<p class=\"lead\">Welcome &amp; enjoy \"Alien\" in <b>Node.js</b>: x < y && y > z!</p>\\n'.repeat(800)];\n"
+      "}\n"
+      "function runBaseline() { const out = []; for (let i = 0; i < items.length; i++) out.push(origEscape(items[i])); return out; }\n"
+      "function runAlien() { const out = []; for (let i = 0; i < items.length; i++) out.push(alienEscape(items[i])); return out; }\n")))
+
+;; Runs the complete component/escape-html zero-C Node-API pilot and prints verified tests + scorecard.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (eh-dir (flag-or m "--escape-html-dir" ""))
+         (out-dir (flag-or m "--out" ""))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (nd (flag-or m "--node" (sh/getenv-or "NODE" "node")))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/escape_html_pilot")))
+    (if (or (fx= (len eh-dir) 0) (fx= (len out-dir) 0))
+      (progn (print-err "Usage: run_pilot.aln --escape-html-dir <path> --out <dir> [--alien-dir <dir>] [--node <node>]") 1)
+      (let* ((s-out (sh/path-join out-dir "slice"))
+             (b (bld/build-slice-target (sh/path-join pilot-dir "migrate.sexp") s-out adir "python3" nd)))
+        (if (not (at b 0))
+          (progn (print-err (cat "escape-html Node build failed: " (at b 1))) 1)
+          (let* ((info (at b 2))
+                 (tj (sh/path-join out-dir "tests.json"))
+                 (_p0 (write-stdout (cat "[OK] Built escape-html zero-C Node-API slice: obj="
+                                         (str (j/jget-int info "obj_bytes" 0)) " B, .node="
+                                         (str (j/jget-int info "so_bytes" 0)) " B\n")))
+                 (tr (sh/exec-cmd (list nd "-e" (test-script) eh-dir s-out tj) "")))
+            (if (not (fx= (at tr 0) 0))
+              (progn (print-err (cat "escape-html upstream tests FAILED:\n" (at tr 2))) 1)
+              (let* ((c (cdr (j/decode (sh/read-file-or tj "{}"))))
+                     (_pt (write-stdout (cat "[OK] component/escape-html upstream tests passed: "
+                                             (str (j/jget-int c "passed" 0)) " cases\n\n")))
+                     (r1 (bnc/run-ab-bench "node" nd "" (bench-setup eh-dir s-out "clean") "runBaseline()" "runAlien()" 9 100 "escape-html clean text (200 x 190 B)"))
+                     (r2 (bnc/run-ab-bench "node" nd "" (bench-setup eh-dir s-out "html") "runBaseline()" "runAlien()" 9 100 "escape-html HTML snippets (200 x 95 B)"))
+                     (r3 (bnc/run-ab-bench "node" nd "" (bench-setup eh-dir s-out "large") "runBaseline()" "runAlien()" 9 50 "escape-html large HTML page (64 KB)")))
+                (if (or (not (at r1 0)) (not (at r2 0)) (not (at r3 0)))
+                  (progn (print-err (cat "Bench failed: " (at r1 1) " " (at r2 1) " " (at r3 1))) 1)
+                  (let ((d1 (at r1 2)) (d2 (at r2 2)) (d3 (at r3 2)))
+                    (write-stdout (bnc/format-bench-report d1)) (write-stdout "\n")
+                    (write-stdout (bnc/format-bench-report d2)) (write-stdout "\n")
+                    (write-stdout (bnc/format-bench-report d3)) (write-stdout "\n")
+                    (write-stdout (bnc/format-cumulative-scorecard (list d1 d2 d3)))
+                    0))))))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

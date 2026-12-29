@@ -1,0 +1,531 @@
+;;; src/am_node_als_bridge.aln -- Zero-C Pure Typed Alien-S Node-API (N-API v8) bridge generator.
+;;; Emits standalone .als N-API addons compiled by `alien --alien-s --allow-extern-c --allow-static-mut`
+;;; and linked directly with `ld` into _<slice>_alien.node (zero .c, zero cc, zero node_api.h, zero node-gyp).
+(module am_node_als_bridge
+  (export emit-node-als-bridge node-bridge-needs-fp-p)
+  (import str :as s)
+  (import am_spec :as sp)
+
+  ;; Appends a forward list of string fragments into one !strbuf in O(N).
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Concatenates a reversed list of string fragments in O(N).
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 512)))
+
+  ;; Escapes backslash, quote, and newline inside an Alien-S string literal in O(N).
+  (def- als-escape-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (als-escape-loop s0 (fx+ i 1) n
+          (cond
+            ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+            ((fx= b 34) (strbuf-push-str! sb "\\\""))
+            ((fx= b 10) (strbuf-push-str! sb "\\n"))
+            ((fx= b 13) (strbuf-push-str! sb "\\r"))
+            (t (strbuf-push-byte! sb b)))))))
+
+  ;; Returns an escaped Alien-S string body for s0 (without outer quotes).
+  (def- als-escape ((s0 str)) -> str
+    (als-escape-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  ;; Shortens long identifier labels for diagnostic prefixes so error text and codes are never truncated.
+  (def- short-diag-name ((s0 str)) -> str
+    (if (fx> (len s0) 64)
+      (cat (sub s0 0 61) "...")
+      s0))
+
+  ;; True when any parameter in ps has type f64.
+  (def- params-use-fp-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((equal (sp/paramspec-ty (car ps)) "f64") t)
+      (t (params-use-fp-p (cdr ps)))))
+
+  ;; True when any export in fs passes or returns scalar f64.
+  (def- exports-use-fp-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((or (equal (sp/fnspec-ret (car fs)) "f64")
+           (params-use-fp-p (sp/fnspec-params (car fs)))) t)
+      (t (exports-use-fp-p (cdr fs)))))
+
+  ;; True when compiling the generated .als N-API bridge requires --allow-fp-simd.
+  (def node-bridge-needs-fp-p ((spec sp/SliceSpec)) -> bool
+    (or (sp/slicespec-allow-fp-simd spec)
+        (exports-use-fp-p (sp/slicespec-exports spec))))
+
+  ;; True when parameter type ty acquires a TypedArray/Buffer backing pointer.
+  (def- buf-param-p ((ty str)) -> bool
+    (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f64-slice") (equal ty "mut-f64-slice")
+        (equal ty "i64-slice") (equal ty "mut-i64-slice")))
+
+  ;; Maps a manifest parameter type to Alien-S extern-c parameter declaration(s).
+  (def- param-extc-decls ((mode str) (ty str) (idx i64)) -> str
+    (let ((si (str idx)))
+      (cond
+        ((or (equal ty "i64") (equal ty "int")) (cat "(p" si " i64)"))
+        ((equal ty "u64") (cat "(p" si " u64)"))
+        ((equal ty "f64") (cat "(p" si " f64)"))
+        ((equal ty "bool") (if (equal mode "alien-lib") (cat "(p" si " u8)") (cat "(p" si " i64)")))
+        ((or (equal ty "str") (buf-param-p ty)) (cat "(p" si " i64) (l" si " i64)"))
+        (t (cat "(p" si " i64)")))))
+
+  ;; Formats all extern-c parameter declarations for ps.
+  (def- fmt-extc-params ((mode str) (ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) " ")
+      (fmt-extc-params mode (cdr ps) (fx+ idx 1)
+        (cons (param-extc-decls mode (sp/paramspec-ty (car ps)) idx) acc))))
+
+  ;; Maps a manifest return type to Alien-S extern-c return type.
+  (def- ret-extc-ty ((mode str) (ret str)) -> str
+    (cond
+      ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")) "i64")
+      ((equal ret "u64") "u64")
+      ((equal ret "f64") "f64")
+      ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
+      ((equal ret "void") "void")
+      (t "i64")))
+
+  ;; Maps a validated err-exc short name to a Node-API throw kind (0=Error, 1=TypeError, 2=RangeError).
+  (def- exc-throw-kind ((exc str)) -> str
+    (cond
+      ((equal exc "TypeError") "1")
+      ((or (equal exc "OverflowError") (equal exc "IndexError")) "2")
+      (t "0")))
+
+  ;; Emits extern-c declarations for all kernel exports and custom-als entrypoints in fs.
+  (def- emit-kernel-externs ((mode str) (fs (list sp/FnSpec)) (idx i64) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (cust (sp/fnspec-custom-als f))
+             (si (str idx))
+             (line (if (fx> (len cust) 0)
+                     (cat "(extern-c am_ncust_" si " ((env i64) (info i64)) -> i64 \"" cust "\")\n")
+                     (let ((cnm (sp/fnspec-c-name f))
+                           (ps (fmt-extc-params mode (sp/fnspec-params f) 0 nil))
+                           (rt (ret-extc-ty mode (sp/fnspec-ret f))))
+                       (cat "(extern-c am_kfn_" si " (" ps ") -> " rt " \"" cnm "\")\n")))))
+        (emit-kernel-externs mode (cdr fs) (fx+ idx 1) (cons line acc)))))
+
+  ;; Emits Node-API v8 extern-c declarations.
+  (def- emit-napi-decls ((need-fp bool)) -> str
+    (cat
+      "(extern-c np_create_fn ((env i64) (nm (ptr u8)) (nmlen i64) (cb i64) (data i64) (out (ptr i64 mut))) -> i32 \"napi_create_function\")\n"
+      "(extern-c np_set_prop ((env i64) (obj i64) (nm (ptr u8)) (val i64)) -> i32 \"napi_set_named_property\")\n"
+      "(extern-c np_get_cb ((env i64) (info i64) (argc (ptr i64 mut)) (argv (ptr u64 mut)) (thisp i64) (data i64)) -> i32 \"napi_get_cb_info\")\n"
+      "(extern-c np_typeof ((env i64) (val i64) (out (ptr i32 mut))) -> i32 \"napi_typeof\")\n"
+      "(extern-c np_get_i64 ((env i64) (val i64) (out (ptr i64 mut))) -> i32 \"napi_get_value_int64\")\n"
+      "(extern-c np_mk_i64 ((env i64) (v i64) (out (ptr i64 mut))) -> i32 \"napi_create_int64\")\n"
+      "(extern-c np_get_bi64 ((env i64) (val i64) (out (ptr i64 mut)) (lossless (ptr u8 mut))) -> i32 \"napi_get_value_bigint_int64\")\n"
+      "(extern-c np_mk_bi64 ((env i64) (v i64) (out (ptr i64 mut))) -> i32 \"napi_create_bigint_int64\")\n"
+      "(extern-c np_get_bu64 ((env i64) (val i64) (out (ptr u64 mut)) (lossless (ptr u8 mut))) -> i32 \"napi_get_value_bigint_uint64\")\n"
+      "(extern-c np_mk_bu64 ((env i64) (v u64) (out (ptr i64 mut))) -> i32 \"napi_create_bigint_uint64\")\n"
+      "(extern-c np_get_f64_bits ((env i64) (val i64) (out (ptr u64 mut))) -> i32 \"napi_get_value_double\")\n"
+      (if need-fp
+        "(extern-c np_mk_f64 ((env i64) (v f64) (out (ptr i64 mut))) -> i32 \"napi_create_double\")\n"
+        "")
+      "(extern-c np_get_bool ((env i64) (val i64) (out (ptr u8 mut))) -> i32 \"napi_get_value_bool\")\n"
+      "(extern-c np_mk_bool ((env i64) (v u8) (out (ptr i64 mut))) -> i32 \"napi_get_boolean\")\n"
+      "(extern-c np_get_undef ((env i64) (out (ptr i64 mut))) -> i32 \"napi_get_undefined\")\n"
+      "(extern-c np_get_str ((env i64) (val i64) (buf (ptr u8 mut)) (bsz i64) (out (ptr i64 mut))) -> i32 \"napi_get_value_string_utf8\")\n"
+      "(extern-c np_is_ta ((env i64) (val i64) (out (ptr u8 mut))) -> i32 \"napi_is_typedarray\")\n"
+      "(extern-c np_ta_info ((env i64) (val i64) (ty (ptr i32 mut)) (lp (ptr i64 mut)) (dp (ptr i64 mut)) (ab i64) (off i64)) -> i32 \"napi_get_typedarray_info\")\n"
+      "(extern-c np_throw_err ((env i64) (code i64) (msg (ptr u8))) -> i32 \"napi_throw_error\")\n"
+      "(extern-c np_throw_type ((env i64) (code i64) (msg (ptr u8))) -> i32 \"napi_throw_type_error\")\n"
+      "(extern-c np_throw_range ((env i64) (code i64) (msg (ptr u8))) -> i32 \"napi_throw_range_error\")\n"
+      "(extern-c np_malloc ((n i64)) -> (ptr void mut) \"malloc\")\n"
+      "(extern-c np_free ((p (ptr void mut))) -> void \"free\")\n\n"))
+
+  ;; Emits per-parameter error const-cstr constants for one export.
+  (def- emit-param-errs ((si str) (ps (list sp/ParamSpec)) (j i64) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (let* ((p (car ps))
+             (ty (sp/paramspec-ty p))
+             (pnm (als-escape (short-diag-name (sp/paramspec-name p))))
+             (sj (str j))
+             (msg (cond
+                    ((or (equal ty "i64") (equal ty "int")) (cat "expected integer number or bigint for '" pnm "'"))
+                    ((equal ty "u64") (cat "expected unsigned bigint or non-negative integer for '" pnm "'"))
+                    ((equal ty "f64") (cat "expected number for '" pnm "'"))
+                    ((equal ty "bool") (cat "expected boolean for '" pnm "'"))
+                    ((equal ty "str") (cat "expected string for '" pnm "'"))
+                    ((or (equal ty "bytes") (equal ty "mut-bytes"))
+                     (cat "expected Buffer or Uint8Array/Int8Array for '" pnm "'"))
+                    ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
+                     (cat "expected aligned Float64Array for '" pnm "'"))
+                    ((or (equal ty "i64-slice") (equal ty "mut-i64-slice"))
+                     (cat "expected aligned BigInt64Array for '" pnm "'"))
+                    (t (cat "invalid argument for '" pnm "'")))))
+        (emit-param-errs si (cdr ps) (fx+ j 1)
+          (cons (cat "(const-cstr am_ep_" si "_" sj " \"" msg "\")\n") acc)))))
+
+  ;; Emits export name and diagnostic const-cstr constants for all exports.
+  (def- emit-export-strings ((fs (list sp/FnSpec)) (idx i64) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs))
+             (si (str idx))
+             (pnm (sp/fnspec-host-name f))
+             (cnm (sp/fnspec-c-name f))
+             (dpnm (als-escape (short-diag-name pnm)))
+             (dcnm (als-escape (short-diag-name cnm)))
+             (nargs (len (sp/fnspec-params f)))
+             (a1 (cons (cat "(const-cstr am_fn_nm_" si " \"" (als-escape pnm) "\")\n") acc))
+             (a2 (cons (cat "(const-cstr am_e_argc_" si " \"" dpnm
+                            "() takes exactly " (str nargs) " argument(s), got \")\n") a1))
+             (a3 (if (equal (sp/fnspec-ret f) "err-i64")
+                   (cons (cat "(const-cstr am_e_ret_" si " \"" dcnm " failed with error code \")\n") a2)
+                   a2))
+             (a4 (emit-param-errs si (sp/fnspec-params f) 0 a3)))
+        (emit-export-strings (cdr fs) (fx+ idx 1) a4))))
+
+  ;; Builds c-struct field declarations and leaf-addr initializers for am_g_cbs.
+  (def- build-cbs-parts ((fs (list sp/FnSpec)) (idx i64) (facc (list str)) (iacc (list str))) -> (vec (list str))
+    (if (null fs)
+      (vec (reverse facc) (reverse iacc))
+      (let ((si (str idx)))
+        (build-cbs-parts (cdr fs) (fx+ idx 1)
+          (cons (cat "(f" si " c-ptr)") facc)
+          (cons (cat "(leaf-addr am_napifn_" si ")") iacc)))))
+
+  ;; Emits shared Node-API error-throwing and argument-extraction helper leaves.
+  (def- emit-helpers () -> str
+    (cat
+      "(const-cstr am_e_fixnum \"i64 parameter exceeds 61-bit Alien fixnum range\")\n"
+      "(const-cstr am_e_init \"alien_lib_init failed\")\n"
+      "(const-cstr am_e_oom \"out of memory copying string argument\")\n\n"
+      "(def- am-throw ((env i64) (kind i64) (msg (slice u8))) -> i64\n"
+      "  (if (= kind 1) (np_throw_type env 0 msg)\n"
+      "    (if (= kind 2) (np_throw_range env 0 msg)\n"
+      "      (np_throw_err env 0 msg)))\n"
+      "  (return 0))\n\n"
+      "(def- am-throw-p ((env i64) (msg-ptr i64)) -> i64\n"
+      "  (let ((ms (slice u8) (slice-from-addr msg-ptr 1)))\n"
+      "    (np_throw_err env 0 ms)\n"
+      "    (return 0)))\n\n"
+      "(def- am-cstr-nonempty ((p i64)) -> i64\n"
+      "  (if (= p 0) (return 0))\n"
+      "  (let ((s (slice u8) (slice-from-addr p 1)))\n"
+      "    (if (!= (at s 0) 0) (return 1) (return 0))))\n\n"
+      "(def- am-throw-i64 ((env i64) (kind i64) (pfx (slice u8)) (val i64)) -> i64\n"
+      "  (alloca-fixed msg (array u8 160) :align 1\n"
+      "    (alloca-fixed digs (array u8 24) :align 1\n"
+      "      (let* ((pn i64 (len pfx)) (lim i64 (if (< pn 128) pn 128)) (pos i64 0))\n"
+      "        (while (and (< pos lim) (!= (at pfx pos) 0))\n"
+      "          (ptr-put-u8! msg pos (at pfx pos))\n"
+      "          (set! pos (+ pos 1)))\n"
+      "        (if (< val 0) (progn (ptr-put-u8! msg pos 45) (set! pos (+ pos 1))))\n"
+      "        (let* ((q0 i64 (/ val 10))\n"
+      "               (d0 i64 (if (< val 0) (- 0 (- val (* q0 10))) (- val (* q0 10))))\n"
+      "               (rem i64 (if (< val 0) (- 0 q0) q0))\n"
+      "               (dn i64 1))\n"
+      "          (ptr-put-u8! digs 0 (+ d0 48))\n"
+      "          (while (> rem 0)\n"
+      "            (let ((q i64 (/ rem 10)))\n"
+      "              (ptr-put-u8! digs dn (+ (- rem (* q 10)) 48))\n"
+      "              (set! dn (+ dn 1))\n"
+      "              (set! rem q)))\n"
+      "          (while (> dn 0)\n"
+      "            (set! dn (- dn 1))\n"
+      "            (ptr-put-u8! msg pos (ptr-load-u8 digs dn))\n"
+      "            (set! pos (+ pos 1))))\n"
+      "        (ptr-put-u8! msg pos 0)\n"
+      "        (if (= kind 1) (np_throw_type env 0 msg)\n"
+      "          (if (= kind 2) (np_throw_range env 0 msg)\n"
+      "            (np_throw_err env 0 msg)))\n"
+      "        (return 0)))))\n\n"
+      "(def- am-ieee-safe-int ((bits u64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (let ((abs-bits i64 (bit-and bits 9223372036854775807)))\n"
+      "    (if (= abs-bits 0) (progn (ptr-put-i64! out 0 0) (return 1)))\n"
+      "    (let* ((sign i64 (bit-and (shr bits 63) 1))\n"
+      "           (exp i64 (- (bit-and (shr bits 52) 2047) 1023))\n"
+      "           (mant i64 (bit-and bits 4503599627370495)))\n"
+      "      (if (or (< exp 0) (> exp 52)) (return 0))\n"
+      "      (let ((shift i64 (- 52 exp)))\n"
+      "        (if (> shift 0)\n"
+      "          (let ((fmask i64 (- (shl 1 shift) 1)))\n"
+      "            (if (!= (bit-and mant fmask) 0) (return 0))))\n"
+      "        (let* ((mag i64 (shr (bit-or mant 4503599627370496) shift))\n"
+      "               (sv i64 (if (!= sign 0) (- 0 mag) mag)))\n"
+      "          (ptr-put-i64! out 0 sv)\n"
+      "          (return 1))))))\n\n"
+      "(def- am-mk-i64 ((env i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i32\n"
+      "  (if (and (>= v -9007199254740991) (<= v 9007199254740991))\n"
+      "    (return (np_mk_i64 env v out))\n"
+      "    (return (np_mk_bi64 env v out))))\n\n"
+      "(def- am-get-i64-arg ((env i64) (val i64) (out (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed ty (array i32 1) :align 4\n"
+      "    (if (!= (np_typeof env val ty) 0) (return (call-leaf am-throw env 1 msg)))\n"
+      "    (let ((t0 i32 (ptr-load-i32 ty 0)))\n"
+      "      (if (= t0 3)\n"
+      "        (alloca-fixed db (array u64 1) :align 8\n"
+      "          (if (and (= (np_get_f64_bits env val db) 0)\n"
+      "                   (!= (call-leaf am-ieee-safe-int (ptr-load-u64 db 0) out) 0))\n"
+      "            (return 1)\n"
+      "            (return (call-leaf am-throw env 2 msg)))))\n"
+      "      (if (= t0 9)\n"
+      "        (alloca-fixed ll (array u8 1) :align 1\n"
+      "          (if (and (= (np_get_bi64 env val out ll) 0) (!= (ptr-load-u8 ll 0) 0))\n"
+      "            (return 1)\n"
+      "            (return (call-leaf am-throw env 2 msg)))))\n"
+      "      (return (call-leaf am-throw env 1 msg)))))\n\n"
+      "(def- am-get-u64-arg ((env i64) (val i64) (out (ptr u64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed ty (array i32 1) :align 4\n"
+      "    (if (!= (np_typeof env val ty) 0) (return (call-leaf am-throw env 1 msg)))\n"
+      "    (let ((t0 i32 (ptr-load-i32 ty 0)))\n"
+      "      (if (= t0 9)\n"
+      "        (alloca-fixed ll (array u8 1) :align 1\n"
+      "          (if (and (= (np_get_bu64 env val out ll) 0) (!= (ptr-load-u8 ll 0) 0))\n"
+      "            (return 1)\n"
+      "            (return (call-leaf am-throw env 2 msg)))))\n"
+      "      (if (= t0 3)\n"
+      "        (alloca-fixed db (array u64 1) :align 8\n"
+      "          (alloca-fixed sv (array i64 1) :align 8\n"
+      "            (if (and (= (np_get_f64_bits env val db) 0)\n"
+      "                     (!= (call-leaf am-ieee-safe-int (ptr-load-u64 db 0) sv) 0)\n"
+      "                     (>= (ptr-load-i64 sv 0) 0))\n"
+      "              (progn (ptr-put-u64! out 0 (ptr-load-i64 sv 0)) (return 1))\n"
+      "              (return (call-leaf am-throw env 2 msg))))))\n"
+      "      (return (call-leaf am-throw env 1 msg)))))\n\n"
+      "(def- am-get-bytes-arg ((env i64) (val i64) (out2 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed fl (array u8 1) :align 1\n"
+      "    (if (and (= (np_is_ta env val fl) 0) (!= (ptr-load-u8 fl 0) 0))\n"
+      "      (alloca-fixed ty (array i32 1) :align 4\n"
+      "        (alloca-fixed lp (array i64 1) :align 8\n"
+      "          (alloca-fixed dp (array i64 1) :align 8\n"
+      "            (if (= (np_ta_info env val ty lp dp 0 0) 0)\n"
+      "              (let ((t0 i32 (ptr-load-i32 ty 0)))\n"
+      "                (if (or (= t0 0) (= t0 1))\n"
+      "                  (progn (ptr-put-i64! out2 0 (ptr-load-i64 dp 0)) (ptr-put-i64! out2 1 (ptr-load-i64 lp 0)) (return 1)))))))))\n"
+      "    (return (call-leaf am-throw env 1 msg))))\n\n"
+      "(def- am-get-ta8-arg ((env i64) (val i64) (want-ty i32) (out2 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed fl (array u8 1) :align 1\n"
+      "    (if (and (= (np_is_ta env val fl) 0) (!= (ptr-load-u8 fl 0) 0))\n"
+      "      (alloca-fixed ty (array i32 1) :align 4\n"
+      "        (alloca-fixed lp (array i64 1) :align 8\n"
+      "          (alloca-fixed dp (array i64 1) :align 8\n"
+      "            (if (= (np_ta_info env val ty lp dp 0 0) 0)\n"
+      "              (let ((t0 i32 (ptr-load-i32 ty 0)) (d0 i64 (ptr-load-i64 dp 0)) (l0 i64 (ptr-load-i64 lp 0)))\n"
+      "                (if (and (= t0 want-ty) (or (= l0 0) (= (bit-and d0 7) 0)))\n"
+      "                  (progn (ptr-put-i64! out2 0 d0) (ptr-put-i64! out2 1 l0) (return 1)))))))))\n"
+      "    (return (call-leaf am-throw env 1 msg))))\n\n"))
+
+  ;; Formats the Alien-S kernel call argument list for ps.
+  (def- fmt-kcall-args ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) " ")
+      (let* ((ty (sp/paramspec-ty (car ps)))
+             (si (str idx))
+             (frag (cond
+                     ((or (equal ty "str") (buf-param-p ty)) (cat "p_" si " l_" si))
+                     (t (cat "v_" si)))))
+        (fmt-kcall-args (cdr ps) (fx+ idx 1) (cons frag acc)))))
+
+  ;; Emits the innermost kernel invocation, alien-lib error check, and Node-API return boxing.
+  (def- emit-kernel-call-body ((f sp/FnSpec) (fidx i64) (mode str)) -> str
+    (let* ((si (str fidx))
+           (ps (sp/fnspec-params f))
+           (ret (sp/fnspec-ret f))
+           (args (fmt-kcall-args ps 0 nil))
+           (kcall (if (fx> (len args) 0)
+                    (cat "(am_kfn_" si " " args ")")
+                    (cat "(am_kfn_" si ")")))
+           (rty (cond
+                  ((equal ret "f64") "f64")
+                  ((equal ret "u64") "u64")
+                  ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
+                  (t "i64")))
+           (rinit (if (equal ret "f64") "0.0" "0"))
+           (do-call (if (equal ret "void") kcall (cat "(set! am_res " kcall ")")))
+           (box-stmt (cond
+                       ((or (equal ret "i64") (equal ret "int"))
+                        "(call-leaf am-mk-i64 env am_res am_outp)")
+                       ((equal ret "u64")
+                        "(np_mk_bu64 env am_res am_outp)")
+                       ((equal ret "f64")
+                        "(np_mk_f64 env am_res am_outp)")
+                       ((equal ret "bool")
+                        (if (equal mode "alien-lib")
+                          "(np_mk_bool env (bit-and am_res 1) am_outp)"
+                          "(np_mk_bool env (if (= am_res 0) 0 1) am_outp)"))
+                       ((equal ret "err-i64")
+                        (cat "(if (< am_res 0) (call-leaf am-throw-i64 env "
+                             (exc-throw-kind (sp/fnspec-err-exc f)) " am_e_ret_" si
+                             " am_res) (call-leaf am-mk-i64 env am_res am_outp))"))
+                       (t "(np_get_undef env am_outp)")))
+           (post-stmt (if (equal mode "alien-lib")
+                        (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
+                             "  (if (!= (call-leaf am-cstr-nonempty am_ep) 0)\n"
+                             "    (call-leaf am-throw-p env am_ep)\n"
+                             "    " box-stmt "))")
+                        box-stmt)))
+      (if (equal ret "void")
+        (cat "(progn " do-call " " post-stmt ")")
+        (cat "(let ((am_res " rty " " rinit ")) " do-call " " post-stmt ")"))))
+
+  ;; Recursively nests Node-API argument extraction and string buffer cleanup around inner-body.
+  (def- emit-nested-params ((fn-si str) (ps (list sp/ParamSpec)) (idx i64) (mode str) (inner-body str)) -> str
+    (if (null ps)
+      inner-body
+      (let* ((p (car ps))
+             (ty (sp/paramspec-ty p))
+             (si (str idx))
+             (emsg (cat "am_ep_" fn-si "_" si))
+             (rest (emit-nested-params fn-si (cdr ps) (fx+ idx 1) mode inner-body)))
+        (cond
+          ((or (equal ty "i64") (equal ty "int"))
+           (let ((chk (if (and (equal ty "i64") (equal mode "alien-lib"))
+                        (cat "(if (or (< v_" si " -1152921504606846976) (>= v_" si " 1152921504606846976))\n"
+                             "  (call-leaf am-throw env 2 am_e_fixnum)\n"
+                             "  " rest ")")
+                        rest)))
+             (cat "(alloca-fixed vb_" si " (array i64 1) :align 8\n"
+                  "  (if (!= (call-leaf am-get-i64-arg env a_" si " vb_" si " " emsg ") 0)\n"
+                  "    (let ((v_" si " i64 (ptr-load-i64 vb_" si " 0))) " chk ")))")))
+          ((equal ty "u64")
+           (cat "(alloca-fixed vb_" si " (array u64 1) :align 8\n"
+                "  (if (!= (call-leaf am-get-u64-arg env a_" si " vb_" si " " emsg ") 0)\n"
+                "    (let ((v_" si " u64 (ptr-load-u64 vb_" si " 0))) " rest ")))"))
+          ((equal ty "f64")
+           (cat "(alloca-fixed ty_" si " (array i32 1) :align 4\n"
+                "  (alloca-fixed vb_" si " (array u64 1) :align 8\n"
+                "    (if (and (= (np_typeof env a_" si " ty_" si ") 0) (= (ptr-load-i32 ty_" si " 0) 3) (= (np_get_f64_bits env a_" si " vb_" si ") 0))\n"
+                "      (let ((v_" si " f64 (bits->f64 (ptr-load-u64 vb_" si " 0)))) " rest ")\n"
+                "      (call-leaf am-throw env 1 " emsg "))))"))
+          ((equal ty "bool")
+           (cat "(alloca-fixed ty_" si " (array i32 1) :align 4\n"
+                "  (alloca-fixed vb_" si " (array u8 1) :align 1\n"
+                "    (if (and (= (np_typeof env a_" si " ty_" si ") 0) (= (ptr-load-i32 ty_" si " 0) 2) (= (np_get_bool env a_" si " vb_" si ") 0))\n"
+                "      (let ((v_" si " i64 (if (!= (ptr-load-u8 vb_" si " 0) 0) 1 0))) " rest ")\n"
+                "      (call-leaf am-throw env 1 " emsg "))))"))
+          ((equal ty "str")
+           (cat "(alloca-fixed ty_" si " (array i32 1) :align 4\n"
+                "  (alloca-fixed sl_" si " (array i64 1) :align 8\n"
+                "    (if (or (!= (np_typeof env a_" si " ty_" si ") 0) (!= (ptr-load-i32 ty_" si " 0) 4))\n"
+                "      (call-leaf am-throw env 1 " emsg ")\n"
+                "      (if (= (np_get_str env a_" si " (null-ptr (ptr u8 mut)) 0 sl_" si ") 0)\n"
+                "        (let* ((l_" si " i64 (ptr-load-i64 sl_" si " 0))\n"
+                "               (hb_" si " (ptr u8 mut) (ptr-cast (np_malloc (+ l_" si " 1)) (ptr u8 mut))))\n"
+                "          (if (ptr-null? hb_" si ")\n"
+                "            (call-leaf am-throw env 0 am_e_oom)\n"
+                "            (progn\n"
+                "              (if (= (np_get_str env a_" si " hb_" si " (+ l_" si " 1) sl_" si ") 0)\n"
+                "                (let ((p_" si " i64 (ptr-addr hb_" si ")))\n"
+                "                  " rest "))\n"
+                "              (np_free (ptr-cast hb_" si " (ptr void mut))))))))))"))
+          ((or (equal ty "bytes") (equal ty "mut-bytes"))
+           (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
+                "  (if (!= (call-leaf am-get-bytes-arg env a_" si " bi_" si " " emsg ") 0)\n"
+                "    (let* ((l_" si " i64 (ptr-load-i64 bi_" si " 1))\n"
+                "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0))\n"
+                "           (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_empty_ptr 0))))\n"
+                "      " rest ")))"))
+          ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")
+               (equal ty "i64-slice") (equal ty "mut-i64-slice"))
+           (let ((want-ty (if (or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "8" "9")))
+             (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
+                  "  (if (!= (call-leaf am-get-ta8-arg env a_" si " " want-ty " bi_" si " " emsg ") 0)\n"
+                  "    (let* ((l_" si " i64 (ptr-load-i64 bi_" si " 1))\n"
+                  "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0))\n"
+                  "           (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_empty_ptr 0))))\n"
+                  "      " rest ")))")))
+          (t rest)))))
+
+  ;; Emits let* bindings loading argv[0..n-1] into locals a_0..a_{n-1}.
+  (def- emit-arg-loads ((n i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (s/join-nonempty (reverse acc) " ")
+      (emit-arg-loads n (fx+ i 1)
+        (cons (cat "(a_" (str i) " i64 (ptr-load-u64 am_argv " (str i) "))") acc))))
+
+  ;; Emits one Node-API callback wrapper leaf (or custom-als trampoline) for export index idx.
+  (def- emit-one-napifn ((f sp/FnSpec) (idx i64) (mode str)) -> str
+    (let ((si (str idx)))
+      (if (fx> (len (sp/fnspec-custom-als f)) 0)
+        (cat "(def- am_napifn_" si " ((env i64) (info i64)) -> i64\n"
+             "  (return (am_ncust_" si " env info)))\n\n")
+        (let* ((ps (sp/fnspec-params f))
+               (n (len ps))
+               (cap (fx+ n 1))
+               (kbody (emit-kernel-call-body f idx mode))
+               (nested (emit-nested-params si ps 0 mode kbody))
+               (body (if (fx= n 0)
+                       nested
+                       (cat "(let* (" (emit-arg-loads n 0 nil) ")\n  " nested ")"))))
+          (cat "(def- am_napifn_" si " ((env i64) (info i64)) -> i64\n"
+               "  (alloca-fixed am_argc (array i64 1) :align 8\n"
+               "    (alloca-fixed am_argv (array u64 " (str cap) ") :align 8\n"
+               "      (alloca-fixed am_outp (array i64 1) :align 8\n"
+               "        (ptr-put-i64! am_argc 0 " (str cap) ")\n"
+               "        (if (!= (np_get_cb env info am_argc am_argv 0 0) 0) (return 0))\n"
+               "        (let ((got i64 (ptr-load-i64 am_argc 0)))\n"
+               "          (if (!= got " (str n) ")\n"
+               "            (return (call-leaf am-throw-i64 env 1 am_e_argc_" si " got))))\n"
+               "        " body "\n"
+               "        (return (ptr-load-i64 am_outp 0))))))\n\n")))))
+
+  ;; Emits all Node-API callback wrapper leaves for exports fs into reversed acc.
+  (def- emit-all-napifns ((fs (list sp/FnSpec)) (idx i64) (mode str) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (emit-all-napifns (cdr fs) (fx+ idx 1) mode (cons (emit-one-napifn (car fs) idx mode) acc))))
+
+  ;; Emits property registration statements inside napi_register_module_v1.
+  (def- emit-init-exports ((n i64) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let* ((si (str i))
+             (off (str (fx* i 8)))
+             (stmt (cat "    (if (!= (np_create_fn env am_fn_nm_" si " -1 (load-u64 am_g_cbs " off ") 0 fn_out) 0) (return 0))\n"
+                        "    (if (!= (np_set_prop env exports am_fn_nm_" si " (ptr-load-i64 fn_out 0)) 0) (return 0))\n")))
+        (emit-init-exports n (fx+ i 1) (cons stmt acc)))))
+
+  ;; Emits a complete zero-C Pure Typed Alien-S Node-API v8 bridge (.als) for spec.
+  (def emit-node-als-bridge ((spec sp/SliceSpec)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (mode (sp/slicespec-mode spec))
+           (fs (sp/slicespec-exports spec))
+           (nfn (len fs))
+           (need-fp (node-bridge-needs-fp-p spec))
+           (cp (build-cbs-parts fs 0 nil nil))
+           (cfields (s/join-nonempty (at cp 0) " "))
+           (cinits (s/join-nonempty (at cp 1) " "))
+           (a0 (list (cat ";;; Generated by alien-migrate (zero-C Pure Alien-S Node-API v8 bridge). Do not edit.\n\n"
+                          (emit-napi-decls need-fp))))
+           (a1 (if (equal mode "alien-lib")
+                 (cons (cat "(extern-c am_lib_init () -> i32 \"" nm "_alien_lib_init\")\n"
+                            "(extern-c am_lib_last_err () -> i64 \"" nm "_alien_last_error\")\n")
+                       a0)
+                 a0))
+           (a2 (emit-kernel-externs mode fs 0 a1))
+           (a3 (emit-export-strings fs 0 (cons "\n" a2)))
+           (a4 (cons (cat "\n(static-buf am_g_empty 8 :align 8)\n"
+                          "(static-data am_g_empty_ptr (c-struct AmEmpty (eb c-ptr)) ((static-addr am_g_empty)) :ro)\n"
+                          "(static-data am_g_cbs\n"
+                          "  (c-struct AmCbs " cfields ")\n"
+                          "  (" cinits ") :ro)\n\n"
+                          (emit-helpers))
+                     a3))
+           (a5 (emit-all-napifns fs 0 mode a4))
+           (a6 (cons (cat "(def am_napi_api_ver () -> i32\n"
+                          "  (attrs (link-name \"node_api_module_get_api_version_v1\"))\n"
+                          "  (return 8))\n\n"
+                          "(def am_napi_init_mod ((env i64) (exports i64)) -> i64\n"
+                          "  (attrs (link-name \"napi_register_module_v1\"))\n"
+                          (if (equal mode "alien-lib")
+                            "  (if (!= (am_lib_init) 0) (return (call-leaf am-throw env 0 am_e_init)))\n"
+                            "")
+                          "  (alloca-fixed fn_out (array i64 1) :align 8\n")
+                     a5))
+           (a7 (emit-init-exports nfn 0 a6))
+           (a8 (cons "    (return exports)))\n" a7)))
+      (concat-rev a8))))

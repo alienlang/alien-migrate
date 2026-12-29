@@ -126,48 +126,134 @@
       "        'candidates': rows[:15], 'coalesce_seams': coalesce,\n"
       "    }, fh)\n"))
 
-  ;; Runs profile-guided seam discovery for target over repo-dir using workload snippet.
-  (def run-scan ((target str) (py-bin str) (repo-dir str) (workload str) (pypath str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (cond
-      ((not (or (equal target "python") (equal target "py")))
-       (vec nil (cat "scan target '" target "' is planned; python is the first implemented target") (map)))
-      ((not (sh/dir-p repo-dir))
-       (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
-      (t
-       (let* ((tmp (sh/mktemp-dir "am-scan-"))
-              (out-j (sh/path-join tmp "scan.json"))
-              (r (sh/exec-cmd (list py-bin "-c" (cat (scan-script-p1) (scan-script-p2))
-                                    repo-dir workload pypath out-j) ""))
-              (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
-              (_rm (sh/rm-rf tmp)))
-         (if (not (fx= (at r 0) 0))
-           (vec nil (cat "scan failed: " (s/trim (at r 2))) (map))
-           (let ((dec (j/decode (s/trim raw-j))))
-             (if (not (eq (car dec) 'ok))
-               (vec nil "failed to decode scan JSON output" (map))
-               (vec t "ok" (cdr dec)))))))))
+  ;; Returns inline Node.js built-in V8 inspector CPU profiler hotspot scanner (zero npm deps).
+  (def- scan-node-script () -> str
+    (cat
+      "const fs = require('fs');\n"
+      "const inspector = require('inspector');\n"
+      "const path = require('path');\n"
+      "const { fileURLToPath } = require('url');\n"
+      "const [repoArg, workload, nodePath, outJson] = process.argv.slice(1);\n"
+      "const repoAbs = path.resolve(repoArg);\n"
+      "if (!fs.existsSync(repoAbs) || !fs.statSync(repoAbs).isDirectory()) {\n"
+      "  console.error('scan repo directory not found: ' + repoAbs); process.exit(1);\n"
+      "}\n"
+      "const repo = fs.realpathSync(repoAbs);\n"
+      "const repoPrefix = repo.endsWith(path.sep) ? repo : repo + path.sep;\n"
+      "if (nodePath) {\n"
+      "  process.env.NODE_PATH = nodePath + (process.env.NODE_PATH ? path.delimiter + process.env.NODE_PATH : '');\n"
+      "  require('module').Module._initPaths();\n"
+      "}\n"
+      "const sess = new inspector.Session();\n"
+      "sess.connect();\n"
+      "const post = (m, p) => new Promise((res, rej) => sess.post(m, p || {}, (e, r) => e ? rej(e) : res(r)));\n"
+      "(async () => {\n"
+      "  await post('Profiler.enable');\n"
+      "  await post('Profiler.setSamplingInterval', { interval: 100 });\n"
+      "  await post('Profiler.start');\n"
+      "  const t0 = process.hrtime.bigint();\n"
+      "  const fn = new Function('require', 'process', '__dirname', workload);\n"
+      "  fn(require, process, repo);\n"
+      "  const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;\n"
+      "  const { profile } = await post('Profiler.stop');\n"
+      "  sess.disconnect();\n"
+      "  const byFn = new Map();\n"
+      "  let repoHits = 0, totalHits = 0;\n"
+      "  function resolveFramePath(u) {\n"
+      "    if (!u) return '';\n"
+      "    let fp = u;\n"
+      "    if (u.startsWith('file://')) { try { fp = fileURLToPath(u); } catch { return ''; } }\n"
+      "    else if (!path.isAbsolute(u)) return '';\n"
+      "    try { return fs.realpathSync(fp); } catch { return path.resolve(fp); }\n"
+      "  }\n"
+      "  for (const n of (profile.nodes || [])) {\n"
+      "    const hc = n.hitCount || 0;\n"
+      "    totalHits += hc;\n"
+      "    const cf = n.callFrame || {};\n"
+      "    if (hc > 0) {\n"
+      "      const fp = resolveFramePath(cf.url || '');\n"
+      "      if (fp === repo || fp.startsWith(repoPrefix)) {\n"
+      "        repoHits += hc;\n"
+      "        const rel = path.relative(repo, fp);\n"
+      "        const key = rel + ':' + ((cf.lineNumber || 0) + 1) + ':' + (cf.functionName || '<anonymous>');\n"
+      "        const prev = byFn.get(key) || { name: cf.functionName || '<anonymous>', file: rel, line: (cf.lineNumber || 0) + 1, samples: 0 };\n"
+      "        prev.samples += hc;\n"
+      "        byFn.set(key, prev);\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  const msPerSample = totalHits > 0 ? wallMs / totalHits : 0.1;\n"
+      "  const rows = [];\n"
+      "  for (const rec of byFn.values()) {\n"
+      "    const selfMs = Math.round(rec.samples * msPerSample * 1000) / 1000;\n"
+      "    const pct = repoHits > 0 ? Math.round((10000 * rec.samples) / repoHits) / 100 : 0.0;\n"
+      "    const grade = pct >= 25.0 ? 'A' : (pct >= 10.0 ? 'B' : 'C');\n"
+      "    rows.push({\n"
+      "      name: rec.name, file: rec.file, line: rec.line, samples: rec.samples,\n"
+      "      self_ms: selfMs, pct_repo_self: pct, grade: grade,\n"
+      "      advice: grade === 'A' ? 'High CPU sample share; coalesce around coarse boundary if called frequently' : 'Moderate sample share; coalesce with enclosing loop before migrating',\n"
+      "    });\n"
+      "  }\n"
+      "  rows.sort((a, b) => b.self_ms - a.self_ms || a.name.localeCompare(b.name));\n"
+      "  const out = {\n"
+      "    target: 'node', repo: repo, total_samples: totalHits,\n"
+      "    repo_self_ms: Math.round(repoHits * msPerSample * 1000) / 1000,\n"
+      "    external_self_ms: Math.round((totalHits - repoHits) * msPerSample * 1000) / 1000,\n"
+      "    candidates: rows.slice(0, 15), coalesce_seams: [],\n"
+      "  };\n"
+      "  fs.writeFileSync(outJson, JSON.stringify(out), 'utf8');\n"
+      "})().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });\n"))
 
-  ;; Formats candidate rows into crisp bullet items.
-  (def- fmt-candidate-rows ((rows (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Runs profile-guided seam discovery for target (python or node) over repo-dir using workload snippet.
+  (def run-scan ((target str) (host-bin str) (repo-dir str) (workload str) (host-path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let ((is-py (or (equal target "python") (equal target "py")))
+          (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
+                       (equal target "ts") (equal target "typescript"))))
+      (cond
+        ((not (or is-py is-node))
+         (vec nil (cat "scan target '" target "' is planned; implemented targets are python and node") (map)))
+        ((not (sh/dir-p repo-dir))
+         (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
+        (t
+         (let* ((tmp (sh/mktemp-dir "am-scan-"))
+                (out-j (sh/path-join tmp "scan.json"))
+                (r (if is-py
+                     (sh/exec-cmd (list host-bin "-c" (cat (scan-script-p1) (scan-script-p2))
+                                        repo-dir workload host-path out-j) "")
+                     (sh/exec-cmd (list host-bin "-e" (scan-node-script)
+                                        repo-dir workload host-path out-j) "")))
+                (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+                (_rm (sh/rm-rf tmp)))
+           (if (not (fx= (at r 0) 0))
+             (vec nil (cat "scan failed: " (s/trim (at r 2))) (map))
+             (let ((dec (j/decode (s/trim raw-j))))
+               (if (not (eq (car dec) 'ok))
+                 (vec nil "failed to decode scan JSON output" (map))
+                 (vec t "ok" (cdr dec))))))))))
+
+  ;; Formats candidate rows into crisp bullet items (calls for Python cProfile, samples for Node V8 profiler).
+  (def- fmt-candidate-rows ((rows (vec any)) (i i64) (n i64) (is-node bool) (acc (list str))) -> (list str)
     (if (fx>= i n)
       acc
       (let* ((r (at rows i))
              (nm (j/jget-str r "name" ""))
              (fl (j/jget-str r "file" ""))
              (ln (j/jget-int r "line" 0))
-             (nc (j/jget-int r "ncalls" 0))
              (sm (j/jget-f64 r "self_ms" 0.0))
-             (cm (j/jget-f64 r "cum_ms" 0.0))
              (pct (j/jget-f64 r "pct_repo_self" 0.0))
-             (npc (j/jget-f64 r "ns_per_call" 0.0))
              (gr (j/jget-str r "grade" "?"))
              (adv (j/jget-str r "advice" ""))
+             (detail (if is-node
+                       (cat "  - Profiler samples: " (str (j/jget-int r "samples" 0))
+                            " (V8 sampling profiler; exact call counts not recorded)\n")
+                       (cat "  - Inclusive CPU: " (s/fmt-f64-2 (j/jget-f64 r "cum_ms" 0.0)) " ms across "
+                            (str (j/jget-int r "ncalls" 0)) " calls ("
+                            (s/fmt-f64-1 (j/jget-f64 r "ns_per_call" 0.0)) " ns/call self)\n")))
              (line-s (cat "- [" gr "] " nm " (" fl ":" (str ln) ")\n"
                           "  - Self CPU: " (s/fmt-f64-2 sm) " ms (" (s/fmt-f64-1 pct) "% of repo self time)\n"
-                          "  - Inclusive CPU: " (s/fmt-f64-2 cm) " ms across " (str nc)
-                          " calls (" (s/fmt-f64-1 npc) " ns/call self)\n"
+                          detail
                           "  - Seam guidance: " adv "\n")))
-        (fmt-candidate-rows rows (fx+ i 1) n (cons line-s acc)))))
+        (fmt-candidate-rows rows (fx+ i 1) n is-node (cons line-s acc)))))
 
   ;; Formats coarse-grain coalescing seam recommendations into bullet items.
   (def- fmt-coalesce-rows ((rows (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -186,19 +272,29 @@
   ;; Formats decoded scan JSON map into a clean ASCII bullet report.
   (def format-scan-report ((m (map str any))) -> str
     (let* ((tgt (j/jget-str m "target" "python"))
+           (is-node (equal tgt "node"))
            (repo (j/jget-str m "repo" ""))
-           (tc (j/jget-int m "total_calls" 0))
+           (tc (if is-node (j/jget-int m "total_samples" 0) (j/jget-int m "total_calls" 0)))
            (rsm (j/jget-f64 m "repo_self_ms" 0.0))
-           (nsm (j/jget-f64 m "native_self_ms" 0.0))
+           (nsm (if is-node (j/jget-f64 m "external_self_ms" (j/jget-f64 m "native_self_ms" 0.0))
+                  (j/jget-f64 m "native_self_ms" 0.0)))
+           (ext-label (if is-node
+                        "- External JS, runtime, and native self time: "
+                        "- External/builtin C self time: "))
            (cands (j/jget-vec m "candidates" (vec)))
            (coals (j/jget-vec m "coalesce_seams" (vec)))
+           (count-line (if is-node
+                         (cat "- Total V8 profiler samples: " (str tc) "\n")
+                         (cat "- Total profiled calls: " (str tc) "\n")))
            (a1 (list (cat "=== alien-migrate Seam Scan (target=" tgt ") ===\n"
                           "- Target repo: " repo "\n"
-                          "- Total profiled calls: " (str tc) "\n"
+                          count-line
                           "- Repo host-language self time: " (s/fmt-f64-2 rsm) " ms\n"
-                          "- External/builtin C self time: " (s/fmt-f64-2 nsm) " ms\n\n"
+                          ext-label (s/fmt-f64-2 nsm) " ms\n\n"
                           "Top Migration Candidates (by self CPU):\n")))
-           (a2 (fmt-candidate-rows cands 0 (len cands) a1))
-           (a3 (cons "\nRecommended Coarse Coalescing Seams (lowest FFI overhead):\n" a2))
-           (a4 (fmt-coalesce-rows coals 0 (len coals) a3)))
-      (concat-rev a4))))
+           (a2 (fmt-candidate-rows cands 0 (len cands) is-node a1)))
+      (if is-node
+        (concat-rev (cons "\nCoalescing Note: V8 sampling does not record exact call counts; coalesce tight loops around coarse document/buffer seams.\n" a2))
+        (let* ((a3 (cons "\nRecommended Coarse Coalescing Seams (lowest FFI overhead):\n" a2))
+               (a4 (fmt-coalesce-rows coals 0 (len coals) a3)))
+          (concat-rev a4))))))
