@@ -1,5 +1,8 @@
 # Tag-driven multi-platform release workflow producing standalone alien-migrate
 # archives for Linux x86-64, Linux AArch64, and macOS Apple Silicon.
+# Bootstraps pinned Alien once on ubuntu-24.04, cross-compiles all 3 targets,
+# links darwin-arm64 natively via Apple ld (zero C compiler), verifies
+# --version on all 3 native runners, and publishes versioned tarballs + SHA256SUMS.txt.
 
 name: Release
 
@@ -14,9 +17,9 @@ permissions:
 
 jobs:
   bootstrap:
-    name: Bootstrap pinned Alien and cross-seeds
+    name: Bootstrap pinned Alien and cross-compile targets
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     outputs:
       alien_sha: ${{ steps.alien-rev.outputs.sha }}
     steps:
@@ -30,6 +33,13 @@ jobs:
         id: alien-rev
         run: |
           REV="$(tr -d ' \t\r\n' < ALIEN_REV)"
+          case "$REV" in
+            *[!0-9a-fA-F]*|"") echo "Invalid ALIEN_REV: $REV" >&2; exit 1 ;;
+          esac
+          if [ "${#REV}" -ne 40 ]; then
+            echo "ALIEN_REV must be a 40-hex commit SHA: $REV" >&2
+            exit 1
+          fi
           echo "sha=$REV" >> "$GITHUB_OUTPUT"
 
       - name: Checkout alienlang/alien at pinned ALIEN_REV
@@ -45,28 +55,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential
 
-      - name: Build x86-64 Alien and cross-build ARM64/macOS seeds
-        working-directory: _alien
+      - name: Build pinned Alien and cross-compile alien-migrate targets
         run: |
           set -euo pipefail
-          make -j"$(nproc)" bootstrap
-          mkdir -p ../seeds/x64 ../seeds/arm ../seeds/mac
-          cp build/{alien,alien-compiler,alien-run,alien-fmt} ../seeds/x64/
-          build/alien --target aarch64-linux --file build/xa_compiler_all.aln --bin ../seeds/arm/alien-compiler
-          for pair in "cli:alien" "run:alien-run" "fmt:alien-fmt"; do
-            src="${pair%%:*}"
-            dst="${pair##*:}"
-            build/alien --target aarch64-linux --file "build/xa_${src}_all.aln" --bin "../seeds/arm/$dst"
-          done
-          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > build/compiler.manifest
-          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
-            --aln-manifest build/compiler.manifest --out-obj ../seeds/mac/stage1.o
+          (cd _alien && make -j"$(nproc)" bootstrap)
+          mkdir -p staged/linux-x86_64 staged/linux-aarch64 staged/darwin-arm64
+          _alien/build/alien --target x86-64-linux --lib-dir _alien/lib --lib-dir src \
+            --file src/cli.aln --bin staged/linux-x86_64/alien-migrate
+          _alien/build/alien --target aarch64-linux --lib-dir _alien/lib --lib-dir src \
+            --file src/cli.aln --bin staged/linux-aarch64/alien-migrate
+          _alien/build/alien --target aarch64-apple-darwin --minos 14.0 --lib-dir _alien/lib --lib-dir src \
+            --file src/cli.aln --out-obj staged/darwin-arm64/alien-migrate.o
+          ls -lh staged/*/*
 
-      - name: Upload seeds
+      - name: Upload staged targets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-seeds
-          path: seeds/
+          name: release-staged
+          path: staged/
           if-no-files-found: error
           overwrite: true
 
@@ -78,9 +84,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, seed: x64, platform: linux-x86_64}
-          - {os: ubuntu-24.04-arm, seed: arm, platform: linux-aarch64}
-          - {os: macos-15, seed: mac, platform: darwin-arm64}
+          - {os: ubuntu-24.04, platform: linux-x86_64, cpu: x86_64}
+          - {os: ubuntu-24.04-arm, platform: linux-aarch64, cpu: aarch64}
+          - {os: macos-26, platform: darwin-arm64, cpu: arm64}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -89,40 +95,37 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Checkout alienlang/alien at pinned ALIEN_REV
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: alienlang/alien
-          ref: ${{ needs.bootstrap.outputs.alien_sha }}
-          path: _alien
-          persist-credentials: false
-
-      - name: Download seeds
+      - name: Download staged targets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-seeds
-          path: _seeds
+          name: release-staged
+          path: staged
 
-      - name: Build native alien-migrate binary and archive
+      - name: Link (macOS), verify native binary, and package archive
         env:
-          SEED: ${{ matrix.seed }}
           PLATFORM: ${{ matrix.platform }}
+          CPU: ${{ matrix.cpu }}
         run: |
           set -euo pipefail
-          if [ "$SEED" = "mac" ]; then
-            (cd _alien && make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o)
+          test "$(uname -m)" = "$CPU"
+          mkdir -p build
+          if [ "$PLATFORM" = "darwin-arm64" ]; then
+            SDK="$(xcrun --show-sdk-path)"
+            SDK_VER="$(xcrun --show-sdk-version)"
+            ld -arch arm64 -e _main -platform_version macos 14.0 "$SDK_VER" \
+              -syslibroot "$SDK" -dead_strip -lSystem \
+              staged/darwin-arm64/alien-migrate.o -o build/alien-migrate
           else
-            mkdir -p _alien/build
-            cp _seeds/"$SEED"/* _alien/build/
-            chmod 755 _alien/build/*
+            cp "staged/$PLATFORM/alien-migrate" build/alien-migrate
           fi
-          make ALIEN_DIR="$PWD/_alien" build
+          chmod 755 build/alien-migrate
           VER="$(tr -d ' \t\r\n' < VERSION)"
           OUT_VER="$(./build/alien-migrate --version)"
           if [ "$OUT_VER" != "alien-migrate $VER" ]; then
             echo "Version mismatch: binary reported '$OUT_VER', VERSION has '$VER'" >&2
             exit 1
           fi
+          ./build/alien-migrate --help >/dev/null
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$VER" ]; then
             echo "Tag mismatch: tag '${GITHUB_REF_NAME}' != v$VER" >&2
             exit 1
@@ -164,7 +167,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum alien-migrate-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && test "$(ls -A | LC_ALL=C sort)" = "$(printf '%s\n' alien-migrate-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz)" && sha256sum -- alien-migrate-*.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           gh release create "$TAG" dist/alien-migrate-*.tar.gz dist/SHA256SUMS.txt \
             --repo "$GH_REPO" \

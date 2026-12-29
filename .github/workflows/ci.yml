@@ -94,7 +94,7 @@ jobs:
         include:
           - {os: ubuntu-24.04, seed: x64, label: Linux x86-64}
           - {os: ubuntu-24.04-arm, seed: arm, label: Linux AArch64}
-          - {os: macos-15, seed: mac, label: macOS ARM64}
+          - {os: macos-26, seed: mac, label: macOS ARM64}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -127,7 +127,7 @@ jobs:
           set -euo pipefail
           if [ "$SEED" = "mac" ]; then
             cd _alien
-            make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o
+            make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o DARWIN_ONE_COMPILE=1
             NO_RENDER=1 make -j4 build/alien-render build/alien-test build/alien-ir-verify
           else
             mkdir -p _alien/build
