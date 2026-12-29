@@ -984,7 +984,8 @@
                       "for (const bad of [new DataView(new ArrayBuffer(8)), new Uint16Array(4), new Float64Array(2)]) assert.throws(() => m.sum_b(bad), TypeError);\n"
                       "console.log('EDGE_NODE_OK');\n")
                  (sh/path-join out-ed "edge_n.js")) ""))
-         (_wbadx (sh/write-atomic (sh/path-join d "bad_extra.als") "(def other_sym () -> i64 (return 0))\n" nil))
+         (_wbadx (sh/write-atomic (sh/path-join d "bad_extra.als")
+                   "(extern-c am_missing_cb () -> i64)\n(def other_sym () -> i64 (return (am_missing_cb)))\n" nil))
          (_wbads (sh/write-atomic (sh/path-join d "bad_custom.sexp")
                    (cat "(migrate-slice (name \"bad_cn\") (target node) (mode alien-s) (source \"edge_k.als\")\n"
                         "  (als-extra \"bad_extra.als\") (host-module \"bad_cn\")\n"
@@ -1035,8 +1036,11 @@
               "escape-html R2: UTF-16 preserves lone surrogates and exact JS '' + x default-hint coercion")
          (chk (and (at b-ed 0) (fx= (at p-ed 0) 0) (s/contains (at p-ed 1) "EDGE_NODE_OK"))
               "node R2: npm fallback specifiers, exact safe-int RangeError, lossless i64 BigInt, strict bytes TypedArray")
-         (chk (and (not (at b-miss 0)) (s/contains (at b-miss 1) "missing custom-als symbol"))
-              "node R2: missing custom-als symbol fails closed before linking")
+         (chk (and (not (at b-miss 0)) (s/contains (at b-miss 1) "missing custom-als symbol")
+                   (bld/nm-p-has-sym (list "am_fn\tT\t0\t10") "am_fn")
+                   (bld/nm-p-has-sym (list "_am_fn\tW\t460 ") "am_fn")
+                   (not (bld/nm-p-has-sym (list "am_fn\tU" "am_fn D 0 8" "am_fn t 0 4" "am_fn w") "am_fn")))
+              "node R2: missing/undefined/non-function custom-als symbols fail closed and tab-separated nm -P parses")
          (chk (and (not (at b-esm 0)) (s/contains (at b-esm 1) "ESM package") (not (sh/dir-p (sh/path-join esm-dir "out")))
                    (not (at b-esym 0)) (s/contains (at b-esym 1) "ESM package") (at b-ecjs 0))
               "node R2: ESM dir & existing symlink fail closed with ESM msg while output-dir commonjs package.json succeeds")
