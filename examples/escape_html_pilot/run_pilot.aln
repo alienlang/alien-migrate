@@ -72,7 +72,7 @@
          (eh-dir (flag-or m "--escape-html-dir" ""))
          (out-dir (flag-or m "--out" ""))
          (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
-         (nd (flag-or m "--node" (sh/getenv-or "NODE" "node")))
+         (nd (bld/resolve-host-bin (flag-or m "--node" (sh/getenv-or "NODE" "node"))))
          (pilot-dir (flag-or m "--pilot-dir" "examples/escape_html_pilot")))
     (if (or (fx= (len eh-dir) 0) (fx= (len out-dir) 0))
       (progn (print-err "Usage: run_pilot.aln --escape-html-dir <path> --out <dir> [--alien-dir <dir>] [--node <node>]") 1)

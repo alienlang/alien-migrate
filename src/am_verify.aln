@@ -6,6 +6,7 @@
   (import sh :as sh)
   (import sjson :as j)
   (import am_spec :as sp)
+  (import am_build :as bld)
 
   ;; Serializes a ParamSpec list into a JSON array of type strings for the fuzzer driver.
   (def- params-types-vec ((ps (list sp/ParamSpec)) (acc (vec any))) -> (vec any)
@@ -326,7 +327,8 @@
   ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python or node).
   (def run-diff-fuzz ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
                       (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (let* ((desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
+    (let* ((bin (bld/resolve-host-bin host-bin))
+           (desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
            (tgt (sp/slicespec-target spec))
            (host-mod (sp/slicespec-host-module spec))
            (mode (sp/slicespec-mode spec))
@@ -335,11 +337,11 @@
            (out-j (sh/path-join tmp "verify.json"))
            (r (if (equal tgt "node")
                 (sh/exec-cmd
-                  (list host-bin "-e" (fuzz-node-script)
+                  (list bin "-e" (fuzz-node-script)
                         alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
                   "")
                 (sh/exec-cmd
-                  (list host-bin "-c" (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3))
+                  (list bin "-c" (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3))
                         alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
                   "")))
            (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
@@ -365,8 +367,12 @@
 
   ;; Runs a target repo's test command under both fallback=1 (baseline) and fallback=0 (Alien) modes.
   (def run-suite-parity ((work-dir str) (fallback-env str) (test-argv (list (? str)))) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((r-py (sh/exec-in-dir work-dir (list (cons fallback-env "1")) test-argv ""))
-           (r-al (sh/exec-in-dir work-dir (list (cons fallback-env "0")) test-argv ""))
+    (let* ((cmd0 (if (pairp test-argv) (car test-argv) nil))
+           (argv (if (stringp cmd0)
+                   (cons (bld/resolve-host-bin cmd0) (cdr test-argv))
+                   test-argv))
+           (r-py (sh/exec-in-dir work-dir (list (cons fallback-env "1")) argv ""))
+           (r-al (sh/exec-in-dir work-dir (list (cons fallback-env "0")) argv ""))
            (ok (and (fx= (at r-py 0) 0) (fx= (at r-al 0) 0)))
            (info (put (put (put (put (make-map)
                    "baseline_rc" (at r-py 0))

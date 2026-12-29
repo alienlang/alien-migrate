@@ -128,7 +128,7 @@
          (ms-dir (flag-or m "--markupsafe-dir" ""))
          (out-dir (flag-or m "--out" ""))
          (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
-         (py (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+         (py (bld/resolve-host-bin (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3"))))
          (pilot-dir (flag-or m "--pilot-dir" "examples/markupsafe_pilot")))
     (if (or (fx= (len ms-dir) 0) (fx= (len out-dir) 0))
       (progn (print-err "Usage: run_pilot.aln --markupsafe-dir <path> --out <dir> [--alien-dir <dir>] [--python <py>]") 1)

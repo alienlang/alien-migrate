@@ -1,7 +1,7 @@
 ;;; src/am_build.aln -- Target-dispatched zero-C slice builder (Python abi3 and Node.js N-API v8).
 ;;; Compiles Alien .o/.h, generates zero-C Typed Alien-S bridge linked via ld, drop-in wrapper, stubs, and render view.
 (module am_build
-  (export detect-python-config detect-node-config resolve-alien-tools build-slice build-slice-target nm-p-has-sym)
+  (export detect-python-config detect-node-config resolve-alien-tools resolve-host-bin build-slice build-slice-target nm-p-has-sym)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -23,10 +23,13 @@
     (let ((r (xa-try (lambda () (sh/file-p p)))))
       (if (eq (at r 0) 'ok) (at r 1) nil)))
 
-  ;; Exception-safe sh/exec-p returning nil on ELOOP/EACCES.
-  (def- safe-exec-p ((p str)) -> bool (!fs-ro !try)
-    (let ((r (xa-try (lambda () (sh/exec-p p)))))
-      (if (eq (at r 0) 'ok) (at r 1) nil)))
+  ;; Checks whether p is a regular file effectively executable by the current user (kernel X_OK).
+  ;; Fast-filters via stat (zero forks on misses) before verifying effective X_OK via /bin/sh test.
+  (def- safe-exec-p ((p str)) -> bool (!fs-ro !exec !try)
+    (let ((rf (xa-try (lambda () (and (sh/file-p p) (sh/exec-p p))))))
+      (if (and (eq (at rf 0) 'ok) (at rf 1))
+        (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "unset -f test 2>/dev/null; test -f \"$1\" && test -x \"$1\"" "_" p) "") 0) 0)
+        nil)))
 
   ;; True when directory d is a genuine Alien stdlib directory (contains str.aln and sh.aln).
   (def- alien-stdlib-dir-p ((d str)) -> bool (!fs-ro !try)
@@ -53,7 +56,7 @@
         (vec nil "" (cat "cannot resolve executable path (broken or looped symlink): " bin-path)))))
 
   ;; Picks sibling alien-render next to raw or resolved alien binary (never crosses PATH versions).
-  (def- find-sibling-render ((raw-bin str) (real-bin str)) -> str (!fs-ro !try)
+  (def- find-sibling-render ((raw-bin str) (real-bin str)) -> str (!fs-ro !exec !try)
     (let ((r1 (sh/path-join (sh/dirname real-bin) "alien-render"))
           (r2 (sh/path-join (sh/dirname raw-bin) "alien-render")))
       (cond
@@ -85,7 +88,7 @@
       (first-stdlib-dir (append c1 (append c2 c3)))))
 
   ;; Walks absolute PATH entries strictly in order (skipping empty/relative entries to prevent cwd hijack).
-  (def- find-in-path-loop ((dirs (list str)) (name str)) -> str (!fs-ro !try)
+  (def- find-in-path-loop ((dirs (list str)) (name str)) -> str (!fs-ro !exec !try)
     (if (null dirs)
       ""
       (let ((d (car dirs)))
@@ -102,6 +105,14 @@
       (if (fx= (len p) 0)
         ""
         (find-in-path-loop (s/split-char p 58) name))))
+
+  ;; Resolves a bare executable name via absolute PATH entries first (matching POSIX execvp instead of
+  ;; sys-exec's fixed /usr/bin:/bin:/usr/local/bin order), preserving explicit paths containing '/'.
+  (def resolve-host-bin ((name str)) -> str (!fs-ro !exec !try)
+    (if (or (fx= (len name) 0) (s/contains name "/"))
+      name
+      (let ((w (find-in-path name)))
+        (if (fx> (len w) 0) w name))))
 
   ;; Builds toolchain vector #(ok alien-bin render-bin alien-lib err-msg) from a candidate alien binary.
   (def- probe-alien-from-bin ((bin-path str) (explicit-root str)) -> (vec any) (!fs-ro !exec !try)
@@ -135,14 +146,15 @@
   ;; Queries target Python interpreter for include dir, EXT_SUFFIX, version, and strict abi3 compatibility.
   ;; Returns #(ok inc ext ver abi3-sfx abi3-err err).
   (def detect-python-config ((py-bin str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((code (cat "import importlib.machinery, json, struct, sys, sysconfig\n"
+    (let* ((py (resolve-host-bin py-bin))
+           (code (cat "import importlib.machinery, json, struct, sys, sysconfig\n"
                       "sfxs = list(importlib.machinery.EXTENSION_SUFFIXES)\n"
                       "has_abi3 = '.abi3.so' in sfxs\n"
                       "ft = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))\n"
                       "ok_abi3 = (sys.implementation.name == 'cpython' and sys.version_info >= (3, 11) and struct.calcsize('P') == 8 and (not ft) and has_abi3)\n"
                       "reason = '' if ok_abi3 else f'impl={sys.implementation.name}, ver={sys.version_info.major}.{sys.version_info.minor}, ptr={struct.calcsize(\"P\")}B, gil_disabled={ft}, abi3_suffix={has_abi3}'\n"
                       "print(json.dumps({'inc': sysconfig.get_path('include') or '', 'ext': sysconfig.get_config_var('EXT_SUFFIX') or '.so', 'abi3': '.abi3.so' if ok_abi3 else '', 'abi3_err': reason, 'ver': sys.version.split()[0]}))\n"))
-           (r (sh/exec-cmd (list py-bin "-c" code) "")))
+           (r (sh/exec-cmd (list py "-c" code) "")))
       (if (not (fx= (at r 0) 0))
         (vec nil "" "" "" "" "" (cat "failed to probe python3: " (at r 2)))
         (let ((dec (j/decode (s/trim (at r 1)))))
@@ -156,20 +168,18 @@
   ;; Resolves an explicit LD override: bare names (no '/') are searched on PATH.
   (def- resolve-ld-bin () -> str (!fs-ro !exec !try)
     (let ((ld-env (sh/getenv-or "LD" "")))
-      (cond
-        ((fx= (len ld-env) 0)
-         (let ((w (find-in-path "ld"))) (if (fx> (len w) 0) w "/usr/bin/ld")))
-        ((s/contains ld-env "/") ld-env)
-        (t
-         (let ((w (find-in-path ld-env))) (if (fx> (len w) 0) w ld-env))))))
+      (if (fx= (len ld-env) 0)
+        (let ((w (find-in-path "ld"))) (if (fx> (len w) 0) w "/usr/bin/ld"))
+        (resolve-host-bin ld-env))))
 
   ;; Resolves Darwin SDK linker flags via xcrun for aarch64-apple-darwin zero-C linking.
   (def- darwin-ld-flags () -> (vec any) (!fs-ro !exec !try)
-    (let ((sp (sh/exec-cmd (list "xcrun" "--show-sdk-path") "")))
+    (let* ((xc (resolve-host-bin "xcrun"))
+           (sp (sh/exec-cmd (list xc "--show-sdk-path") "")))
       (if (or (not (fx= (at sp 0) 0)) (fx= (len (s/trim (at sp 1))) 0))
         (vec nil nil "xcrun --show-sdk-path failed; install Xcode Command Line Tools for macOS linking")
         (let* ((sdk (s/trim (at sp 1)))
-               (sv (sh/exec-cmd (list "xcrun" "--show-sdk-version") ""))
+               (sv (sh/exec-cmd (list xc "--show-sdk-version") ""))
                (ver (if (and (fx= (at sv 0) 0) (fx> (len (s/trim (at sv 1))) 0))
                       (s/trim (at sv 1))
                       "14.0")))
@@ -435,7 +445,7 @@
         ((fx= (len eobj-path) 0)
          (vec nil (cat "custom-als symbol '" (car syms) "' requires (als-extra \"<file>.als\")")))
         (t
-         (let ((nm-r (sh/exec-cmd (list "nm" "-g" "-P" eobj-path) "")))
+         (let ((nm-r (sh/exec-cmd (list (resolve-host-bin "nm") "-g" "-P" eobj-path) "")))
            (if (not (fx= (at nm-r 0) 0))
              (vec nil (cat "failed to inspect als-extra symbols via nm: " (at nm-r 2)))
              (check-custom-syms-loop syms (s/split-lines (at nm-r 1)))))))))
@@ -534,8 +544,9 @@
 
   ;; Compiles a Python-target slice into .o, .h, zero-C abi3 .so, .py, .pyi, .render.py, and receipt JSON.
   (def- build-python-slice ((spec sp/SliceSpec) (spec-dir str) (out-dir str) (alien-dir str)
-                            (py-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (let* ((src-path (resolve-rel spec-dir (sp/slicespec-source spec)))
+                            (py-bin-raw str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((py-bin (resolve-host-bin py-bin-raw))
+           (src-path (resolve-rel spec-dir (sp/slicespec-source spec)))
            (nm (sp/slicespec-name spec))
            (mode (sp/slicespec-mode spec))
            (tools (resolve-alien-tools alien-dir))
@@ -591,8 +602,9 @@
 
   ;; Probes Node.js runtime returning #(ok node-ver napi-ver err-msg) and requiring Node-API v8+.
   (def detect-node-config ((node-bin str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((code "console.log(JSON.stringify({v: process.version, napi: parseInt(process.versions.napi || '0', 10), arch: process.arch}));")
-           (r (sh/exec-cmd (list node-bin "-e" code) "")))
+    (let* ((nd (resolve-host-bin node-bin))
+           (code "console.log(JSON.stringify({v: process.version, napi: parseInt(process.versions.napi || '0', 10), arch: process.arch}));")
+           (r (sh/exec-cmd (list nd "-e" code) "")))
       (if (not (fx= (at r 0) 0))
         (vec nil "" 0 (cat "failed to probe node '" node-bin "': " (at r 2)))
         (let ((dec (j/decode (s/trim (at r 1)))))
@@ -931,7 +943,7 @@
               ((equal tgt "python")
                (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin))
               ((equal tgt "node")
-               (build-node-slice spec (sh/dirname spec-path) out-dir alien-dir node-bin))
+               (build-node-slice spec (sh/dirname spec-path) out-dir alien-dir (resolve-host-bin node-bin)))
               (t (vec nil (cat "unsupported build target: " tgt) (map)))))))))
 
   ;; Dispatches migrate.sexp slice build (compatible 5-arg signature; resolves NODE env for node slices).

@@ -5,6 +5,7 @@
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
+  (import am_build :as bld)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -194,15 +195,16 @@
                        (equal target "ts") (equal target "typescript"))))
       (if (not (or is-py is-node))
         (vec nil (cat "bench target '" target "' is planned; implemented targets are python and node") (map))
-        (let* ((tmp (sh/mktemp-dir "am-bench-"))
+        (let* ((bin (bld/resolve-host-bin host-bin))
+               (tmp (sh/mktemp-dir "am-bench-"))
                (out-j (sh/path-join tmp "bench.json"))
                (r (if is-py
                     (sh/exec-cmd
-                      (list host-bin "-c" (bench-python-script)
+                      (list bin "-c" (bench-python-script)
                             host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
                       "")
                     (sh/exec-cmd
-                      (list host-bin "-e" (bench-node-script)
+                      (list bin "-e" (bench-node-script)
                             host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
                       "")))
                (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))

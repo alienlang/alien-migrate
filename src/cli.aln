@@ -60,13 +60,13 @@
 (def- resolve-alien-dir ((m (map str str))) -> str (!fs-ro !exec)
   (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "")))
 
-;; Resolves Python interpreter from --python flag, PYTHON3 env, or python3.
-(def- resolve-python ((m (map str str))) -> str (!fs-ro !exec)
-  (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+;; Resolves Python interpreter from --python flag, PYTHON3 env, or python3 on PATH.
+(def- resolve-python ((m (map str str))) -> str (!fs-ro !exec !try)
+  (bld/resolve-host-bin (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3"))))
 
-;; Resolves Node.js runtime from --node flag, NODE env, or node.
-(def- resolve-node ((m (map str str))) -> str (!fs-ro !exec)
-  (flag-or m "--node" (sh/getenv-or "NODE" "node")))
+;; Resolves Node.js runtime from --node flag, NODE env, or node on PATH.
+(def- resolve-node ((m (map str str))) -> str (!fs-ro !exec !try)
+  (bld/resolve-host-bin (flag-or m "--node" (sh/getenv-or "NODE" "node"))))
 
 ;; True when target name refers to Node.js / JS / TS.
 (def- node-target-p ((tgt str)) -> bool

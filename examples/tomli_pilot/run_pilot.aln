@@ -207,7 +207,7 @@
          (tomli-dir (flag-or m "--tomli-dir" ""))
          (out-dir (flag-or m "--out" ""))
          (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
-         (py (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3")))
+         (py (bld/resolve-host-bin (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3"))))
          (pilot-dir (flag-or m "--pilot-dir" "examples/tomli_pilot")))
     (if (or (fx= (len tomli-dir) 0) (fx= (len out-dir) 0))
       (progn

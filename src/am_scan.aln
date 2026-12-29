@@ -5,6 +5,7 @@
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
+  (import am_build :as bld)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -215,12 +216,13 @@
         ((not (sh/dir-p repo-dir))
          (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
         (t
-         (let* ((tmp (sh/mktemp-dir "am-scan-"))
+         (let* ((bin (bld/resolve-host-bin host-bin))
+                (tmp (sh/mktemp-dir "am-scan-"))
                 (out-j (sh/path-join tmp "scan.json"))
                 (r (if is-py
-                     (sh/exec-cmd (list host-bin "-c" (cat (scan-script-p1) (scan-script-p2))
+                     (sh/exec-cmd (list bin "-c" (cat (scan-script-p1) (scan-script-p2))
                                         repo-dir workload host-path out-j) "")
-                     (sh/exec-cmd (list host-bin "-e" (scan-node-script)
+                     (sh/exec-cmd (list bin "-e" (scan-node-script)
                                         repo-dir workload host-path out-j) "")))
                 (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
                 (_rm (sh/rm-rf tmp)))
