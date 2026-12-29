@@ -21,29 +21,27 @@
   <rect x="0" y="0" width="860" height="330" rx="14" fill="url(#bg2)"/>
   <rect x="0.75" y="0.75" width="858.5" height="328.5" rx="13.5" fill="none" stroke="#334155" stroke-width="1.5"/>
 
-  <text x="28" y="38" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">hukkin/tomli Pilot (100% Zero-C abi3): Coalescing Beats Chatty Leaf FFI</text>
+  <text x="28" y="38" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">hukkin/tomli (Python abi3): Coalescing Beats Chatty Leaf FFI</text>
   <text x="28" y="59" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12">Lower is better across all three panels (live measurements on benchmark/data.toml and 400-section TOML; 0 C, ld-only)</text>
 
-  <!-- Panel 1: Wall Time -->
   <g>
     <rect x="24" y="80" width="260" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
     <text x="40" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">1. Wall Time (data.toml)</text>
-    <text x="40" y="123" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">-90.3% time (10.32x faster)</text>
+    <text x="40" y="123" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">-90.2% time (10.24x faster)</text>
 
     <text x="40" y="152" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Pure Python</text>
-    <text x="268" y="152" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">0.39 ms (1.00x)</text>
+    <text x="268" y="152" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">0.38 ms (1.00x)</text>
     <rect x="40" y="159" width="228" height="16" rx="4" fill="url(#cBase)"/>
 
     <text x="40" y="200" fill="#fde68a" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Slice 1 (leaves)</text>
-    <text x="268" y="200" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">0.35 ms (1.11x)</text>
-    <rect x="40" y="207" width="205" height="16" rx="4" fill="url(#cMid)"/>
+    <text x="268" y="200" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">0.35 ms (1.10x)</text>
+    <rect x="40" y="207" width="206.6" height="16" rx="4" fill="url(#cMid)"/>
 
-    <text x="40" y="248" fill="#a7f3d0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Slice 2 (zero-C tape)</text>
-    <text x="268" y="248" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="end">0.04 ms (10.32x)</text>
-    <rect x="40" y="255" width="22" height="16" rx="4" fill="url(#cGood)"/>
+    <text x="40" y="248" fill="#a7f3d0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Slice 2 (tape)</text>
+    <text x="268" y="248" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="end">0.04 ms (10.24x)</text>
+    <rect x="40" y="255" width="22.3" height="16" rx="4" fill="url(#cGood)"/>
   </g>
 
-  <!-- Panel 2: Python Calls / Parse -->
   <g>
     <rect x="300" y="80" width="260" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
     <text x="316" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">2. Python Calls / Parse</text>
@@ -51,35 +49,34 @@
 
     <text x="316" y="152" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Pure Python</text>
     <text x="544" y="152" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">2,753</text>
-    <rect x="316" y="159" width="165" height="16" rx="4" fill="url(#cBase)"/>
+    <rect x="316" y="159" width="164.6" height="16" rx="4" fill="url(#cBase)"/>
 
     <text x="316" y="200" fill="#fde68a" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Slice 1 (+38.5%)</text>
     <text x="544" y="200" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">3,814</text>
     <rect x="316" y="207" width="228" height="16" rx="4" fill="url(#cMid)"/>
 
-    <text x="316" y="248" fill="#a7f3d0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Slice 2 (1 native call)</text>
+    <text x="316" y="248" fill="#a7f3d0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Slice 2 (1 native, 4px*)</text>
     <text x="544" y="248" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" text-anchor="end">5</text>
     <rect x="316" y="255" width="4" height="16" rx="2" fill="url(#cGood)"/>
   </g>
 
-  <!-- Panel 3: Peak Python Heap -->
   <g>
     <rect x="576" y="80" width="260" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
     <text x="592" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">3. Peak Heap (tracemalloc)</text>
-    <text x="592" y="123" fill="#818cf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">-39.1% to -40.6% peak heap</text>
+    <text x="592" y="123" fill="#818cf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">-39.1% to -39.8% peak heap</text>
 
     <text x="592" y="148" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">data.toml (4 KB)</text>
-    <text x="820" y="148" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">19.0 -&gt; 11.3 KB</text>
+    <text x="820" y="148" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">19.0 KB -&gt; 11.4 KB</text>
     <rect x="592" y="155" width="228" height="12" rx="3" fill="url(#cBase)"/>
-    <rect x="592" y="171" width="135" height="12" rx="3" fill="url(#cGood)"/>
-    <text x="735" y="181" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-40.6%</text>
+    <rect x="592" y="171" width="137.2" height="12" rx="3" fill="url(#cGood)"/>
+    <text x="737.2" y="181" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-39.8%</text>
 
-    <text x="592" y="218" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">400-section doc</text>
-    <text x="820" y="218" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">1,412 -&gt; 859 KB</text>
+    <text x="592" y="218" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">400-sec (10.90x)</text>
+    <text x="820" y="218" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">1,412 KB -&gt; 860 KB</text>
     <rect x="592" y="225" width="228" height="12" rx="3" fill="url(#cBase)"/>
-    <rect x="592" y="241" width="139" height="12" rx="3" fill="url(#cGood)"/>
-    <text x="739" y="251" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-39.1%</text>
+    <rect x="592" y="241" width="138.8" height="12" rx="3" fill="url(#cGood)"/>
+    <text x="738.8" y="251" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-39.1%</text>
   </g>
 
-  <text x="28" y="316" fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">100% parity: 17/17 upstream unittest pass; 228/228 BurntSushi valid native (0 fallbacks), 505/505 invalid rejected via fallback.</text>
+  <text x="28" y="316" fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">100% parity: 17/17 unittest; 228/228 BurntSushi valid native (0 fallbacks), 505/505 invalid via fallback; *bar &lt;4px at 4px floor.</text>
 </svg>

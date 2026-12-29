@@ -111,11 +111,13 @@ Core design goals:
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
 - **Chatty per-item FFI does not win:** Crossing Python or V8 N-API thousands
-  of times for short strings or tiny helpers yields modest gains (`1.11x` on
-  `tomli` Slice 1, `0.70x-1.00x` on short V8 strings where N-API copies UTF-16).
+  of times for short strings or tiny helpers yields modest gains (`1.10x` on
+  `tomli` Slice 1, `0.68x-0.96x` on short V8 strings where N-API copies UTF-16).
   Coalescing whole loops or operating on zero-copy `Py_buffer`/`TypedArray` views
-  or coarse documents (`10.37x-71.91x` in Python, `1.84x` on 64 KB HTML in Node.js)
-  is where large wins materialize.
+  or coarse documents (`2.21x-109.78x` across migrated Python targets vs
+  pure-Python baselines -- `10.24x-10.90x` on `tomli` Slice 2 and up to
+  `109.78x` on `math_stats` -- and `1.79x-1.99x` on 64 KB HTML and `Buffer`
+  workloads in Node.js) is where large wins materialize.
 - **CI coverage:** GitHub Actions CI is configured to run the full test suite with
   `CC=/nonexistent/cc` across Linux `x86-64`, Linux `aarch64`, and macOS Apple
   Silicon (`aarch64-apple-darwin`). Windows COFF `abi3`/N-API linking and

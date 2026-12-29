@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" width="860" height="330" role="img" aria-label="examples/node_math zero-C Node-API v8 efficiency across Float64Array and Buffer kernels">
+  <defs>
+    <linearGradient id="nmBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="nmGood" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="nmBase" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="860" height="330" rx="14" fill="url(#nmBg)"/>
+  <rect x="0.75" y="0.75" width="858.5" height="328.5" rx="13.5" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+  <text x="28" y="38" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">examples/node_math (Node-API v8): Zero-Copy TypedArray Kernels vs V8</text>
+  <text x="28" y="59" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12">Reuses stats_s.als via napi_get_typedarray_info on Node.js v22 (64 KB Buffer &amp; 16K Float64Array, Alien -O2, 0 C, 0 node-gyp)</text>
+
+  <g>
+    <rect x="24" y="80" width="332" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="40" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">1. Wall Time vs V8 TurboFan</text>
+    <text x="40" y="123" fill="#c084fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">Up to 1.99x faster (-49.7% time)</text>
+
+    <text x="40" y="146" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">sum_bytes (64 KB)</text>
+    <text x="340" y="146" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" text-anchor="end">1.99x (0.045 -&gt; 0.022 ms)</text>
+    <rect x="40" y="151" width="300" height="7" rx="2" fill="url(#nmBase)"/>
+    <rect x="40" y="160" width="150.9" height="7" rx="2" fill="url(#nmGood)"/>
+
+    <text x="40" y="184" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">count_byte (64 KB)</text>
+    <text x="340" y="184" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" text-anchor="end">1.11x (0.049 -&gt; 0.045 ms)</text>
+    <rect x="40" y="189" width="300" height="7" rx="2" fill="url(#nmBase)"/>
+    <rect x="40" y="198" width="270.9" height="7" rx="2" fill="url(#nmGood)"/>
+
+    <text x="40" y="222" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">saxpy_inplace (16K)</text>
+    <text x="340" y="222" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" text-anchor="end">1.02x (0.012 -&gt; 0.012 ms)</text>
+    <rect x="40" y="227" width="300" height="7" rx="2" fill="url(#nmBase)"/>
+    <rect x="40" y="236" width="292.7" height="7" rx="2" fill="url(#nmGood)"/>
+
+    <text x="40" y="260" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">dot_f64 (16K f64)</text>
+    <text x="340" y="260" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700" text-anchor="end">1.01x (0.012 -&gt; 0.011 ms)</text>
+    <rect x="40" y="265" width="300" height="7" rx="2" fill="url(#nmBase)"/>
+    <rect x="40" y="274" width="295.9" height="7" rx="2" fill="url(#nmGood)"/>
+  </g>
+
+  <g>
+    <rect x="372" y="80" width="224" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="388" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">2. Net V8 Heap Delta</text>
+    <text x="388" y="123" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">-91.9% to -92.4% V8 bytes</text>
+
+    <text x="388" y="152" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">64 KB Buffer</text>
+    <text x="580" y="152" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">3,160 -&gt; 240 B</text>
+    <rect x="388" y="159" width="192" height="12" rx="3" fill="url(#nmBase)"/>
+    <rect x="388" y="175" width="14.6" height="12" rx="3" fill="url(#nmGood)"/>
+    <text x="410.6" y="185" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-92.4%</text>
+
+    <text x="388" y="218" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" font-weight="600">16K dot_f64</text>
+    <text x="580" y="218" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" text-anchor="end">3,176 -&gt; 256 B</text>
+    <rect x="388" y="225" width="192" height="12" rx="3" fill="url(#nmBase)"/>
+    <rect x="388" y="241" width="15.5" height="12" rx="3" fill="url(#nmGood)"/>
+    <text x="411.5" y="251" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">-91.9%</text>
+  </g>
+
+  <g>
+    <rect x="612" y="80" width="224" height="214" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="628" y="106" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">3. Zero-C .node Addon</text>
+    <text x="628" y="123" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">1.7 KB .o / 20.2 KB .node</text>
+
+    <text x="628" y="152" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Kernel:  shared stats_s.als</text>
+    <text x="628" y="172" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Outputs: .js .d.ts .render</text>
+    <text x="628" y="192" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Verify:  --verify-ir pass</text>
+    <text x="628" y="212" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Bridge:  alien-s-napi</text>
+    <text x="628" y="232" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">C code:  0 .c / 0 node-gyp</text>
+    <text x="628" y="256" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Fuzz:    0 mismatches</text>
+    <text x="628" y="276" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict TypedArray &amp; BigInt</text>
+  </g>
+
+  <text x="28" y="316" fill="#64748b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11">Same --verify-ir certified stats_s.als kernel serves both Python (math_stats) and Node.js (node_math) with zero C.</text>
+</svg>

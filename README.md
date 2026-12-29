@@ -17,30 +17,59 @@ can read migrated code in familiar syntax.
 
 ## At a Glance
 
-![alien-migrate end-to-end zero-C speedup across Python abi3 and Node-API boundaries](docs/assets/perf-speedups.svg)
+![Alien zero-C aggregate savings across Python abi3 and Node.js Node-API migrated targets](docs/assets/aggregate-savings.svg)
 
 All numbers below are live interleaved A/B medians measured end to end across
-real host boundaries on Linux x86-64 (Python 3.14 / Node.js v22, Alien `-O2`,
-100% zero-C Pure Typed Alien-S bridges linked directly with `ld`):
+real host boundaries on one Linux x86-64 host (Python 3.14, Node.js v22, Alien
+`-O2`, 100% zero-C Pure Typed Alien-S bridges linked directly with `ld`,
+`CC=/nonexistent/cc`):
 
-- **Real Python OSS Pilot #1: [`hukkin/tomli`](https://github.com/hukkin/tomli) (938 LOC pure-Python TOML parser, MIT; 100% zero-C `abi3`):**
-  - **10.32x faster end to end** (`90.3%` less wall time, `0.39 ms` -> `0.04 ms`) on `tomli`'s official `benchmark/data.toml` after Slice 2 coalesces `loads()` into a `--verify-ir`-certified Typed Alien-S event-tape parser (`tomli_tape.als`) plus a zero-C Pure Alien-S `abi3` tape materializer (`tomli_materializer.als`, `11.2 KB` `.o`, `62.1 KB` `.abi3.so`, zero `cc`, zero `Python.h`, zero `datetime.h`).
-  - **99.8% fewer Python function calls** (`2,753` -> `5` calls/parse) and **40.6% lower peak Python heap** (`19,029 B` -> `11,304 B` via `tracemalloc`).
-  - **10.68x faster end to end** (`90.6%` less wall time, `11.62 ms` -> `1.09 ms`, `39.1%` lower peak heap `1,412,220 B` -> `859,418 B`) on a reproducible 400-section TOML document.
-  - **1.11x end-to-end** (`0.39 ms` -> `0.35 ms`) on Slice 1 alone (drop-in leaf scanners, `2.2 KB` `.o`), empirically confirming `alien-migrate scan`'s chatty-boundary warning.
-  - **100% test-suite parity:** `17` passed, `1` skipped (`18` discovered `unittest` cases); BurntSushi corpus audit runs **228/228 valid files** on the native Alien fast path (`0` fallbacks) and rejects **505/505 decodable invalid files** via fallback (`0` false accepts). See [docs/pilot-tomli.md](docs/pilot-tomli.md).
-- **Real Python OSS Pilot #2: [`pallets/markupsafe`](https://github.com/pallets/markupsafe) (Flask/Jinja2 HTML escaper, BSD; 100% zero-C `abi3`):**
-  - Replaces `_native._escape_inner` (and `_speedups.c`) with a `--verify-ir`-certified branchless lookup-table Typed Alien-S kernel (`html_escape.als`, `5.5 KB` `.o`, `25.4 KB` `.abi3.so`).
-  - **3.12x faster** on HTML snippets (`200 x 95 B`, `0.09 ms` -> `0.03 ms`, `83.1%` fewer Python calls), **2.94x faster** on a 64 KB HTML page (`0.19 ms` -> `0.06 ms`), and **2.35x faster** on clean ASCII text (`200 x 240 B`, zero-copy `Py_IncRef` fast path; clean non-ASCII text still caches CPython's internal UTF-8 view on first access) against CPython's built-in C `str.replace`.
-  - **27 parity assertions and `tracemalloc` zero-leak verification passed** (empty, ASCII, 2-byte CJK, 4-byte emoji, proxy classes, `str` subclasses including clean lone-surrogate subclass identity, core `Markup` ops, and 20,000-iteration `tracemalloc` leak check).
-- **Real Node.js OSS Pilot: [`component/escape-html`](https://github.com/component/escape-html) (Express.js HTML escaper, MIT; 100% zero-C Node-API v8):**
-  - Reuses the **exact same `--verify-ir`-certified `html_escape.als` kernel** (operating on UTF-16 code units to preserve lone surrogates and matching exact JS `'' + value` coercion) compiled into a zero-C `_escape_html_alien.node` addon (`5.5 KB` `.o`, `24.8 KB` `.node`, zero C, zero `node_api.h`, zero `node-gyp`).
-  - **1.84x faster than V8 JIT** on a 64 KB HTML page (`45.7%` less wall time, `0.33 ms` -> `0.18 ms`, `80.7%` lower net V8 `heapUsed` delta); on short per-call inputs, N-API UTF-16 string copying makes HTML snippets parity (`1.00x`, `85.9%` lower net V8 `heapUsed` delta) and clean text slower (`0.70x`) than V8's inline regex loop, reinforcing the coalescing rule that native bridges win on coarse documents or zero-copy buffers.
-  - **30/30 upstream `component/escape-html` test cases plus 3 extra cases (2 long-string and 1 Unicode case) passed** (lone-surrogate and `valueOf`/default-hint coercion checks are covered in the offline test suite).
-- **Bundled Self-Contained Examples (tested by CI across Linux x86-64, Linux AArch64, and macOS Apple Silicon):**
-  - **`examples/math_stats` (Python, Typed Alien-S `.als`, `--allow-fp-simd`, `1.7 KB` `.o`):** **71.91x faster** (`98.6%` less wall time, `0.81 ms` -> `0.01 ms`) on a 16K-element `float64` dot product over zero-copy `array('d')`.
-  - **`examples/text_codec` (Python, Hosted Pure Alien `.aln` `--lib --strict-c-abi`):** **14.91x faster** (`93.3%` less wall time, `5.68 ms` -> `0.38 ms`) on a 72 KB byte-buffer hash, rendered directly via `alien-render --lang py`.
-  - **`examples/node_math` (Node.js, Typed Alien-S `.als` -> zero-C `.node`):** Zero-copy `Buffer`/`Uint8Array`/`Float64Array` numeric and byte-buffer kernels with generated `.js` wrapper, `.d.ts` declarations, and `.render.js` view.
+- **Aggregate Savings Across All 6 Migrated Targets (18 live workloads; uncoalesced `tomli` Slice 1 negative control excluded):**
+  - **Combined (Python + Node.js, 18 workloads):** **89.4% less total wall time** (`9.46x` aggregate / `4.64x` geomean, `23.83 ms` -> `2.52 ms`; two long workloads, `tomli` 400-section and `text_codec` 72 KB hash, account for `76%` of total baseline time), with `0` C files, `0` `cc` invocations, `--verify-ir` certified Typed Alien-S (`.als`) kernels (`text_codec` is hosted `.aln` with `--strict-c-abi`), and 100% test parity.
+  - **Python (`--target python`, 4 targets, 11 workloads: `tomli`, `markupsafe`, `math_stats`, `text_codec`):** **90.9% less total wall time** (`10.97x` aggregate / `11.29x` geomean, `23.29 ms` -> `2.12 ms`), **99.6% fewer Python function calls** (`125,992` -> `447`), and **32.4% lower aggregate peak heap** (`1,687 KB` -> `1,140 KB` via `tracemalloc`; heap savings come from `tomli` Slice 2, while the other 9 Python workloads use ~`5%` more peak heap in aggregate).
+  - **Node.js (`--target node`, 2 targets, 7 workloads: `escape-html`, `node_math`):** **27.3% less total wall time** across all 7 workloads (`1.38x` aggregate / `1.15x` geomean, `0.545 ms` -> `0.396 ms`, including the short-string N-API copy cliff), **38.6% less wall time** across the 5 coalesced/zero-copy workloads (`1.63x` aggregate / `1.33x` geomean, `0.431 ms` -> `0.265 ms`, up to `1.99x` on 64 KB `Buffer` and `1.79x` on 64 KB HTML), and **81.7% lower sum of 7 per-workload single-call net V8 `heapUsed` deltas** (`1,379 KB` -> `253 KB`; JS heap only, does not measure native heap).
+
+![alien-migrate end-to-end zero-C speedup across all Python abi3 and Node-API migrated targets](docs/assets/perf-speedups.svg)
+
+### Real Python OSS Pilot #1: [`hukkin/tomli`](https://github.com/hukkin/tomli) (`--target python`, 100% Zero-C `abi3`)
+
+![hukkin/tomli piecemeal migration: Slice 1 chatty leaves vs Slice 2 coalesced zero-C event-tape parser](docs/assets/tomli-efficiency.svg)
+
+- **10.24x faster end to end** (`90.2%` less wall time, `0.38 ms` -> `0.04 ms`) on `tomli`'s official `benchmark/data.toml` after Slice 2 coalesces `loads()` into a `--verify-ir`-certified Typed Alien-S event-tape parser (`tomli_tape.als`) plus a zero-C Pure Alien-S `abi3` tape materializer (`tomli_materializer.als`, `11.2 KB` `.o`, `57.5 KB` `.abi3.so`, zero `cc`, zero `Python.h`, zero `datetime.h`).
+- **99.8% fewer Python function calls** (`2,753` -> `5` calls/parse) and **39.8% lower peak Python heap** (`19,029 B` -> `11,447 B` via `tracemalloc`).
+- **10.90x faster end to end** (`90.8%` less wall time, `11.89 ms` -> `1.09 ms`, `39.1%` lower peak heap `1,412,220 B` -> `859,700 B`) on a reproducible 400-section TOML document.
+- **1.10x end-to-end** (`0.38 ms` -> `0.35 ms`) on Slice 1 alone (drop-in leaf scanners, `2.2 KB` `.o`), empirically confirming `alien-migrate scan`'s chatty-boundary warning.
+- **100% test-suite parity:** `17` passed, `1` skipped (`18` discovered `unittest` cases); BurntSushi corpus audit runs **228/228 valid files** on the native Alien fast path (`0` fallbacks) and rejects **505/505 decodable invalid files** via fallback (`0` false accepts). See [docs/pilot-tomli.md](docs/pilot-tomli.md).
+
+### Real Python OSS Pilot #2: [`pallets/markupsafe`](https://github.com/pallets/markupsafe) (`--target python`, 100% Zero-C `abi3`)
+
+![pallets/markupsafe zero-C Python abi3 migration: wall time, Python call reduction, and binary footprint](docs/assets/markupsafe-efficiency.svg)
+
+- Replaces `_native._escape_inner` (and `_speedups.c`) with a `--verify-ir`-certified branchless lookup-table Typed Alien-S kernel (`html_escape.als`, `5.5 KB` `.o`, `25.4 KB` `.abi3.so`).
+- **3.14x faster** on HTML snippets (`200 x 95 B`, `0.087 ms` -> `0.028 ms`, `83.1%` fewer Python calls `1,204` -> `204`), **3.01x faster** on a 64 KB HTML page (`0.185 ms` -> `0.061 ms`, `50.0%` fewer calls), and **2.33x faster** on clean ASCII text (`200 x 240 B`, `0.040 ms` -> `0.017 ms`, zero-copy `Py_IncRef` fast path; clean non-ASCII text still caches CPython's internal UTF-8 view on first access) against MarkupSafe's `_native._escape_inner` (which chains five CPython `str.replace` calls).
+- **26 parity assertions plus 1 bounded 20,000-iteration `tracemalloc` growth check (27 total) passed** (empty, ASCII, 2-byte CJK, 4-byte emoji, proxy classes, `str` subclasses including clean lone-surrogate subclass identity, and core `Markup` ops).
+
+### Real Node.js OSS Pilot: [`component/escape-html`](https://github.com/component/escape-html) (`--target node`, 100% Zero-C Node-API v8)
+
+![component/escape-html zero-C Node-API v8 migration: wall time coalescing cliff, V8 heap reduction, and shared kernel](docs/assets/escape-html-efficiency.svg)
+
+- Reuses the **exact same `--verify-ir`-certified `html_escape.als` kernel** (operating on UTF-16 code units to preserve lone surrogates and matching exact JS `'' + value` coercion) compiled into a zero-C `_escape_html_alien.node` addon (`5.5 KB` `.o`, `24.8 KB` `.node`, zero C, zero `node_api.h`, zero `node-gyp`).
+- **1.79x faster than V8 JIT** on a 64 KB HTML page (`44.3%` less wall time, `0.31 ms` -> `0.17 ms`, `80.7%` lower single-call net V8 `heapUsed` delta `1,079 KB` -> `208 KB`); on short per-call inputs, N-API UTF-16 string copying makes HTML snippets parity (`0.96x`, `85.9%` lower net V8 `heapUsed` delta) and clean text slower (`0.68x`) than V8's inline regex loop, reinforcing the coalescing rule that native bridges win on coarse documents or zero-copy buffers.
+- **30/30 upstream `component/escape-html` test cases plus 3 extra cases (2 long-string and 1 Unicode case) passed** (lone-surrogate and `valueOf`/default-hint coercion checks are covered in the offline test suite).
+
+### Bundled Self-Contained Examples (Verified on Linux x86-64, Linux AArch64, and macOS Apple Silicon)
+
+- **`examples/math_stats` (Python, Typed Alien-S `.als`, `--allow-fp-simd`, `1.7 KB` `.o` / `20.3 KB` `.abi3.so`):** Measured against pure-Python loops over zero-copy PEP 3118 buffers: **109.78x faster** on 16K `float64` `saxpy_inplace` (`99.1%` less wall time, `1.24 ms` -> `0.01 ms`), **63.76x faster** on 16K `dot_f64` (`98.4%` less wall time, `0.72 ms` -> `0.01 ms`, `100.0%` fewer calls `16,389` -> `4`, `59.3%` lower peak heap `728 B` -> `296 B`), **40.82x faster** on 64 KB `sum_bytes`, and **15.68x faster** on 64 KB `count_byte`. Against CPython C built-ins, Alien still leads `sum()` and `math.sumprod` on `sum_bytes` and `dot_f64`, while C-level `bytes.count` outperforms the scalar `count_byte` loop.
+
+![examples/math_stats zero-C Python abi3 Typed Alien-S efficiency across 4 numeric and byte-buffer kernels](docs/assets/math-stats-efficiency.svg)
+
+- **`examples/text_codec` (Python, Hosted Pure Alien `.aln` `--lib --strict-c-abi`, `90.7 KB` `.o` / `101.0 KB` `.abi3.so`):** Measured against pure-Python loops: **15.66x faster** (`93.6%` less wall time, `6.23 ms` -> `0.40 ms`) on 72 KB `hash_bytes_view` and **2.21x faster** (`54.8%` less wall time, `0.88 ms` -> `0.40 ms`; C-level `bytes.count` outperforms scalar `count_lines_view`) on 72 KB `count_lines_view`, with GIL release and native `alien-render --lang py` review output.
+
+![examples/text_codec zero-C Python abi3 Hosted Pure-Alien library efficiency](docs/assets/text-codec-efficiency.svg)
+
+- **`examples/node_math` (Node.js, shared Typed Alien-S `stats_s.als` -> zero-C `.node`, `1.7 KB` `.o` / `20.2 KB` `.node`):** **1.99x faster than V8 JIT** on 64 KB `Buffer` `sum_bytes` (`49.7%` less wall time, `0.045 ms` -> `0.022 ms`), **1.11x faster** on 64 KB `count_byte`, and parity (`1.01x`-`1.02x`) on 16K `Float64Array` `dot_f64`/`saxpy_inplace` while cutting single-call net V8 `heapUsed` delta by **91.9%-92.4%** (`3,160 B` -> `240 B` on `sum_bytes`/`count_byte`/`saxpy_inplace`, `3,176 B` -> `256 B` on `dot_f64`), with generated `.js` wrapper, `.d.ts` declarations, and `.render.js` view.
+
+![examples/node_math zero-C Node-API v8 efficiency across Float64Array and Buffer kernels](docs/assets/node-math-efficiency.svg)
 
 ## How Piecemeal Migration Works
 
