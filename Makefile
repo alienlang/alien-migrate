@@ -19,7 +19,7 @@ PREFIX_SQ := $(subst ','\'',$(PREFIX))
 DESTDIR_SQ := $(subst ','\'',$(DESTDIR))
 CHECK_HEAD ?= HEAD
 
-.PHONY: build install uninstall clean install-hooks check test
+.PHONY: build install uninstall clean install-hooks check test test-mcp
 
 # Compile the standalone native `build/alien-migrate` binary.
 build:
@@ -257,3 +257,10 @@ test: check
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
 	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src --lib-dir examples/tomli_pilot \
 	  tests/run_tests.aln
+
+# Run live stdio JSON-RPC 2.0 MCP server tests against build/alien-migrate.
+test-mcp: build
+	@set -eu; \
+	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
+	  tests/test_mcp.aln

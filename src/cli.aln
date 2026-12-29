@@ -10,6 +10,8 @@
 (import am_scan :as scn)
 (import am_verify :as vrf)
 (import am_bench :as bnc)
+(import am_advise :as adv)
+(import am_mcp :as mcp)
 
 ;; True when string x appears in allowed flag list xs.
 (def- str-in-list-p ((x str) (xs (list str))) -> bool
@@ -85,7 +87,10 @@
            "  render     --file <src.aln|src.als> [--target python|node] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
            "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
-           "  scorecard  --inputs <a.json,b.json,...>\n"))
+           "  scorecard  --inputs <a.json,b.json,...>\n"
+           "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
+           "  parity     --dir <work-dir> --fallback-env <ENV> --cmd <shell-cmd>\n"
+           "  mcp\n"))
     0))
 
 ;; Validates Python syntax and bytecode compilation of rendered source text via compile().
@@ -319,6 +324,53 @@
               (vec nil (cat "invalid benchmark receipt schema in " p) nil))
              (t (load-json-files (cdr ps) (cons (cdr dec) acc))))))))))
 
+;; Loads an optional JSON map from path p, returning #(ok map-or-nil err).
+(def- load-opt-map ((p str) (label str)) -> (vec any) (!fs-ro !try)
+  (cond
+    ((fx= (len p) 0) (vec t nil ""))
+    ((not (sh/file-p p)) (vec nil nil (cat label " file not found: " p)))
+    (t
+     (let ((dec (j/decode (sh/read-file-or p ""))))
+       (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+         (vec t (cdr dec) "")
+         (vec nil nil (cat "invalid JSON map in " p)))))))
+
+;; Executes the `advise` subcommand converting scan/bench receipts into optimization advice.
+(def- cmd-advise ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
+  (let* ((sp-p (flag-or m "--scan" ""))
+         (bp-p (flag-or m "--bench" ""))
+         (jout (flag-or m "--json" ""))
+         (sr (load-opt-map sp-p "scan"))
+         (br (load-opt-map bp-p "bench")))
+    (cond
+      ((not (at sr 0)) (progn (print-err (at sr 2)) 1))
+      ((not (at br 0)) (progn (print-err (at br 2)) 1))
+      (t
+       (let* ((res (adv/advise-from-receipts (at sr 1) (at br 1)))
+              (wok (if (fx> (len jout) 0)
+                     (sh/write-atomic jout (cat (j/encode-pretty res) "\n") nil)
+                     t)))
+         (if (not wok)
+           (progn (print-err (cat "failed to write advise JSON: " jout)) 1)
+           (progn (write-stdout (adv/format-advice-report res)) 0)))))))
+
+;; Executes the `parity` subcommand running a suite under fallback=1 and fallback=0.
+(def- cmd-parity ((m (map str str))) -> i64 (!io !fs-ro !exec !try)
+  (let ((wd (flag-or m "--dir" ""))
+        (fbe (flag-or m "--fallback-env" "ALIEN_MIGRATE_FALLBACK"))
+        (cmd (flag-or m "--cmd" "")))
+    (if (or (fx= (len wd) 0) (fx= (len cmd) 0))
+      (progn (print-err "parity requires --dir <work-dir> and --cmd <shell-cmd>") 1)
+      (let ((pr (vrf/run-suite-parity wd fbe (list "/bin/sh" "-c" cmd))))
+        (if (at pr 0)
+          (progn
+            (write-stdout (cat "[OK] Suite parity passed under " fbe "=1 and " fbe "=0\n"))
+            0)
+          (progn
+            (print-err (cat "[FAIL] " (at pr 1)))
+            (print-err (j/encode-pretty (at pr 2)))
+            1))))))
+
 ;; Executes the `scorecard` subcommand.
 (def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !try)
   (let ((ins (flag-or m "--inputs" "")))
@@ -363,6 +415,15 @@
           ((equal cmd "scorecard")
            (let ((pr (parse-flags-strict rest (list "--inputs") (make-map))))
              (if (at pr 0) (cmd-scorecard (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "advise")
+           (let ((pr (parse-flags-strict rest (list "--scan" "--bench" "--json") (make-map))))
+             (if (at pr 0) (cmd-advise (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "parity")
+           (let ((pr (parse-flags-strict rest (list "--dir" "--fallback-env" "--cmd") (make-map))))
+             (if (at pr 0) (cmd-parity (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "mcp")
+           (let ((pr (parse-flags-strict rest nil (make-map))))
+             (if (at pr 0) (mcp/run-mcp-server) (flag-err (at pr 2)))))
           (t (progn (print-err (cat "unknown command: " cmd)) (print-usage) 1)))))))
 
 ;; Run main and return its integer exit code when invoked through alien-run.
