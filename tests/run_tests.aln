@@ -162,8 +162,16 @@
              (chk (not (at vr-self 0)) "math_stats: self-comparison refused fail-closed")
              (chk (and (fx= (at fmt-chk 0) 0) (s/contains (at fmt-chk 1) "FMT_OK"))
                   "math_stats: buffer rejects array('q') as float64 and accepts memoryview(array('d'))")
-             (chk (and (at bench-r 0) (f64> (j/jget-f64 (at bench-r 2) "baseline_median_ms" 0.0) 0.0))
-                  "math_stats: interleaved A/B bench produces valid receipt"))))))
+             (chk (and (at bench-r 0)
+                       (f64> (j/jget-f64 (at bench-r 2) "baseline_median_ms" 0.0) 0.0)
+                       (has (at bench-r 2) "baseline_min_ms")
+                       (has (at bench-r 2) "alien_min_ms")
+                       (has (at bench-r 2) "baseline_p95_ms")
+                       (has (at bench-r 2) "alien_p95_ms")
+                       (has (at bench-r 2) "baseline_cv_pct")
+                       (has (at bench-r 2) "alien_cv_pct")
+                       (s/contains (bnc/format-bench-report (at bench-r 2)) "Stability (p95 / CV%)"))
+                  "math_stats: interleaved A/B bench produces valid receipt with min/p95/CV%"))))) )
 
 ;; Tests text_codec (.aln alien-lib): zero-C abi3 build (no cc), alien-render --lang py, diff-fuzz, and bench.
 (def- test-text-codec ((adir str) (py str) (_cc str) (tmp str) (ref-dir str)) -> bool (!io !fs-ro !fs !exec !try)

@@ -4,6 +4,7 @@
 ifeq ($(strip $(ALIEN_DIR)),)
 override ALIEN_DIR := $(shell if [ -x "../alien/build/alien" ]; then printf '%s' "../alien"; elif a=$$(command -v alien 2>/dev/null); then rp=$$(readlink -f "$$a" 2>/dev/null || realpath "$$a" 2>/dev/null || printf '%s' "$$a"); dirname "$$(dirname "$$rp")"; else printf '%s' "../alien"; fi)
 endif
+override ALIEN_DIR := $(shell ALIEN_DIR='$(subst ','\'',$(ALIEN_DIR))' sh -c 'if [ -d "$$ALIEN_DIR" ]; then (cd "$$ALIEN_DIR" && pwd -P); else printf "%s" "$$ALIEN_DIR"; fi')
 
 ALIEN_DIR_SQ := $(subst ','\'',$(ALIEN_DIR))
 ALIEN_BIN_DIR := $(shell ALIEN_DIR='$(ALIEN_DIR_SQ)' sh -c 'if [ -x "$$ALIEN_DIR/build/alien" ]; then printf "%s" "$$ALIEN_DIR/build"; elif [ -x "$$ALIEN_DIR/bin/alien" ]; then printf "%s" "$$ALIEN_DIR/bin"; else printf "%s" "$$ALIEN_DIR/build"; fi')
