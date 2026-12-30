@@ -37,10 +37,11 @@
     (cond
       ((or (equal ty "i64") (equal ty "int")) "number | bigint")
       ((equal ty "u64") "bigint | number")
-      ((equal ty "f64") "number")
+      ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "bool") "boolean")
       ((equal ty "str") "string")
       ((or (equal ty "bytes") (equal ty "mut-bytes")) "Buffer | Uint8Array | Int8Array")
+      ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) "Float32Array")
       ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "Float64Array")
       ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "BigInt64Array")
       (t "unknown")))
@@ -49,7 +50,7 @@
   (def- ts-ret-type ((ty str)) -> str
     (cond
       ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "number | bigint")
-      ((equal ty "f64") "number")
+      ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "u64") "bigint")
       ((equal ty "bool") "boolean")
       ((equal ty "void") "void")

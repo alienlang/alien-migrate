@@ -54,7 +54,7 @@
              (vec nil m (cat "unknown flag: " tok)))
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
-            ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix"))
+            ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix") (equal tok "--with-tests"))
                   (or (null (cdr args)) (s/starts-with (car (cdr args)) "--")))
              (parse-flags-strict (cdr args) allowed (put m tok "true")))
             ((null (cdr args))
@@ -91,9 +91,9 @@
            "Implemented targets: python (default), node (aliases: js, ts), wasm (alias: wasm32)\n\n"
            "Commands:\n"
            "  scan       --repo <dir> --workload <code> [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
-           "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--force]\n"
+           "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--with-tests] [--force]\n"
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  pack       --spec <migrate.sexp> --out <build-dir> --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
+           "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
            "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
@@ -349,16 +349,19 @@
         (nm (flag-or m "--name" ""))
         (tgt (flag-or m "--target" ""))
         (esm-r (parse-bool-flag (flag-or m "--esm" "false")))
+        (wt-r (parse-bool-flag (flag-or m "--with-tests" "false")))
         (frc-r (parse-bool-flag (flag-or m "--force" "false"))))
     (cond
       ((fx= (len out-d) 0)
        (progn (print-err "init requires --out <dir>") 1))
       ((not (at esm-r 0))
        (progn (print-err (cat "invalid --esm value (expected true|false|yes|no|1|0): " (flag-or m "--esm" ""))) 2))
+      ((not (at wt-r 0))
+       (progn (print-err (cat "invalid --with-tests value (expected true|false|yes|no|1|0): " (flag-or m "--with-tests" ""))) 2))
       ((not (at frc-r 0))
        (progn (print-err (cat "invalid --force value (expected true|false|yes|no|1|0): " (flag-or m "--force" ""))) 2))
       (t
-       (let ((res (ini/scaffold-slice out-d scan-j nm tgt (at esm-r 1) (at frc-r 1))))
+       (let ((res (ini/scaffold-slice-ex out-d scan-j nm tgt (at esm-r 1) (at frc-r 1) (at wt-r 1))))
          (if (not (at res 0))
            (progn (print-err (at res 2)) 1)
            (progn (write-stdout (at res 1)) 0)))))))
@@ -367,6 +370,7 @@
 (def- cmd-pack ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((spec-p (flag-or m "--spec" ""))
         (out-d (flag-or m "--out" ""))
+        (asm-csv (flag-or m "--assemble-npm" ""))
         (dist-d (flag-or m "--dist" ""))
         (ver (flag-or m "--version" "0.1.0"))
         (mat-raw (flag-or m "--matrix" "false"))
@@ -374,8 +378,12 @@
         (py (resolve-python m))
         (nd (resolve-node m)))
     (cond
-      ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len dist-d) 0))
-       (progn (print-err "pack requires --spec <manifest> --out <build-dir> --dist <dist-dir>") 1))
+      ((or (fx= (len spec-p) 0) (fx= (len dist-d) 0)
+           (and (fx= (len out-d) 0) (fx= (len asm-csv) 0)))
+       (progn (print-err "pack requires --spec <manifest> --dist <dist-dir> and either --out <build-dir> or --assemble-npm <d1,d2,...>") 1))
+      ((and (fx> (len asm-csv) 0)
+            (or (fx> (len out-d) 0) (equal mat-raw "true") (equal mat-raw "1")))
+       (progn (print-err "--assemble-npm cannot be combined with --out or --matrix") 2))
       ((not (or (equal mat-raw "true") (equal mat-raw "false") (equal mat-raw "1") (equal mat-raw "0")))
        (progn (print-err (cat "invalid boolean for --matrix: " mat-raw)) 2))
       ((not (sh/file-p spec-p))
@@ -384,9 +392,13 @@
        (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
          (if (not (at pr 0))
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
-           (let ((res (if (or (equal mat-raw "true") (equal mat-raw "1"))
-                        (pck/pack-slice-matrix (at pr 1) spec-p out-d dist-d ver adir py nd)
-                        (pck/pack-slice (at pr 1) spec-p out-d dist-d ver py nd))))
+           (let ((res (cond
+                        ((fx> (len asm-csv) 0)
+                         (pck/pack-assemble-npm (at pr 1) spec-p asm-csv dist-d ver nd))
+                        ((or (equal mat-raw "true") (equal mat-raw "1"))
+                         (pck/pack-slice-matrix (at pr 1) spec-p out-d dist-d ver adir py nd))
+                        (t
+                         (pck/pack-slice (at pr 1) spec-p out-d dist-d ver py nd)))))
              (if (not (at res 0))
                (progn (print-err (at res 2)) 1)
                (let ((wr (xa-try (lambda () -> i64
@@ -545,18 +557,18 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.4.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.5.0\n") 0))
           ((equal cmd "scan")
            (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "init")
-           (let ((pr (parse-flags-strict rest (list "--out" "--scan" "--name" "--target" "--esm" "--force") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--out" "--scan" "--name" "--target" "--esm" "--with-tests" "--force") (make-map))))
              (if (at pr 0) (cmd-init (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "build")
            (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "pack")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--dist" "--version" "--matrix" "--alien-dir" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--assemble-npm" "--dist" "--version" "--matrix" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-pack (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "render")
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))

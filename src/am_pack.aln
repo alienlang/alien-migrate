@@ -3,7 +3,7 @@
 ;;; and WebAssembly npm packages with zero setuptools/wheel/node-gyp/C, target-aware strict
 ;;; version validation, export-complete smoke checks, 0755 permissions, and immutable npm dirs.
 (module am_pack
-  (export pack-slice pack-slice-matrix valid-pack-ver-p valid-semver-p)
+  (export pack-slice pack-slice-matrix pack-assemble-npm valid-pack-ver-p valid-semver-p)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -523,4 +523,219 @@
                       (sh/rm-rf hst)
                       hr)
                     (publish-matrix-stage py-bin (at mr 1) (at hr 1) hst dist-dir))))))))))
+
+  ;; Emits JS helper validating that a .node native addon binary header matches its declared (os, cpu).
+  (def- npm-verify-node-bin-js () -> str
+    (cat "function verifyNodeBinary(buf, osK, cpuK, fp) {\n"
+         "  if (buf.length < 64) throw new Error('addon binary too small (<64 B): ' + fp);\n"
+         "  if (osK === 'linux') {\n"
+         "    if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) throw new Error('expected ELF binary for linux-' + cpuK + ': ' + fp);\n"
+         "    if (buf[4] !== 2 || buf[5] !== 1) throw new Error('expected 64-bit little-endian ELF for linux-' + cpuK + ': ' + fp);\n"
+         "    const eType = buf.readUInt16LE(16), eMach = buf.readUInt16LE(18);\n"
+         "    const wantMach = cpuK === 'x64' ? 62 : (cpuK === 'arm64' ? 183 : -1);\n"
+         "    if (eType !== 3 || eMach !== wantMach) throw new Error('ELF type/arch mismatch for linux-' + cpuK + ' (type=' + eType + ', mach=' + eMach + '): ' + fp);\n"
+         "    return;\n"
+         "  }\n"
+         "  if (osK === 'darwin') {\n"
+         "    const magic = buf.readUInt32LE(0), cpu = buf.readUInt32LE(4), ft = buf.readUInt32LE(12);\n"
+         "    const wantCpu = cpuK === 'arm64' ? 0x0100000c : (cpuK === 'x64' ? 0x01000007 : -1);\n"
+         "    if (magic !== 0xfeedfacf || cpu !== wantCpu || (ft !== 6 && ft !== 8)) throw new Error('Mach-O header/arch mismatch for darwin-' + cpuK + ': ' + fp);\n"
+         "    return;\n"
+         "  }\n"
+         "  if (osK === 'win32') {\n"
+         "    if (buf[0] !== 0x4d || buf[1] !== 0x5a) throw new Error('expected PE/MZ binary for win32-' + cpuK + ': ' + fp);\n"
+         "    const peOff = buf.readUInt32LE(60);\n"
+         "    if (peOff < 64 || peOff + 24 > buf.length) throw new Error('corrupt PE header offset: ' + fp);\n"
+         "    if (buf.readUInt32LE(peOff) !== 0x00004550) throw new Error('missing PE signature: ' + fp);\n"
+         "    const mach = buf.readUInt16LE(peOff + 4), chars = buf.readUInt16LE(peOff + 22);\n"
+         "    const wantMach = cpuK === 'x64' ? 0x8664 : (cpuK === 'arm64' ? 0xaa64 : -1);\n"
+         "    if (mach !== wantMach || (chars & 0x2000) === 0) throw new Error('PE DLL/arch mismatch for win32-' + cpuK + ': ' + fp);\n"
+         "    return;\n"
+         "  }\n"
+         "  throw new Error('unsupported platform target: ' + osK + '-' + cpuK);\n"
+         "}\n"))
+
+  ;; Emits JS helper generating the assembled root CJS loader with exact rollback/fallback parity.
+  (def- npm-assembled-cjs-js () -> str
+    (cat "function buildAssembledCjs(sliceNm, pkgNm, ver, expSha, fbm, fbe, soName, plats, expNames) {\n"
+         "  const lines = [\n"
+         "    '\"use strict\";',\n"
+         "    'const fs = require(\"fs\"), path = require(\"path\");',\n"
+         "    'const ALIEN_SLICE = ' + JSON.stringify(sliceNm) + ';',\n"
+         "    'const FALLBACK_ENV = ' + JSON.stringify(fbe) + ';',\n"
+         "    'const PLAT_PKGS = ' + JSON.stringify(Object.fromEntries(plats.map(p => [p.key, p.subName]))) + ';',\n"
+         "    'const key = process.platform + \"-\" + process.arch;',\n"
+         "    'const _useFallback = Boolean(FALLBACK_ENV) && process.env[FALLBACK_ENV] === \"1\";',\n"
+         "    'function _inBundle(sub) {',\n"
+         "    '  if (path.basename(path.dirname(__dirname)) !== \"packages\" || fs.existsSync(path.join(__dirname, \"node_modules\", sub))) return false;',\n"
+         "    '  const rp = path.join(__dirname, \"..\", \"..\", \"assembly_receipt.json\");',\n"
+         "    '  if (!fs.existsSync(rp)) return false;',\n"
+         "    '  try {',\n"
+         "    '    const r = JSON.parse(fs.readFileSync(rp, \"utf8\"));',\n"
+         "    '    return Boolean(r && r.format === \"alien-npm-prebuild-bundle\" && r.name === ' + JSON.stringify(pkgNm) + ' && r.version === ' + JSON.stringify(ver) + ' && r.source_sha256 === ' + JSON.stringify(expSha) + ' && Array.isArray(r.platforms) && r.platforms.some(p => p && p.platform === key && p.package === sub && p.binary === ' + JSON.stringify(soName) + '));',\n"
+         "    '  } catch (_) { return false; }',\n"
+         "    '}',\n"
+         "    'function _loadNative() {',\n"
+         "    '  const sub = PLAT_PKGS[key];',\n"
+         "    '  if (!sub) throw new Error(\"unsupported platform \" + key + \" (available: \" + Object.keys(PLAT_PKGS).join(\", \") + \")\");',\n"
+         "    '  const sib = path.join(__dirname, \"..\", sub, ' + JSON.stringify(soName) + ');',\n"
+         "    '  if (_inBundle(sub)) return require(sib);',\n"
+         "    '  let resolved = null; try { resolved = require.resolve(sub); } catch (_) {}',\n"
+         "    '  if (resolved) return require(resolved);',\n"
+         "    '  return require(sib);',\n"
+         "    '}',\n"
+         "    'let _impl, BACKEND;'\n"
+         "  ];\n"
+         "  if (fbm) {\n"
+         "    lines.push('if (_useFallback) { _impl = require(' + JSON.stringify(fbm) + '); BACKEND = \"js-fallback\"; } else {');\n"
+         "    lines.push('  try { _impl = _loadNative(); BACKEND = \"alien\"; } catch (_err) { _impl = require(' + JSON.stringify(fbm) + '); BACKEND = \"js-fallback\"; }');\n"
+         "    lines.push('}');\n"
+         "  } else {\n"
+         "    lines.push('if (_useFallback) { throw new Error(' + JSON.stringify(fbe + '=1 requested but no fallback-module is configured') + '); }');\n"
+         "    lines.push('_impl = _loadNative(); BACKEND = \"alien\";');\n"
+         "  }\n"
+         "  lines.push('module.exports = { ALIEN_SLICE, BACKEND, FALLBACK_ENV, ' + expNames.map(n => JSON.stringify(n) + ': _impl[' + JSON.stringify(n) + ']').join(', ') + ' };');\n"
+         "  return lines.join('\\n') + '\\n';\n"
+         "}\n"))
+
+  ;; Assembles real, pre-verified per-platform Node.js prebuild directories into a publish-ready
+  ;; multi-platform npm bundle (<pkg>-<ver>-npm-bundle/) with real optionalDependencies and SHA-256 receipt.
+  (def pack-assemble-npm ((spec sp/SliceSpec) (spec-path str) (dirs-csv str) (dist-dir str) (ver str) (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let ((fbm (sp/slicespec-fallback-module spec)))
+      (cond
+        ((not (equal (sp/slicespec-target spec) "node"))
+         (vec nil "" "--assemble-npm requires a (target node) manifest"))
+        ((not (valid-semver-p ver))
+         (vec nil "" (cat "invalid SemVer --version for --assemble-npm: " ver)))
+        ((fx= (len (s/trim dirs-csv)) 0)
+         (vec nil "" "--assemble-npm requires one or more comma-separated platform package directories"))
+        ((and (fx> (len fbm) 0) (or (s/starts-with fbm ".") (s/starts-with fbm "/")))
+         (vec nil "" (cat "--assemble-npm requires fallback-module to be a bare npm package specifier, not a local path: " fbm)))
+        (t
+         (let* ((spec-dir (sh/dirname spec-path))
+                (src-path (resolve-spec-rel spec-dir (sp/slicespec-source spec)))
+                (aex-rel (sp/slicespec-als-extra spec))
+                (aex-path (if (fx> (len aex-rel) 0) (resolve-spec-rel spec-dir aex-rel) ""))
+                (sh (bld/snapshot-sources-node node-bin src-path aex-path "" ""))
+                (exp-sha (if (at sh 0) (at sh 1) ""))
+                (nm (sp/slicespec-name spec))
+                (hmod (sp/slicespec-host-module spec))
+                (pkg-nm (npm-name-loop nm 0 (len nm) (strbuf-new (len nm))))
+                (so-name (cat "_" nm "_alien.node"))
+                (fbe (sp/slicespec-fallback-env spec))
+                (exp-fp (sp/spec-abi-fingerprint spec))
+                (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
+                (code (cat
+                        "const crypto = require('crypto'), fs = require('fs'), _mod = require('module'), path = require('path'), { pathToFileURL } = require('url');\n"
+                        "const _builtins = new Set(_mod.builtinModules);\n"
+                        "function isNodeBuiltin(s) { return typeof _mod.isBuiltin === 'function' ? _mod.isBuiltin(s) : (s.startsWith('node:') || _builtins.has(s)); }\n"
+                        (npm-atomic-publish-js)
+                        (npm-verify-node-bin-js)
+                        (npm-assembled-cjs-js)
+                        "const [dirsCsv, distRaw, sliceNm, pkgNm, ver, soName, hmod, fbm, fbe, expFp, expSha, expJson] = process.argv.slice(1);\n"
+                        "const pairs = JSON.parse(expJson);\n"
+                        "const inDirs = dirsCsv.split(',').map(x => x.trim()).filter(Boolean);\n"
+                        "if (!inDirs.length) { console.error('no input directories provided'); process.exit(1); }\n"
+                        "const distAbs = path.resolve(distRaw);\n"
+                        "try { if (fs.lstatSync(distAbs).isSymbolicLink()) { console.error('refusing symlink dist-dir: ' + distAbs); process.exit(1); } } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+                        "const outDir = path.join(distAbs, pkgNm + '-' + ver + '-npm-bundle');\n"
+                        "if (fs.existsSync(outDir)) { console.error('refusing to overwrite existing npm bundle dir: ' + outDir); process.exit(1); }\n"
+                        "const allowOs = new Set(['linux', 'darwin', 'win32']), allowCpu = new Set(['x64', 'arm64']);\n"
+                        "const seen = new Set(), plats = [];\n"
+                        "let refHasDts = null, refDtsBuf = null;\n"
+                        "for (const raw of inDirs) {\n"
+                        "  const d = path.resolve(raw);\n"
+                        "  const st = fs.lstatSync(d);\n"
+                        "  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('input is not a real directory: ' + d);\n"
+                        "  const pp = path.join(d, 'package.json'), rp = path.join(d, 'build_receipt.json'), sp = path.join(d, soName);\n"
+                        "  for (const fp of [pp, rp, sp]) {\n"
+                        "    const fst = fs.lstatSync(fp);\n"
+                        "    if (fst.isSymbolicLink() || !fst.isFile()) throw new Error('missing or non-regular file: ' + fp);\n"
+                        "  }\n"
+                        "  const pkg = JSON.parse(fs.readFileSync(pp, 'utf8'));\n"
+                        "  if (pkg.name !== pkgNm) throw new Error('package name mismatch in ' + d + ': expected ' + pkgNm + ', got ' + pkg.name);\n"
+                        "  if (pkg.version !== ver) throw new Error('package version mismatch in ' + d + ': expected ' + ver + ', got ' + pkg.version);\n"
+                        "  if (!Array.isArray(pkg.os) || pkg.os.length !== 1 || !allowOs.has(pkg.os[0])) throw new Error('invalid os in ' + pp);\n"
+                        "  if (!Array.isArray(pkg.cpu) || pkg.cpu.length !== 1 || !allowCpu.has(pkg.cpu[0])) throw new Error('invalid cpu in ' + pp);\n"
+                        "  const rcpt = JSON.parse(fs.readFileSync(rp, 'utf8'));\n"
+                        "  if (rcpt.abi_fingerprint !== expFp) throw new Error('ABI fingerprint mismatch in ' + rp);\n"
+                        "  if (!rcpt.source_sha256 || rcpt.source_sha256 !== expSha) throw new Error('source_sha256 mismatch (stale or mixed source build) in ' + rp);\n"
+                        "  const osK = pkg.os[0], cpuK = pkg.cpu[0], key = osK + '-' + cpuK;\n"
+                        "  if (seen.has(key)) throw new Error('duplicate platform input: ' + key);\n"
+                        "  seen.add(key);\n"
+                        "  const rawBin = fs.readFileSync(sp);\n"
+                        "  verifyNodeBinary(rawBin, osK, cpuK, sp);\n"
+                        "  const binSha = crypto.createHash('sha256').update(rawBin).digest('hex');\n"
+                        "  if (typeof rcpt.addon_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(rcpt.addon_sha256) || rcpt.addon_sha256 !== binSha) throw new Error('missing or mismatched addon_sha256 in ' + rp);\n"
+                        "  const dtsP = path.join(d, hmod + '.d.ts');\n"
+                        "  const hasCurDts = fs.existsSync(dtsP) && !fs.lstatSync(dtsP).isSymbolicLink() && fs.lstatSync(dtsP).isFile();\n"
+                        "  const curDtsBuf = hasCurDts ? fs.readFileSync(dtsP) : null;\n"
+                        "  if (refHasDts === null) { refHasDts = hasCurDts; refDtsBuf = curDtsBuf; } else if (refHasDts !== hasCurDts || (hasCurDts && Buffer.compare(refDtsBuf, curDtsBuf) !== 0)) throw new Error('type declaration (.d.ts) mismatch across platform inputs: ' + d);\n"
+                        "  plats.push({ os: osK, cpu: cpuK, key, subName: pkgNm + '-' + key, srcDir: d, binPath: sp, rcptPath: rp, bytes: rawBin.length, sha256: binSha });\n"
+                        "}\n"
+                        "fs.mkdirSync(distAbs, { recursive: true });\n"
+                        "const stgDir = fs.mkdtempSync(path.join(distAbs, '.am-asm-stg-'));\n"
+                        "(async () => {\n"
+                        "  try {\n"
+                        "    const pkgsRoot = path.join(stgDir, 'packages');\n"
+                        "    fs.mkdirSync(pkgsRoot, { recursive: true });\n"
+                        "    const optDeps = {};\n"
+                        "    for (const pl of plats) {\n"
+                        "      optDeps[pl.subName] = ver;\n"
+                        "      const pd = path.join(pkgsRoot, pl.subName);\n"
+                        "      fs.mkdirSync(pd, { recursive: true });\n"
+                        "      fs.copyFileSync(pl.binPath, path.join(pd, soName));\n"
+                        "      fs.copyFileSync(pl.rcptPath, path.join(pd, 'build_receipt.json'));\n"
+                        "      const spkg = { name: pl.subName, version: ver, description: 'Zero-C Alien native prebuild (' + pl.key + ')', os: [pl.os], cpu: [pl.cpu], main: './' + soName, files: [soName, 'build_receipt.json'], alienMigrate: { zeroC: true, platform: pl.key, abi_fingerprint: expFp, source_sha256: expSha } };\n"
+                        "      fs.writeFileSync(path.join(pd, 'package.json'), JSON.stringify(spkg, null, 2) + '\\n');\n"
+                        "    }\n"
+                        "    const rootDir = path.join(pkgsRoot, pkgNm);\n"
+                        "    fs.mkdirSync(rootDir, { recursive: true });\n"
+                        "    const hasDts = Boolean(refHasDts);\n"
+                        "    if (hasDts) fs.writeFileSync(path.join(rootDir, hmod + '.d.ts'), refDtsBuf);\n"
+                        "    const expNames = pairs.map(([hn]) => hn);\n"
+                        "    fs.writeFileSync(path.join(rootDir, hmod + '.cjs'), buildAssembledCjs(sliceNm, pkgNm, ver, expSha, fbm, fbe, soName, plats, expNames));\n"
+                        "    const mjsLines = [\n"
+                        "      'import { createRequire } from \"node:module\";',\n"
+                        "      'const _req = createRequire(import.meta.url);',\n"
+                        "      'const _m = _req(\"./' + hmod + '.cjs\");',\n"
+                        "      'export const ALIEN_SLICE = _m.ALIEN_SLICE;',\n"
+                        "      'export const BACKEND = _m.BACKEND;',\n"
+                        "      'export const FALLBACK_ENV = _m.FALLBACK_ENV;'\n"
+                        "    ].concat(expNames.map(n => 'const __am_' + n + ' = _m[' + JSON.stringify(n) + ']; export { __am_' + n + ' as ' + n + ' };')).concat(['export default _m;']);\n"
+                        "    fs.writeFileSync(path.join(rootDir, hmod + '.mjs'), mjsLines.join('\\n') + '\\n');\n"
+                        "    const expDot = Object.assign(hasDts ? { types: './' + hmod + '.d.ts' } : {}, { import: './' + hmod + '.mjs', require: './' + hmod + '.cjs' });\n"
+                        "    const rootFiles = [hmod + '.cjs', hmod + '.mjs'].concat(hasDts ? [hmod + '.d.ts'] : []);\n"
+                        "    if (fbm && fbm.startsWith('node:') && !isNodeBuiltin(fbm)) throw new Error('unknown node: builtin fallback-module: ' + fbm);\n"
+                        "    const fbPkg = (fbm && !isNodeBuiltin(fbm)) ? (fbm.startsWith('@') ? fbm.split('/').slice(0, 2).join('/') : fbm.split('/')[0]) : '';\n"
+                        "    const rpkg = Object.assign({ name: pkgNm, version: ver, description: 'Zero-C Alien multi-platform Node-API package (' + hmod + ')', main: './' + hmod + '.cjs', module: './' + hmod + '.mjs', exports: { '.': expDot }, files: rootFiles, optionalDependencies: optDeps, alienMigrate: { zeroC: true, format: 'npm-prebuild-bundle', abi_fingerprint: expFp, source_sha256: expSha } }, fbPkg ? { peerDependencies: { [fbPkg]: '*' }, peerDependenciesMeta: { [fbPkg]: { optional: true } } } : {}, hasDts ? { types: './' + hmod + '.d.ts' } : {});\n"
+                        "    fs.writeFileSync(path.join(rootDir, 'package.json'), JSON.stringify(rpkg, null, 2) + '\\n');\n"
+                        "    const receipt = { format: 'alien-npm-prebuild-bundle', zero_c: true, name: pkgNm, version: ver, abi_fingerprint: expFp, source_sha256: expSha, platforms: plats.map(p => ({ platform: p.key, package: p.subName, binary: soName, bytes: p.bytes, sha256: p.sha256 })) };\n"
+                        "    fs.writeFileSync(path.join(stgDir, 'assembly_receipt.json'), JSON.stringify(receipt, null, 2) + '\\n');\n"
+                        "    const hostKey = process.platform + '-' + process.arch;\n"
+                        "    if (seen.has(hostKey)) {\n"
+                        "      const stgBin = path.join(pkgsRoot, pkgNm + '-' + hostKey, soName);\n"
+                        "      const rawMod = require(stgBin);\n"
+                        "      for (const n of expNames) { if (typeof rawMod[n] !== 'function') throw new Error('staged native addon missing export: ' + n); }\n"
+                        "      const c = require(path.join(rootDir, hmod + '.cjs'));\n"
+                        "      if (c.BACKEND !== 'alien' || c.ALIEN_SLICE !== sliceNm) throw new Error('assembled CJS smoke failed');\n"
+                        "      const e = await import(pathToFileURL(path.join(rootDir, hmod + '.mjs')).href);\n"
+                        "      if (e.BACKEND !== 'alien' || e.ALIEN_SLICE !== sliceNm) throw new Error('assembled ESM smoke failed');\n"
+                        "      for (const n of expNames) {\n"
+                        "        if (typeof c[n] !== 'function' || typeof e[n] !== 'function') throw new Error('assembled bundle missing export: ' + n);\n"
+                        "      }\n"
+                        "    }\n"
+                        "    publishDir(stgDir, outDir);\n"
+                        "    console.log(JSON.stringify({ bundle_dir: outDir, format: 'alien-npm-prebuild-bundle', platforms_assembled: plats.length, optionalDependencies: optDeps }));\n"
+                        "  } catch (err) {\n"
+                        "    try { fs.rmSync(stgDir, { recursive: true, force: true }); } catch {}\n"
+                        "    console.error(err.message || err); process.exit(1);\n"
+                        "  }\n"
+                        "})();\n"))
+                (r (if (not (at sh 0))
+                     (vec 1 "" (at sh 2))
+                     (sh/exec-cmd (list node-bin "-e" code dirs-csv dist-dir nm pkg-nm ver so-name hmod fbm fbe exp-fp exp-sha exp-json) ""))))
+           (if (fx= (at r 0) 0)
+             (vec t (s/trim (at r 1)) "")
+             (vec nil "" (cat "npm bundle assembly failed: " (s/trim (at r 2))))))))))
 )

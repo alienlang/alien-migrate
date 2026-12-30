@@ -1,0 +1,319 @@
+name: Reusable Zero-C Multi-Platform Pack
+
+on:
+  workflow_call:
+    inputs:
+      spec:
+        description: "Path to migrate.sexp manifest in caller repository"
+        required: true
+        type: string
+      version:
+        description: "Release package version (PEP 440 for Python, SemVer for Node/Wasm)"
+        required: true
+        type: string
+      target:
+        description: "Slice target: python, node, or wasm"
+        required: true
+        type: string
+      alien_migrate_version:
+        description: "alien-migrate release tag to download (e.g. v0.5.0), or 'local' to build from caller repo"
+        required: false
+        default: "v0.5.0"
+        type: string
+      alien_rev:
+        description: "Pinned 40-hex commit SHA of alienlang/alien compiler toolchain"
+        required: false
+        default: "c96ef49a30ab56bc262ce3f9ee82d6c22fa49e89"
+        type: string
+      artifact_name:
+        description: "Uploaded GitHub Actions artifact name (must be unique per call in a workflow run)"
+        required: false
+        default: "alien-migrate-dist"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate inputs and select platform matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Validate target and alien_rev
+        id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          ALIEN_REV: ${{ inputs.alien_rev }}
+        run: |
+          set -euo pipefail
+          case "$ALIEN_REV" in
+            *[!0-9a-fA-F]*|"") echo "Invalid alien_rev: $ALIEN_REV" >&2; exit 1 ;;
+          esac
+          if [ "${#ALIEN_REV}" -ne 40 ]; then
+            echo "alien_rev must be a 40-hex SHA: $ALIEN_REV" >&2
+            exit 1
+          fi
+          case "$TARGET" in
+            wasm)
+              MATRIX='{"include":[{"label":"linux-x86_64","os":"ubuntu-24.04","asset":"alien-migrate-linux-x86_64.tar.gz","seed":"x64"}]}'
+              ;;
+            python|node)
+              MATRIX='{"include":[{"label":"linux-x86_64","os":"ubuntu-24.04","asset":"alien-migrate-linux-x86_64.tar.gz","seed":"x64"},{"label":"linux-aarch64","os":"ubuntu-24.04-arm","asset":"alien-migrate-linux-aarch64.tar.gz","seed":"arm"},{"label":"darwin-arm64","os":"macos-26","asset":"alien-migrate-darwin-arm64.tar.gz","seed":"mac"}]}'
+              ;;
+            *)
+              echo "Invalid target '$TARGET' (expected python, node, or wasm)" >&2
+              exit 1
+              ;;
+          esac
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  bootstrap-alien:
+    name: Bootstrap pinned Alien toolchain
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout alienlang/alien at pinned alien_rev
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ inputs.alien_rev }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Install Linux Stage-0 bootstrap C compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Build x86-64 Alien toolchain and cross-platform seeds
+        working-directory: _alien
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          NO_RENDER=1 make -j4 build/alien-render build/alien-ir-verify
+          mkdir -p ../seeds/x64
+          cp build/{alien,alien-compiler,alien-run,alien-fmt,alien-render,alien-ir-verify} ../seeds/x64/
+          if [ "$TARGET" != "wasm" ]; then
+            mkdir -p ../seeds/arm ../seeds/mac
+            build/alien --target aarch64-linux --file build/xa_compiler_all.aln --bin ../seeds/arm/alien-compiler
+            for pair in "cli:alien" "run:alien-run" "fmt:alien-fmt" "render:alien-render" "ir_verify:alien-ir-verify"; do
+              src="${pair%%:*}"
+              dst="${pair##*:}"
+              build/alien --target aarch64-linux --file "build/xa_${src}_all.aln" --bin "../seeds/arm/$dst"
+            done
+            printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > build/compiler.manifest
+            build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+              --aln-manifest build/compiler.manifest --out-obj ../seeds/mac/stage1.o
+          fi
+
+      - name: Upload Alien toolchain seeds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-alien-seeds
+          path: seeds/
+          if-no-files-found: error
+
+  pack-platform:
+    name: Pack (${{ matrix.label }})
+    needs: [prepare, bootstrap-alien]
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout alienlang/alien at pinned alien_rev
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ inputs.alien_rev }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Download Alien toolchain seeds
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-alien-seeds
+          path: _seeds
+
+      - name: Provision Alien toolchain on runner
+        env:
+          SEED: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          if [ "$SEED" = "mac" ]; then
+            cd _alien
+            make -j4 bootstrap BOOTSTRAP_OBJ=../_seeds/mac/stage1.o DARWIN_ONE_COMPILE=1
+            NO_RENDER=1 make -j4 build/alien-render build/alien-ir-verify
+          else
+            mkdir -p _alien/build
+            cp "_seeds/${SEED}"/* _alien/build/
+            chmod 755 _alien/build/*
+          fi
+
+      - name: Setup Python
+        if: inputs.target == 'python'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        if: inputs.target != 'python'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Provision alien-migrate CLI
+        env:
+          AM_VER: ${{ inputs.alien_migrate_version }}
+          AM_ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/am-extract" "$RUNNER_TEMP/am-bin"
+          if [ "$AM_VER" = "local" ]; then
+            CC=/nonexistent/cc make ALIEN_DIR="$PWD/_alien" build
+            cp build/alien-migrate "$RUNNER_TEMP/am-bin/alien-migrate"
+            chmod 755 "$RUNNER_TEMP/am-bin/alien-migrate"
+            AM_BIN="$RUNNER_TEMP/am-bin/alien-migrate"
+          else
+            BASE="https://github.com/alienlang/alien-migrate/releases/download/${AM_VER}"
+            curl -fsSL "${BASE}/${AM_ASSET}" -o "$RUNNER_TEMP/am-extract/${AM_ASSET}"
+            curl -fsSL "${BASE}/SHA256SUMS.txt" -o "$RUNNER_TEMP/am-extract/SHA256SUMS.txt"
+            (cd "$RUNNER_TEMP/am-extract" && grep "  ${AM_ASSET}\$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -))
+            tar -xzf "$RUNNER_TEMP/am-extract/${AM_ASSET}" -C "$RUNNER_TEMP/am-extract"
+            AM_BIN="$RUNNER_TEMP/am-extract/alien-migrate/bin/alien-migrate"
+            test -f "$AM_BIN" && test -x "$AM_BIN"
+          fi
+          echo "AM_BIN=$AM_BIN" >> "$GITHUB_ENV"
+
+      - name: Build, verify target match, and pack zero-C slice
+        env:
+          CC: /nonexistent/cc
+          SPEC: ${{ inputs.spec }}
+          VER: ${{ inputs.version }}
+          TARGET: ${{ inputs.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          "$AM_BIN" build --spec "$SPEC" --out "$RUNNER_TEMP/out" --alien-dir "$PWD/_alien"
+          BUILT_TARGET=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['target'])" "$RUNNER_TEMP/out/build_receipt.json")
+          if [ "$BUILT_TARGET" != "$TARGET" ]; then
+            echo "Target mismatch: workflow input target='$TARGET' but manifest built target='$BUILT_TARGET'" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/dist/${LABEL}"
+          "$AM_BIN" pack --spec "$SPEC" --out "$RUNNER_TEMP/out" --dist "$RUNNER_TEMP/dist/${LABEL}" --version "$VER"
+
+      - name: Upload per-platform dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-part-${{ matrix.label }}
+          path: ${{ runner.temp }}/dist/${{ matrix.label }}
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble release dist and SHA256SUMS
+    needs: [prepare, bootstrap-alien, pack-platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout alienlang/alien for local CLI build
+        if: inputs.target == 'node' && inputs.alien_migrate_version == 'local'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ inputs.alien_rev }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Download Alien seeds for local CLI build
+        if: inputs.target == 'node' && inputs.alien_migrate_version == 'local'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-alien-seeds
+          path: _seeds
+
+      - name: Setup Node.js
+        if: inputs.target == 'node'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Download linux-x86_64 platform part
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-part-linux-x86_64
+          path: ${{ runner.temp }}/parts/linux-x86_64
+
+      - name: Download linux-aarch64 platform part
+        if: inputs.target != 'wasm'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-part-linux-aarch64
+          path: ${{ runner.temp }}/parts/linux-aarch64
+
+      - name: Download darwin-arm64 platform part
+        if: inputs.target != 'wasm'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}-part-darwin-arm64
+          path: ${{ runner.temp }}/parts/darwin-arm64
+
+      - name: Assemble final dist bundle and verified SHA256SUMS.txt
+        env:
+          TARGET: ${{ inputs.target }}
+          SPEC: ${{ inputs.spec }}
+          VER: ${{ inputs.version }}
+          AM_VER: ${{ inputs.alien_migrate_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/final"
+          if [ "$TARGET" = "node" ]; then
+            mkdir -p "$RUNNER_TEMP/am-extract"
+            if [ "$AM_VER" = "local" ]; then
+              mkdir -p _alien/build
+              cp _seeds/x64/* _alien/build/
+              chmod 755 _alien/build/*
+              CC=/nonexistent/cc make ALIEN_DIR="$PWD/_alien" build
+              AM_BIN="$PWD/build/alien-migrate"
+            else
+              BASE="https://github.com/alienlang/alien-migrate/releases/download/${AM_VER}"
+              curl -fsSL "${BASE}/alien-migrate-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/am-extract/am.tar.gz"
+              curl -fsSL "${BASE}/SHA256SUMS.txt" -o "$RUNNER_TEMP/am-extract/SHA256SUMS.txt"
+              (cd "$RUNNER_TEMP/am-extract" && grep "  alien-migrate-linux-x86_64.tar.gz\$" SHA256SUMS.txt | sed 's/alien-migrate-linux-x86_64.tar.gz/am.tar.gz/' | sha256sum -c -)
+              tar -xzf "$RUNNER_TEMP/am-extract/am.tar.gz" -C "$RUNNER_TEMP/am-extract"
+              AM_BIN="$RUNNER_TEMP/am-extract/alien-migrate/bin/alien-migrate"
+              test -f "$AM_BIN" && test -x "$AM_BIN"
+            fi
+            DIRS=$(find "$RUNNER_TEMP/parts" -mindepth 2 -maxdepth 2 -type d | sort | paste -sd, -)
+            "$AM_BIN" pack --spec "$SPEC" --assemble-npm "$DIRS" --dist "$RUNNER_TEMP/final" --version "$VER"
+          else
+            find "$RUNNER_TEMP/parts" -mindepth 2 -maxdepth 2 -exec cp -a {} "$RUNNER_TEMP/final/" \;
+          fi
+          (cd "$RUNNER_TEMP/final" && find . -type f | sed 's|^\./||' | sort | xargs sha256sum) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" "$RUNNER_TEMP/final/SHA256SUMS.txt"
+          (cd "$RUNNER_TEMP/final" && sha256sum -c SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/final/SHA256SUMS.txt"
+
+      - name: Upload assembled dist artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/final
+          if-no-files-found: error

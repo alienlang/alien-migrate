@@ -1899,6 +1899,358 @@
                    (fx= (at sym-ok 0) 0) (s/contains (at sym-ok 1) "SYM_OK"))
               "v0.4.0 R4/R5: dotted deps/leaf.als precedes flat deps.leaf.aln and matrix publish preserves pre-existing wheel & refuses symlink destination"))))
 
+;; v0.5.0 Tracks 1-4 tests: extended i32/u32/f32/f32-slice/mut-f32-slice/mut-f64-slice ABI across Python/Node/Wasm,
+;; vec_f32_simd_pilot + Win64 COFF --export-dll, pack --assemble-npm, init --with-tests, R6 >/dev/full, and alien-pit stub.
+(def- test-v050-tracks ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v050"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         (alien-bin (sh/path-join adir "build/alien"))
+         ;; 1. Track 3: vec_f32_simd_pilot builds zero-C + parity + type/range/overlap cliffs across Python, Node, and Wasm
+         (vp-out (sh/path-join d "vp_py"))
+         (vn-out (sh/path-join d "vp_nd"))
+         (vw-out (sh/path-join d "vp_wm"))
+         (b-vp (bld/build-slice-target "examples/vec_f32_simd_pilot/migrate_py.sexp" vp-out adir py nd))
+         (b-vn (bld/build-slice-target "examples/vec_f32_simd_pilot/migrate_node.sexp" vn-out adir py nd))
+         (b-vw (bld/build-slice-target "examples/vec_f32_simd_pilot/migrate_wasm.sexp" vw-out adir py nd))
+         (vp-chk (sh/exec-cmd (list py "-c"
+                   "import array, math, sys; sys.path.insert(0, sys.argv[1]); import vec_f32_py as v\na = array.array('f', [1.0, 2.0, -3.0, 4.0, 0.5]); b = array.array('f', [1.0, 2.0, -3.0, 4.0, 0.5])\nassert abs(v.cosine_sim_f32(a, b) - 1.0) < 1e-5 and v.cosine_sim_f32(array.array('f'), array.array('f')) == 0.0\ny = array.array('f', [10.0, 20.0, 30.0, 40.0, 50.0]); assert v.saxpy_f32(2.0, a, y) == 5 and abs(y[0] - 12.0) < 1e-5 and abs(y[4] - 51.0) < 1e-5\nq = bytearray(5); assert v.quantize_u8_f32(a, q, 10.0, 20) == 5 and list(q) == [30, 40, 0, 60, 25]\nfor fn in (lambda: v.saxpy_f32(1.0, y, y), lambda: v.cosine_sim_f32(array.array('d', [1.0]), a)): \n    try: fn(); raise SystemExit(1)\n    except ValueError: pass\ntry: v.quantize_u8_f32(a, q, 1.0, 2147483648); raise SystemExit(2)\nexcept OverflowError: pass\nprint('V050_PY_OK')"
+                   vp-out) ""))
+         (vj-chk (sh/exec-cmd (list nd "-e"
+                   "for (const p of [process.argv[1] + '/vec_f32_node.js', process.argv[2] + '/vec_f32_wasm.cjs']) {\n  const v = require(p);\n  const a = new Float32Array([1, 2, -3, 4, 0.5]), b = new Float32Array([1, 2, -3, 4, 0.5]);\n  if (Math.abs(v.cosine_sim_f32(a, b) - 1.0) > 1e-5 || v.cosine_sim_f32(new Float32Array(0), new Float32Array(0)) !== 0) process.exit(1);\n  const y = new Float32Array([10, 20, 30, 40, 50]);\n  if (v.saxpy_f32(2.0, a, y) !== 5 || Math.abs(y[0] - 12) > 1e-5 || Math.abs(y[4] - 51) > 1e-5) process.exit(2);\n  const q = new Uint8Array(5);\n  if (v.quantize_u8_f32(a, q, 10.0, 20) !== 5 || q[0] !== 30 || q[2] !== 0 || q[4] !== 25) process.exit(3);\n  let ov = false; try { v.saxpy_f32(1.0, y, y); } catch (e) { ov = e instanceof RangeError; }\n  if (!ov) process.exit(4);\n  let rg = false; try { v.quantize_u8_f32(a, q, 1.0, 2147483648); } catch (e) { rg = e instanceof RangeError; }\n  if (!rg) process.exit(5);\n  let ty = false; try { v.cosine_sim_f32(new Float64Array([1]), a); } catch (e) { ty = e instanceof TypeError; }\n  if (!ty) process.exit(6);\n}\nconsole.log('V050_JS_OK');"
+                   vn-out vw-out) ""))
+         ;; 2. Track 3 extended scalar/slice ABI (i32, u32, f32, mut-f64-slice) + diff-fuzz + Win64 COFF --export-dll
+         (abid (sh/path-join d "abi_ext"))
+         (_ma (sh/mkdir-p abid))
+         (abi-als (sh/path-join abid "ext.als"))
+         (_wa (sh/write-atomic abi-als
+                (cat "(def add_i32 ((a i32) (b i32)) -> i32 (return (+ a b)))\n"
+                     "(def echo_u32 ((x u32)) -> u32 (return x))\n"
+                     "(def add_f32 ((a f32) (b f32)) -> f32 (return (f32+ a b)))\n"
+                     "(def scale_f64_mut ((xs (slice f64 mut)) (s f64)) -> i64\n"
+                     "  (let* ((n i64 (len xs)) (i i64 0))\n"
+                     "    (while (< i n) (put-f64! xs i (f64* (load-f64 xs i) s)) (set! i (+ i 1)))\n"
+                     "    (return n)))\n")
+                nil))
+         (abi-py-s (sh/path-join abid "m_py.sexp"))
+         (abi-nd-s (sh/path-join abid "m_nd.sexp"))
+         (abi-wm-s (sh/path-join abid "m_wm.sexp"))
+         (abi-exps (cat "(exports (fn \"add_i32\" (c-name \"add_i32\") (params (a i32) (b i32)) (return i32)) "
+                        "(fn \"echo_u32\" (c-name \"echo_u32\") (params (x u32)) (return u32)) "
+                        "(fn \"add_f32\" (c-name \"add_f32\") (params (a f32) (b f32)) (return f32)) "
+                        "(fn \"scale_f64_mut\" (c-name \"scale_f64_mut\") (params (xs mut-f64-slice) (s f64)) (return i64)))"))
+         (_wap (sh/write-atomic abi-py-s (cat "(migrate-slice (name \"ext_py\") (target python) (mode alien-s) (source \"ext.als\") (allow-fp-simd t) (verify-ir t) " abi-exps ")\n") nil))
+         (_wan (sh/write-atomic abi-nd-s (cat "(migrate-slice (name \"ext_nd\") (target node) (mode alien-s) (source \"ext.als\") (allow-fp-simd t) (verify-ir t) " abi-exps ")\n") nil))
+         (_waw (sh/write-atomic abi-wm-s (cat "(migrate-slice (name \"ext_wm\") (target wasm) (mode alien-s) (source \"ext.als\") (allow-fp-simd t) (verify-ir t) " abi-exps ")\n") nil))
+         (ao-py (sh/path-join abid "o_py"))
+         (ao-nd (sh/path-join abid "o_nd"))
+         (ao-wm (sh/path-join abid "o_wm"))
+         (ba-py (bld/build-slice-target abi-py-s ao-py adir py nd))
+         (ba-nd (bld/build-slice-target abi-nd-s ao-nd adir py nd))
+         (ba-wm (bld/build-slice-target abi-wm-s ao-wm adir py nd))
+         (ext-py-r (sh/exec-cmd (list py "-c"
+                     "import array, sys; sys.path.insert(0, sys.argv[1]); import ext_py as e\nassert e.add_i32(-2147483648, 0) == -2147483648 and e.echo_u32(4294967295) == 4294967295 and abs(e.add_f32(1.25, 2.5) - 3.75) < 1e-6\nxs = array.array('d', [1.5, -2.0]); assert e.scale_f64_mut(xs, 3.0) == 2 and list(xs) == [4.5, -6.0]\nfor bad in (lambda: e.echo_u32(-1), lambda: e.echo_u32(4294967296), lambda: e.add_i32(-2147483649, 0)):\n    try: bad(); raise SystemExit(1)\n    except OverflowError: pass\nprint('EXT_PY_OK')"
+                     ao-py) ""))
+         (ext-js-r (sh/exec-cmd (list nd "-e"
+                     "for (const p of [process.argv[1] + '/ext_nd.js', process.argv[2] + '/ext_wm.cjs']) {\n  const e = require(p);\n  if (e.add_i32(-2147483648, 0) !== -2147483648 || e.echo_u32(4294967295) !== 4294967295 || Math.abs(e.add_f32(1.25, 2.5) - 3.75) > 1e-6) process.exit(1);\n  const xs = new Float64Array([1.5, -2.0]);\n  if (e.scale_f64_mut(xs, 3.0) !== 2 || xs[0] !== 4.5 || xs[1] !== -6.0) process.exit(2);\n  for (const fn of [() => e.echo_u32(-1), () => e.echo_u32(4294967296), () => e.add_i32(-2147483649, 0)]) {\n    let ok = false; try { fn(); } catch (err) { ok = err instanceof RangeError; }\n    if (!ok) process.exit(3);\n  }\n}\nconsole.log('EXT_JS_OK');"
+                     ao-nd ao-wm) ""))
+         (w64-obj (sh/path-join d "vec_w64.obj"))
+         (w64-r (sh/exec-cmd (list alien-bin "--alien-s" "--target" "x86-64-pc-windows-msvc" "--allow-fp-simd" "-O2" "--export-dll" "cosine_sim_f32" "--file" "examples/vec_f32_simd_pilot/vec_f32.als" "--out-obj" w64-obj) ""))
+         (w64-exp-ok (and (fx= (at w64-r 0) 0) (sh/file-p w64-obj)
+                          (s/contains (sh/read-file-or w64-obj "") "/EXPORT:cosine_sim_f32")))
+         ;; 3. Track 2: pack --assemble-npm multi-platform bundle + negative controls
+         (nd-pdist (sh/path-join d "nd_parts"))
+         (nd-adist (sh/path-join d "nd_asm"))
+         (_mnd (sh/mkdir-p nd-pdist))
+         (p-nd1 (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/vec_f32_simd_pilot/migrate_node.sexp" "--out" vn-out "--dist" nd-pdist "--version" "0.5.0" "--node" nd) ""))
+         (p-nd1-j (s/replace-all (s/trim (at p-nd1 1)) "[OK] Packed: " ""))
+         (p-nd1-d (let ((dec (j/decode p-nd1-j))) (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-str (cdr dec) "artifact" "") "")))
+         (p-nd2-d (sh/path-join d "nd_part_other"))
+         (mk-other (sh/exec-cmd (list nd "-e"
+                     "const crypto = require('crypto'), fs = require('fs'), path = require('path'); const src = process.argv[1], dst = process.argv[2]; fs.cpSync(src, dst, { recursive: true }); const pp = path.join(dst, 'package.json'), rp = path.join(dst, 'build_receipt.json'), sp = path.join(dst, '_vec_f32_node_alien.node'); const pkg = JSON.parse(fs.readFileSync(pp, 'utf8')); const toDarwin = pkg.os[0] !== 'darwin'; pkg.os = [toDarwin ? 'darwin' : 'linux']; pkg.cpu = ['arm64']; fs.writeFileSync(pp, JSON.stringify(pkg, null, 2) + '\\n'); const hdr = Buffer.alloc(64); if (toDarwin) { hdr.writeUInt32LE(0xfeedfacf, 0); hdr.writeUInt32LE(0x0100000c, 4); hdr.writeUInt32LE(6, 12); } else { hdr[0]=0x7f; hdr[1]=0x45; hdr[2]=0x4c; hdr[3]=0x46; hdr[4]=2; hdr[5]=1; hdr.writeUInt16LE(3, 16); hdr.writeUInt16LE(183, 18); } fs.writeFileSync(sp, hdr); const rcpt = JSON.parse(fs.readFileSync(rp, 'utf8')); rcpt.addon_sha256 = crypto.createHash('sha256').update(hdr).digest('hex'); fs.writeFileSync(rp, JSON.stringify(rcpt, null, 2) + '\\n');"
+                     p-nd1-d p-nd2-d) ""))
+         (asm-ok (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/vec_f32_simd_pilot/migrate_node.sexp" "--assemble-npm" (cat p-nd1-d "," p-nd2-d) "--dist" nd-adist "--version" "0.5.0" "--node" nd) ""))
+         (asm-dup (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/vec_f32_simd_pilot/migrate_node.sexp" "--assemble-npm" (cat p-nd1-d "," p-nd1-d) "--dist" (sh/path-join d "nd_asm_dup") "--version" "0.5.0" "--node" nd) ""))
+         (asm-bad-flag (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/vec_f32_simd_pilot/migrate_node.sexp" "--out" vn-out "--assemble-npm" p-nd1-d "--dist" nd-adist "--version" "0.5.0") ""))
+         ;; 4. Track 4: init --with-tests across python, node CJS, node ESM, wasm -> build & execute generated tests!
+         (ip-d (sh/path-join d "init_py"))
+         (in-d (sh/path-join d "init_nd"))
+         (ie-d (sh/path-join d "init_esm"))
+         (iw-d (sh/path-join d "init_wm"))
+         (ri-p (sh/exec-cmd (list cli-bin "init" "--out" ip-d "--name" "tpy" "--target" "python" "--with-tests") ""))
+         (ri-n (sh/exec-cmd (list cli-bin "init" "--out" in-d "--name" "tnd" "--target" "node" "--with-tests") ""))
+         (ri-e (sh/exec-cmd (list cli-bin "init" "--out" ie-d "--name" "tesm" "--target" "node" "--esm" "true" "--with-tests") ""))
+         (ri-w (sh/exec-cmd (list cli-bin "init" "--out" iw-d "--name" "twm" "--target" "wasm" "--with-tests") ""))
+         (bi-p (bld/build-slice-target (sh/path-join ip-d "migrate.sexp") (sh/path-join ip-d "build") adir py nd))
+         (bi-n (bld/build-slice-target (sh/path-join in-d "migrate.sexp") (sh/path-join in-d "build") adir py nd))
+         (bi-e (bld/build-slice-target (sh/path-join ie-d "migrate.sexp") (sh/path-join ie-d "build") adir py nd))
+         (bi-w (bld/build-slice-target (sh/path-join iw-d "migrate.sexp") (sh/path-join iw-d "build") adir py nd))
+         (ti-p (sh/exec-cmd (list py (sh/path-join ip-d "test_tpy.py")) ""))
+         (ti-n (sh/exec-cmd (list nd "--test" (sh/path-join in-d "test_tnd.test.js")) ""))
+         (ti-e (sh/exec-cmd (list nd "--test" (sh/path-join ie-d "test_tesm.test.mjs")) ""))
+         (ti-w (sh/exec-cmd (list nd "--test" (sh/path-join iw-d "test_twm.test.mjs")) ""))
+         ;; 5. Track 4: R6 regression (pack >/dev/full reports published on stderr & exits 1) + live alien-pit stub
+         (fdist1 (sh/path-join d "full_plain"))
+         (fdist2 (sh/path-join d "full_mat"))
+         (r-fp (sh/exec-cmd (list "/bin/sh" "-c" (cat "\"" cli-bin "\" pack --spec examples/vec_f32_simd_pilot/migrate_py.sexp --out \"" vp-out "\" --dist \"" fdist1 "\" --version 0.5.0 --python \"" py "\" >&-")) ""))
+         (r-fm (sh/exec-cmd (list "/bin/sh" "-c" (cat "\"" cli-bin "\" pack --spec examples/vec_f32_simd_pilot/migrate_py.sexp --out \"" vp-out "\" --dist \"" fdist2 "\" --version 0.5.0 --matrix --alien-dir \"" adir "\" --python \"" py "\" >&-")) ""))
+         (pit-ok (sh/path-join d "fake_pit_ok.sh"))
+         (pit-fail (sh/path-join d "fake_pit_fail.sh"))
+         (_wp1 (sh/write-atomic pit-ok "#!/bin/sh\necho '{\"target\":\"vec_f32.als\",\"total\":4,\"killed\":4,\"survived\":0,\"timeout\":0,\"unviable\":0,\"score_bps\":10000,\"threshold_bps\":10000,\"mutation_score_pct\":100.0,\"meets_threshold\":true,\"survived_mutants\":[]}'\n" 493))
+         (_wp2 (sh/write-atomic pit-fail "#!/bin/sh\necho '{\"target\":\"vec_f32.als\",\"total\":4,\"killed\":3,\"survived\":1,\"timeout\":0,\"unviable\":0,\"score_bps\":7500,\"threshold_bps\":10000,\"mutation_score_pct\":75.0,\"meets_threshold\":false,\"survived_mutants\":[{\"id\":7,\"kind\":\"boundary\",\"fn\":\"cosine_sim_f32\",\"line\":12,\"orig\":\"<=\",\"repl\":\"<\"}]}'\n" 493))
+         (rm-ok (sh/exec-cmd (list cli-bin "mutate" "--target" "examples/vec_f32_simd_pilot/vec_f32.als" "--test-cmd" "true" "--min-score" "10000" "--pit-bin" pit-ok) ""))
+         (rm-fl (sh/exec-cmd (list cli-bin "mutate" "--target" "examples/vec_f32_simd_pilot/vec_f32.als" "--test-cmd" "true" "--min-score" "10000" "--pit-bin" pit-fail) "")))
+    (and (chk (and (at b-vp 0) (at b-vn 0) (at b-vw 0)
+                   (fx= (at vp-chk 0) 0) (s/contains (at vp-chk 1) "V050_PY_OK")
+                   (fx= (at vj-chk 0) 0) (s/contains (at vj-chk 1) "V050_JS_OK"))
+              "v0.5.0 Track 3: vec_f32_simd_pilot builds zero-C and passes f32/i32/u32/mut-f32-slice parity, range & overlap cliffs on Python/Node/Wasm")
+         (chk (and (at ba-py 0) (at ba-nd 0) (at ba-wm 0)
+                   (fx= (at ext-py-r 0) 0) (s/contains (at ext-py-r 1) "EXT_PY_OK")
+                   (fx= (at ext-js-r 0) 0) (s/contains (at ext-js-r 1) "EXT_JS_OK")
+                   w64-exp-ok)
+              "v0.5.0 Track 1/3: i32/u32/f32/mut-f64-slice ABI verified on Python/Node/Wasm + Win64 COFF --export-dll emits .drectve")
+         (chk (and (fx= (at p-nd1 0) 0) (fx= (at mk-other 0) 0)
+                   (fx= (at asm-ok 0) 0) (s/contains (at asm-ok 1) "\"platforms_assembled\":2")
+                   (sh/file-p (sh/path-join nd-adist "vec-f32-node-0.5.0-npm-bundle/assembly_receipt.json"))
+                   (not (fx= (at asm-dup 0) 0)) (s/contains (at asm-dup 2) "duplicate platform")
+                   (fx= (at asm-bad-flag 0) 2))
+              "v0.5.0 Track 2: pack --assemble-npm builds real optionalDependencies multi-platform bundle with smoke & negative guards")
+         (chk (and (fx= (at ri-p 0) 0) (fx= (at ri-n 0) 0) (fx= (at ri-e 0) 0) (fx= (at ri-w 0) 0)
+                   (at bi-p 0) (at bi-n 0) (at bi-e 0) (at bi-w 0)
+                   (fx= (at ti-p 0) 0) (fx= (at ti-n 0) 0) (fx= (at ti-e 0) 0) (fx= (at ti-w 0) 0))
+              "v0.5.0 Track 4: init --with-tests scaffolds & runs passing unittest and node:test suites across Python, Node CJS/ESM, and Wasm")
+         (chk (and (fx= (at r-fp 0) 1) (s/contains (at r-fp 2) "package published, but writing summary to stdout failed")
+                   (fx= (at r-fm 0) 1) (s/contains (at r-fm 2) "package published, but writing summary to stdout failed")
+                   (sh/dir-p (sh/path-join fdist2 "vec-f32-py-0.5.0-obj-matrix"))
+                   (fx= (at rm-ok 0) 0) (s/contains (at rm-ok 1) "100.00%")
+                   (fx= (at rm-fl 0) 2) (s/contains (at rm-fl 1) "cosine_sim_f32"))
+              "v0.5.0 Track 4: R6 pack >&- stderr reporting (plain + --matrix) and live alien-pit stub pass/fail gates")
+         (test-v050-r2-hardening adir py nd tmp cli-bin vp-out vn-out vw-out p-nd1-d nd-adist in-d))))
+
+;; Verifies v0.5.0 R2 hardening: extreme cosine/quantize math, .pyi buffer types, --assemble-npm integrity/rollback, and init edge cases.
+(def- test-v050-r2-hardening ((adir str) (py str) (nd str) (tmp str) (cli-bin str) (vp-out str)
+                             (vn-out str) (vw-out str) (p-nd1-d str) (nd-adist str) (in-d str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v050_r2"))
+         (_mk (sh/mkdir-p d))
+         ;; 1. Extreme cosine_sim_f32 (Inf/NaN/1e20/1e-30, len 3 vs 4) and quantize_u8_f32 (2147483904 + zp=-2^31) across Python/Node/Wasm + .pyi stub
+         (py-math (sh/exec-cmd (list py "-c"
+                    (cat "import array, math, pathlib, sys; sys.path.insert(0, sys.argv[1]); import vec_f32_py as v\n"
+                         "assert v.cosine_sim_f32(array.array('f', [math.inf, 0, 0, 0]), array.array('f', [math.inf, 0, 0, 0])) == 0.0\n"
+                         "assert v.cosine_sim_f32(array.array('f', [math.nan, 1, 0, 0]), array.array('f', [1, 1, 0, 0])) == 0.0\n"
+                         "for mag in (1e20, 1e30, 1e-30):\n"
+                         "    for ln in (3, 4):\n"
+                         "        xs = array.array('f', [mag] + [0.0]*(ln-1))\n"
+                         "        assert abs(v.cosine_sim_f32(xs, xs) - 1.0) < 1e-5, (mag, ln)\n"
+                         "for ln in (1, 4, 5):\n"
+                         "    q = bytearray(ln); assert v.quantize_u8_f32(array.array('f', [2147483904.0]*ln), q, 1.0, -2147483648) == ln and list(q) == [255]*ln\n"
+                         "assert 'array.array[float]' in pathlib.Path(sys.argv[1], 'vec_f32_py.pyi').read_text()\n"
+                         "print('R2_PY_MATH_OK')")
+                    vp-out) ""))
+         (js-math (sh/exec-cmd (list nd "-e"
+                    (cat "for (const p of [process.argv[1] + '/vec_f32_node.js', process.argv[2] + '/vec_f32_wasm.cjs']) {\n"
+                         "  const v = require(p);\n"
+                         "  if (v.cosine_sim_f32(new Float32Array([Infinity,0,0,0]), new Float32Array([Infinity,0,0,0])) !== 0) process.exit(1);\n"
+                         "  if (v.cosine_sim_f32(new Float32Array([NaN,1,0,0]), new Float32Array([1,1,0,0])) !== 0) process.exit(2);\n"
+                         "  for (const mag of [1e20, 1e30, 1e-30]) for (const ln of [3, 4]) {\n"
+                         "    const xs = new Float32Array(ln); xs[0] = mag;\n"
+                         "    if (Math.abs(v.cosine_sim_f32(xs, xs) - 1.0) > 1e-5) process.exit(3);\n"
+                         "  }\n"
+                         "  for (const ln of [1, 4, 5]) {\n"
+                         "    const xs = new Float32Array(ln).fill(2147483904), q = new Uint8Array(ln);\n"
+                         "    if (v.quantize_u8_f32(xs, q, 1.0, -2147483648) !== ln || !q.every(x => x === 255)) process.exit(4);\n"
+                         "  }\n"
+                         "}\nconsole.log('R2_JS_MATH_OK');")
+                    vn-out vw-out) ""))
+         ;; 2. --assemble-npm negative controls (relabeled ELF, text garbage, stale source_sha256, mismatched .d.ts) + rollback contract
+         (neg-r (sh/exec-cmd (list nd "-e"
+                  (cat "const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path');\n"
+                       "const [cli, src, d, asmDist] = process.argv.slice(1);\n"
+                       "const spec = 'examples/vec_f32_simd_pilot/migrate_node.sexp';\n"
+                       "function expectFail(dirs, want, tag) {\n"
+                       "  try { execFileSync(cli, ['pack', '--spec', spec, '--assemble-npm', dirs, '--dist', path.join(d, 'out_' + tag), '--version', '0.5.0', '--node', process.execPath], { stdio: 'pipe' }); throw new Error('expected fail: ' + tag); }\n"
+                       "  catch (e) { const err = String(e.stderr || e.message); if (!err.includes(want)) throw new Error(tag + ' wrong err: ' + err); }\n"
+                       "}\n"
+                       "const sp1 = path.join(d, 'relabel'); fs.cpSync(src, sp1, { recursive: true });\n"
+                       "const p1 = JSON.parse(fs.readFileSync(path.join(sp1, 'package.json'), 'utf8')); p1.os = [p1.os[0] === 'darwin' ? 'linux' : 'darwin']; p1.cpu = ['arm64']; fs.writeFileSync(path.join(sp1, 'package.json'), JSON.stringify(p1));\n"
+                       "expectFail(src + ',' + sp1, 'mismatch', 'relabel');\n"
+                       "const sp2 = path.join(d, 'garbage'); fs.cpSync(src, sp2, { recursive: true });\n"
+                       "const p2 = JSON.parse(fs.readFileSync(path.join(sp2, 'package.json'), 'utf8')); p2.os = ['win32']; p2.cpu = ['x64']; fs.writeFileSync(path.join(sp2, 'package.json'), JSON.stringify(p2)); fs.writeFileSync(path.join(sp2, '_vec_f32_node_alien.node'), 'not a real pe dll '.repeat(8));\n"
+                       "expectFail(sp2, 'PE/MZ', 'garbage');\n"
+                       "const sp3 = path.join(d, 'stale'); fs.cpSync(src, sp3, { recursive: true });\n"
+                       "const r3 = JSON.parse(fs.readFileSync(path.join(sp3, 'build_receipt.json'), 'utf8')); r3.source_sha256 = '0'.repeat(64); fs.writeFileSync(path.join(sp3, 'build_receipt.json'), JSON.stringify(r3));\n"
+                       "expectFail(sp3, 'source_sha256', 'stale');\n"
+                       "const sp4 = path.join(d, 'dts'); fs.cpSync(src, sp4, { recursive: true });\n"
+                       "const p4 = JSON.parse(fs.readFileSync(path.join(sp4, 'package.json'), 'utf8')); const toD = p4.os[0] !== 'darwin'; p4.os = [toD ? 'darwin' : 'linux']; p4.cpu = ['arm64']; fs.writeFileSync(path.join(sp4, 'package.json'), JSON.stringify(p4));\n"
+                       "const hdr = Buffer.alloc(64); if (toD) { hdr.writeUInt32LE(0xfeedfacf,0); hdr.writeUInt32LE(0x0100000c,4); hdr.writeUInt32LE(6,12); } else { hdr[0]=0x7f; hdr[1]=0x45; hdr[2]=0x4c; hdr[3]=0x46; hdr[4]=2; hdr[5]=1; hdr.writeUInt16LE(3,16); hdr.writeUInt16LE(183,18); }\n"
+                       "const r4 = JSON.parse(fs.readFileSync(path.join(sp4, 'build_receipt.json'), 'utf8')); r4.addon_sha256 = require('crypto').createHash('sha256').update(hdr).digest('hex'); fs.writeFileSync(path.join(sp4, 'build_receipt.json'), JSON.stringify(r4)); fs.writeFileSync(path.join(sp4, '_vec_f32_node_alien.node'), hdr); fs.writeFileSync(path.join(sp4, 'vec_f32_node.d.ts'), '// drifted\\n');\n"
+                       "expectFail(src + ',' + sp4, '.d.ts', 'dts');\n"
+                       "const rootCjs = path.join(asmDist, 'vec-f32-node-0.5.0-npm-bundle', 'packages', 'vec-f32-node', 'vec_f32_node.cjs');\n"
+                       "try { execFileSync(process.execPath, ['-e', 'require(process.argv[1])', rootCjs], { env: { ...process.env, ALIEN_MIGRATE_FALLBACK: '1' }, stdio: 'pipe' }); throw new Error('fallback should fail closed'); }\n"
+                       "catch (e) { if (!String(e.stderr || e.message).includes('no fallback-module is configured')) throw new Error('wrong fallback err: ' + String(e.stderr)); }\n"
+                       "console.log('R2_ASM_NEG_OK');")
+                  cli-bin p-nd1-d d nd-adist) ""))
+         ;; 3. Assembled bundle WITH bare npm fallback module: env rollback + corrupt-native fallback
+         (fb-d (sh/path-join d "fb_pkg"))
+         (_mfb (sh/mkdir-p (sh/path-join fb-d "node_modules/fake_fb_pkg")))
+         (_wfbm (sh/write-atomic (sh/path-join fb-d "node_modules/fake_fb_pkg/index.js") "exports.add_i32 = (a, b) => a + b + 100;\n" nil))
+         (_wfba (sh/write-atomic (sh/path-join fb-d "k.als") "(def add_i32 ((a i32) (b i32)) -> i32 (return (+ a b)))\n" nil))
+         (_wfbs (sh/write-atomic (sh/path-join fb-d "migrate.sexp") "(migrate-slice (name \"fb_asm\") (target node) (mode alien-s) (source \"k.als\") (fallback-module \"fake_fb_pkg\") (fallback-env \"FB_ASM_OFF\") (verify-ir t) (exports (fn \"add_i32\" (c-name \"add_i32\") (params (a i32) (b i32)) (return i32))))\n" nil))
+         (b-fb (bld/build-slice-target (sh/path-join fb-d "migrate.sexp") (sh/path-join fb-d "build") adir py nd))
+         (p-fb (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join fb-d "migrate.sexp") "--out" (sh/path-join fb-d "build") "--dist" (sh/path-join fb-d "parts") "--version" "1.0.0" "--node" nd) ""))
+         (a-fb (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join fb-d "migrate.sexp") "--assemble-npm" (sh/path-join fb-d "parts/fb-asm-1.0.0") "--dist" (sh/path-join fb-d "asm") "--version" "1.0.0" "--node" nd) ""))
+         (fb-chk (sh/exec-cmd (list nd "-e"
+                   (cat "const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path');\n"
+                        "const fbDir = process.argv[1]; const nm = path.join(fbDir, 'node_modules');\n"
+                        "const cjs = path.join(fbDir, 'asm', 'fb-asm-1.0.0-npm-bundle', 'packages', 'fb-asm', 'fb_asm.cjs');\n"
+                        "const r1 = execFileSync(process.execPath, ['-e', 'const m=require(process.argv[1]); console.log(m.BACKEND, m.add_i32(2,3));', cjs], { env: { ...process.env, NODE_PATH: nm, FB_ASM_OFF: '1' }, encoding: 'utf8' });\n"
+                        "if (r1.trim() !== 'js-fallback 105') process.exit(1);\n"
+                        "const platDir = path.join(fbDir, 'asm', 'fb-asm-1.0.0-npm-bundle', 'packages', 'fb-asm-' + process.platform + '-' + process.arch);\n"
+                        "fs.writeFileSync(path.join(platDir, '_fb_asm_alien.node'), 'corrupt');\n"
+                        "const r2 = execFileSync(process.execPath, ['-e', 'const m=require(process.argv[1]); console.log(m.BACKEND, m.add_i32(2,3));', cjs], { env: { ...process.env, NODE_PATH: nm }, encoding: 'utf8' });\n"
+                        "if (r2.trim() !== 'js-fallback 105') process.exit(2);\n"
+                        "console.log('R2_FB_OK');")
+                   fb-d) ""))
+         ;; 4. init --with-tests R2: relative ALIEN_MIGRATE_BUILD_DIR=build on CJS + dangling symlink preflight leaves no partial files
+         (rel-cjs (sh/exec-cmd (list "/bin/sh" "-c" (cat "cd \"" in-d "\" && ALIEN_MIGRATE_BUILD_DIR=build \"" nd "\" --test test_tnd.test.js")) ""))
+         (sym-d (sh/path-join d "sym_init"))
+         (_msym (sh/mkdir-p sym-d))
+         (_lns (sh/exec-cmd (list "/bin/ln" "-s" (sh/path-join sym-d "nonexistent_target") (sh/path-join sym-d "test_sym.py")) ""))
+         (r-sym (sh/exec-cmd (list cli-bin "init" "--out" sym-d "--name" "sym" "--target" "python" "--with-tests") "")))
+    (and (chk (and (fx= (at py-math 0) 0) (s/contains (at py-math 1) "R2_PY_MATH_OK")
+                   (fx= (at js-math 0) 0) (s/contains (at js-math 1) "R2_JS_MATH_OK"))
+              "v0.5.0 R2: cosine_sim_f32 Inf/NaN/1e20/1e-30 & quantize_u8_f32 saturation parity on Python/Node/Wasm + .pyi array.array")
+         (chk (and (fx= (at neg-r 0) 0) (s/contains (at neg-r 1) "R2_ASM_NEG_OK")
+                   (at b-fb 0) (fx= (at p-fb 0) 0) (fx= (at a-fb 0) 0)
+                   (fx= (at fb-chk 0) 0) (s/contains (at fb-chk 1) "R2_FB_OK"))
+              "v0.5.0 R2: pack --assemble-npm rejects spoofed/corrupt/stale/.d.ts-drift inputs and preserves rollback/fallback contract")
+         (chk (and (fx= (at rel-cjs 0) 0)
+                   (not (fx= (at r-sym 0) 0)) (s/contains (at r-sym 2) "symlink")
+                   (not (sh/exists-p (sh/path-join sym-d "migrate.sexp")))
+                   (not (sh/exists-p (sh/path-join sym-d "sym.als"))))
+              "v0.5.0 R2: init --with-tests resolves relative ALIEN_MIGRATE_BUILD_DIR and refuses dangling symlink cleanly")
+         (test-v050-r3-hardening adir py nd tmp cli-bin p-nd1-d fb-d))))
+
+;; Verifies v0.5.0 R3 hardening: mandatory addon_sha256, staged-sibling smoke isolation, raw .d.ts presence/byte compare,
+;; ALIEN_SLICE vs host-module, root dependencies for fallback-module, and stdlib-named Python init --with-tests.
+(def- test-v050-r3-hardening ((adir str) (py str) (nd str) (tmp str) (cli-bin str) (p-nd1-d str) (fb-d str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v050_r3"))
+         (_mk (sh/mkdir-p d))
+         ;; 1. Missing addon_sha256, ancestor node_modules shadowing truncated addon, missing-vs-empty .d.ts, and fallback dependencies
+         (r3-asm (sh/exec-cmd (list nd "-e"
+                   (cat "const { execFileSync } = require('child_process'), crypto = require('crypto'), fs = require('fs'), path = require('path');\n"
+                        "const [cli, src, fbDir, d] = process.argv.slice(1);\n"
+                        "const spec = 'examples/vec_f32_simd_pilot/migrate_node.sexp';\n"
+                        "function expectFail(dirs, dist, want, tag) {\n"
+                        "  try { execFileSync(cli, ['pack', '--spec', spec, '--assemble-npm', dirs, '--dist', dist, '--version', '0.5.0', '--node', process.execPath], { stdio: 'pipe' }); throw new Error('expected fail: ' + tag); }\n"
+                        "  catch (e) { const err = String(e.stderr || e.message); if (!err.includes(want)) throw new Error(tag + ' wrong err: ' + err); }\n"
+                        "}\n"
+                        "const s1 = path.join(d, 'no_sha'); fs.cpSync(src, s1, { recursive: true });\n"
+                        "const r1 = JSON.parse(fs.readFileSync(path.join(s1, 'build_receipt.json'), 'utf8')); delete r1.addon_sha256; fs.writeFileSync(path.join(s1, 'build_receipt.json'), JSON.stringify(r1));\n"
+                        "expectFail(s1, path.join(d, 'o1'), 'addon_sha256', 'missing_sha');\n"
+                        "const hostKey = process.platform + '-' + process.arch;\n"
+                        "const shad = path.join(d, 'shadow'); fs.mkdirSync(path.join(shad, 'node_modules', 'vec-f32-node-' + hostKey), { recursive: true });\n"
+                        "fs.copyFileSync(path.join(src, '_vec_f32_node_alien.node'), path.join(shad, 'node_modules', 'vec-f32-node-' + hostKey, '_vec_f32_node_alien.node'));\n"
+                        "fs.writeFileSync(path.join(shad, 'node_modules', 'vec-f32-node-' + hostKey, 'package.json'), JSON.stringify({ name: 'vec-f32-node-' + hostKey, version: '0.5.0', main: './_vec_f32_node_alien.node' }));\n"
+                        "const s2 = path.join(d, 'trunc'); fs.cpSync(src, s2, { recursive: true });\n"
+                        "const truncBuf = fs.readFileSync(path.join(src, '_vec_f32_node_alien.node')).subarray(0, 128);\n"
+                        "fs.writeFileSync(path.join(s2, '_vec_f32_node_alien.node'), truncBuf);\n"
+                        "const r2 = JSON.parse(fs.readFileSync(path.join(s2, 'build_receipt.json'), 'utf8')); r2.addon_sha256 = crypto.createHash('sha256').update(truncBuf).digest('hex'); fs.writeFileSync(path.join(s2, 'build_receipt.json'), JSON.stringify(r2));\n"
+                        "expectFail(s2, path.join(shad, 'dist'), 'npm bundle assembly failed', 'shadow_trunc');\n"
+                        "const s3a = path.join(d, 'dts_empty'), s3b = path.join(d, 'dts_miss'); fs.cpSync(src, s3a, { recursive: true }); fs.cpSync(src, s3b, { recursive: true });\n"
+                        "fs.writeFileSync(path.join(s3a, 'vec_f32_node.d.ts'), Buffer.alloc(0)); fs.unlinkSync(path.join(s3b, 'vec_f32_node.d.ts'));\n"
+                        "const p3b = JSON.parse(fs.readFileSync(path.join(s3b, 'package.json'), 'utf8')); const toD = p3b.os[0] !== 'darwin'; p3b.os = [toD ? 'darwin' : 'linux']; p3b.cpu = ['arm64']; fs.writeFileSync(path.join(s3b, 'package.json'), JSON.stringify(p3b));\n"
+                        "const hdr = Buffer.alloc(64); if (toD) { hdr.writeUInt32LE(0xfeedfacf,0); hdr.writeUInt32LE(0x0100000c,4); hdr.writeUInt32LE(6,12); } else { hdr[0]=0x7f; hdr[1]=0x45; hdr[2]=0x4c; hdr[3]=0x46; hdr[4]=2; hdr[5]=1; hdr.writeUInt16LE(3,16); hdr.writeUInt16LE(183,18); }\n"
+                        "fs.writeFileSync(path.join(s3b, '_vec_f32_node_alien.node'), hdr); const r3b = JSON.parse(fs.readFileSync(path.join(s3b, 'build_receipt.json'), 'utf8')); r3b.addon_sha256 = crypto.createHash('sha256').update(hdr).digest('hex'); fs.writeFileSync(path.join(s3b, 'build_receipt.json'), JSON.stringify(r3b));\n"
+                        "expectFail(s3a + ',' + s3b, path.join(d, 'o3'), '.d.ts', 'dts_miss_vs_empty');\n"
+                        "const fbPkg = JSON.parse(fs.readFileSync(path.join(fbDir, 'asm', 'fb-asm-1.0.0-npm-bundle', 'packages', 'fb-asm', 'package.json'), 'utf8'));\n"
+                        "if (!fbPkg.peerDependencies || fbPkg.peerDependencies.fake_fb_pkg !== '*' || !fbPkg.peerDependenciesMeta || !fbPkg.peerDependenciesMeta.fake_fb_pkg.optional) throw new Error('missing optional peerDependency');\n"
+                        "console.log('R3_ASM_OK');")
+                   cli-bin p-nd1-d fb-d d) ""))
+         ;; 2. Nested npm node_modules precedence (v2 nested beats hoisted v1 sibling) + builtin fallback emits no dependency
+         (nv-d (sh/path-join d "nest_ver"))
+         (_mnv (sh/mkdir-p nv-d))
+         (_wn1 (sh/write-atomic (sh/path-join nv-d "k.als") "(def f ((x i32)) -> i32 (return (+ x 1)))\n" nil))
+         (_wns (sh/write-atomic (sh/path-join nv-d "migrate.sexp") "(migrate-slice (name \"nv_pkg\") (target node) (mode alien-s) (source \"k.als\") (fallback-module \"os\") (verify-ir t) (exports (fn \"f\" (c-name \"f\") (params (x i32)) (return i32))))\n" nil))
+         (bn1 (bld/build-slice-target (sh/path-join nv-d "migrate.sexp") (sh/path-join nv-d "b1") adir py nd))
+         (pn1 (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join nv-d "migrate.sexp") "--out" (sh/path-join nv-d "b1") "--dist" (sh/path-join nv-d "p1") "--version" "1.0.0" "--node" nd) ""))
+         (an1 (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join nv-d "migrate.sexp") "--assemble-npm" (sh/path-join nv-d "p1/nv-pkg-1.0.0") "--dist" (sh/path-join nv-d "a1") "--version" "1.0.0" "--node" nd) ""))
+         (_wn2 (sh/write-atomic (sh/path-join nv-d "k.als") "(def f ((x i32)) -> i32 (return (+ x 100)))\n" nil))
+         (bn2 (bld/build-slice-target (sh/path-join nv-d "migrate.sexp") (sh/path-join nv-d "b2") adir py nd))
+         (pn2 (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join nv-d "migrate.sexp") "--out" (sh/path-join nv-d "b2") "--dist" (sh/path-join nv-d "p2") "--version" "2.0.0" "--node" nd) ""))
+         (an2 (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join nv-d "migrate.sexp") "--assemble-npm" (sh/path-join nv-d "p2/nv-pkg-2.0.0") "--dist" (sh/path-join nv-d "a2") "--version" "2.0.0" "--node" nd) ""))
+         (nv-chk (sh/exec-cmd (list nd "-e"
+                   (cat "const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
+                        "(async () => {\n"
+                        "  const [cli, nv] = process.argv.slice(1), hk = process.platform + '-' + process.arch, sub = 'nv-pkg-' + hk;\n"
+                        "  const p1 = path.join(nv, 'a1', 'nv-pkg-1.0.0-npm-bundle', 'packages');\n"
+                        "  const p2 = path.join(nv, 'a2', 'nv-pkg-2.0.0-npm-bundle', 'packages');\n"
+                        "  const rpkg = JSON.parse(fs.readFileSync(path.join(p2, 'nv-pkg', 'package.json'), 'utf8'));\n"
+                        "  if (rpkg.dependencies || rpkg.peerDependencies) throw new Error('builtin fallback should not emit dependency');\n"
+                        "  const tree = path.join(nv, 'nm_tree');\n"
+                        "  fs.mkdirSync(path.join(tree, 'node_modules', 'nv-pkg', 'node_modules'), { recursive: true });\n"
+                        "  fs.writeFileSync(path.join(tree, 'assembly_receipt.json'), '{}\\n');\n"
+                        "  fs.cpSync(path.join(p2, 'nv-pkg'), path.join(tree, 'node_modules', 'nv-pkg'), { recursive: true });\n"
+                        "  fs.cpSync(path.join(p2, sub), path.join(tree, 'node_modules', 'nv-pkg', 'node_modules', sub), { recursive: true });\n"
+                        "  fs.cpSync(path.join(p1, sub), path.join(tree, 'node_modules', sub), { recursive: true });\n"
+                        "  const m = require(path.join(tree, 'node_modules', 'nv-pkg'));\n"
+                        "  if (m.BACKEND !== 'alien' || m.f(1) !== 101) throw new Error('wrong nested version: ' + m.f(1));\n"
+                        "  const ws = path.join(nv, 'ws_linked');\n"
+                        "  fs.mkdirSync(path.join(ws, 'packages', 'nv-pkg', 'node_modules'), { recursive: true });\n"
+                        "  fs.mkdirSync(path.join(ws, 'node_modules'), { recursive: true });\n"
+                        "  fs.copyFileSync(path.join(nv, 'a1', 'nv-pkg-1.0.0-npm-bundle', 'assembly_receipt.json'), path.join(ws, 'assembly_receipt.json'));\n"
+                        "  fs.cpSync(path.join(p2, 'nv-pkg'), path.join(ws, 'packages', 'nv-pkg'), { recursive: true });\n"
+                        "  fs.cpSync(path.join(p2, sub), path.join(ws, 'packages', 'nv-pkg', 'node_modules', sub), { recursive: true });\n"
+                        "  fs.cpSync(path.join(p1, sub), path.join(ws, 'packages', sub), { recursive: true });\n"
+                        "  fs.symlinkSync(path.join('..', 'packages', 'nv-pkg'), path.join(ws, 'node_modules', 'nv-pkg'));\n"
+                        "  const wc = require(path.join(ws, 'node_modules', 'nv-pkg'));\n"
+                        "  const we = await import(pathToFileURL(path.join(ws, 'node_modules', 'nv-pkg', 'nv_pkg.mjs')).href);\n"
+                        "  if (wc.BACKEND !== 'alien' || wc.f(1) !== 101 || we.BACKEND !== 'alien' || we.f(1) !== 101) throw new Error('linked workspace shadowed by stale receipt: ' + wc.f(1) + ',' + we.f(1));\n"
+                        "  const unp = path.join(nv, 'unpacked_under_v1');\n"
+                        "  fs.mkdirSync(path.join(unp, 'node_modules'), { recursive: true });\n"
+                        "  fs.cpSync(path.join(p1, sub), path.join(unp, 'node_modules', sub), { recursive: true });\n"
+                        "  execFileSync(cli, ['pack', '--spec', path.join(nv, 'migrate.sexp'), '--assemble-npm', path.join(nv, 'p2', 'nv-pkg-2.0.0'), '--dist', path.join(unp, 'dist'), '--version', '2.0.0', '--node', process.execPath], { stdio: 'pipe' });\n"
+                        "  const uRoot = path.join(unp, 'dist', 'nv-pkg-2.0.0-npm-bundle', 'packages', 'nv-pkg');\n"
+                        "  const uc = require(path.join(uRoot, 'nv_pkg.cjs'));\n"
+                        "  const ue = await import(pathToFileURL(path.join(uRoot, 'nv_pkg.mjs')).href);\n"
+                        "  if (uc.BACKEND !== 'alien' || uc.f(1) !== 101 || ue.BACKEND !== 'alien' || ue.f(1) !== 101) throw new Error('unpacked bundle shadowed by ancestor v1: ' + uc.f(1) + ',' + ue.f(1));\n"
+                        "  const spRaw = fs.readFileSync(path.join(nv, 'migrate.sexp'), 'utf8');\n"
+                        "  for (const [tag, mod, wantPeer] of [['nt', 'node:test', ''], ['as', 'assert/build/assert', 'assert']]) {\n"
+                        "    const sp = path.join(nv, 'm_' + tag + '.sexp');\n"
+                        "    fs.writeFileSync(sp, spRaw.replace('\"os\"', JSON.stringify(mod)));\n"
+                        "    execFileSync(cli, ['build', '--spec', sp, '--out', path.join(nv, 'b_' + tag), '--alien-dir', process.argv[3], '--node', process.execPath], { stdio: 'pipe' });\n"
+                        "    execFileSync(cli, ['pack', '--spec', sp, '--out', path.join(nv, 'b_' + tag), '--dist', path.join(nv, 'p_' + tag), '--version', '2.0.0', '--node', process.execPath], { stdio: 'pipe' });\n"
+                        "    execFileSync(cli, ['pack', '--spec', sp, '--assemble-npm', path.join(nv, 'p_' + tag, 'nv-pkg-2.0.0'), '--dist', path.join(nv, 'a_' + tag), '--version', '2.0.0', '--node', process.execPath], { stdio: 'pipe' });\n"
+                        "    const rp = JSON.parse(fs.readFileSync(path.join(nv, 'a_' + tag, 'nv-pkg-2.0.0-npm-bundle', 'packages', 'nv-pkg', 'package.json'), 'utf8'));\n"
+                        "    if (!wantPeer) { if (rp.dependencies || rp.peerDependencies) throw new Error(mod + ' should not emit dependency'); }\n"
+                        "    else if (!rp.peerDependencies || rp.peerDependencies[wantPeer] !== '*' || !rp.peerDependenciesMeta || !rp.peerDependenciesMeta[wantPeer].optional) throw new Error(mod + ' must emit optional peer ' + wantPeer);\n"
+                        "  }\n"
+                        "  console.log('R4_NEST_OK');\n"
+                        "})().catch(e => { console.error(e); process.exit(1); });")
+                   cli-bin nv-d adir) ""))
+         ;; 3. ALIEN_SLICE uses manifest name even when host-module differs
+         (hm-d (sh/path-join d "hm_slice"))
+         (_mhm (sh/mkdir-p hm-d))
+         (_whma (sh/write-atomic (sh/path-join hm-d "k.als") "(def inc_i32 ((x i32)) -> i32 (return (+ x 1)))\n" nil))
+         (_whms (sh/write-atomic (sh/path-join hm-d "migrate.sexp") "(migrate-slice (name \"hm_orig\") (host-module \"hm_alias\") (target node) (mode alien-s) (source \"k.als\") (verify-ir t) (exports (fn \"inc_i32\" (c-name \"inc_i32\") (params (x i32)) (return i32))))\n" nil))
+         (b-hm (bld/build-slice-target (sh/path-join hm-d "migrate.sexp") (sh/path-join hm-d "build") adir py nd))
+         (p-hm (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join hm-d "migrate.sexp") "--out" (sh/path-join hm-d "build") "--dist" (sh/path-join hm-d "parts") "--version" "1.0.0" "--node" nd) ""))
+         (a-hm (sh/exec-cmd (list cli-bin "pack" "--spec" (sh/path-join hm-d "migrate.sexp") "--assemble-npm" (sh/path-join hm-d "parts/hm-orig-1.0.0") "--dist" (sh/path-join hm-d "asm") "--version" "1.0.0" "--node" nd) ""))
+         ;; 4. Python init --name unittest --with-tests does not shadow stdlib unittest AND resolves co-located build/ fallback
+         (ut-d (sh/path-join d "init_unittest"))
+         (ri-ut (sh/exec-cmd (list cli-bin "init" "--out" ut-d "--name" "unittest" "--target" "python" "--with-tests") ""))
+         (_wfb (sh/write-atomic (sh/path-join ut-d "migrate.sexp") (s/replace-all (sh/read-file-or (sh/path-join ut-d "migrate.sexp") "") "(verify-ir t)" "(fallback-module \"coloc_fb\") (verify-ir t)") nil))
+         (bi-ut (bld/build-slice-target (sh/path-join ut-d "migrate.sexp") (sh/path-join ut-d "build") adir py nd))
+         (_wcfb (sh/write-atomic (sh/path-join ut-d "build/coloc_fb.py") "def unittest_kernel(b): return sum(b)\n" nil))
+         (ti-ut (sh/exec-cmd (list py (sh/path-join ut-d "test_unittest.py")) ""))
+         (ti-ut-fb (sh/exec-cmd (list "/bin/sh" "-c" (cat "ALIEN_MIGRATE_FALLBACK=1 \"" py "\" \"" (sh/path-join ut-d "test_unittest.py") "\"")) "")))
+    (chk (and (fx= (at r3-asm 0) 0) (s/contains (at r3-asm 1) "R3_ASM_OK")
+              (at bn1 0) (fx= (at pn1 0) 0) (fx= (at an1 0) 0)
+              (at bn2 0) (fx= (at pn2 0) 0) (fx= (at an2 0) 0)
+              (fx= (at nv-chk 0) 0) (s/contains (at nv-chk 1) "R4_NEST_OK")
+              (at b-hm 0) (fx= (at p-hm 0) 0) (fx= (at a-hm 0) 0)
+              (fx= (at ri-ut 0) 0) (at bi-ut 0) (fx= (at ti-ut 0) 0) (fx= (at ti-ut-fb 0) 0))
+         "v0.5.0 R3/R4: mandatory addon_sha256, nested npm precedence, builtin fallback, raw .d.ts compare, ALIEN_SLICE, and stdlib/coloc Python init tests")))
+
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
@@ -1933,8 +2285,9 @@
          (ok23 (test-v040-all-tracks adir py nd tmp))
          (ok24 (test-v040-r2-hardening adir py nd tmp))
          (ok25 (test-v040-r3-hardening adir py nd tmp))
+         (ok26 (test-v050-tracks adir py nd tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 

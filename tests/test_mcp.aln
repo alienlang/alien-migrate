@@ -152,6 +152,9 @@
          (_wbsc (sh/write-atomic bad-sc-p "{\"label\":\"lie\",\"speedup_x\":99.0,\"baseline_median_ms\":1.0,\"alien_median_ms\":1.0}\n" nil))
          (bad-ren-p (sh/path-join tmp "should_not_exist.py"))
          (par-mark (sh/path-join tmp "parity_should_not_run"))
+         (iout-wt (sh/path-join tmp "init_wt"))
+         (pit-stub (sh/path-join tmp "fake_pit_mcp.sh"))
+         (_wpm (sh/write-atomic pit-stub "#!/bin/sh\necho '{\"target\":\"vec_f32.als\",\"total\":3,\"killed\":3,\"survived\":0,\"timeout\":0,\"unviable\":0,\"score_bps\":10000,\"threshold_bps\":10000,\"mutation_score_pct\":100.0,\"meets_threshold\":true,\"survived_mutants\":[]}'\n" 493))
          (dout (sh/path-join tmp "dist_math"))
          (sout (sh/path-join tmp "svg_out"))
          (pout (sh/path-join tmp "out_pit"))
@@ -231,7 +234,11 @@
                                          (put (put (make-map) "out" iout-scan) "scan" wscan-p)))
              (req-line 26 "tools/call" (call-params "migrate_suite_parity"
                                          (put (put (make-map) "work_dir" rdir) "cmd" (cat "touch " par-mark))))
-             "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"prompts/get\",\"params\":{\"name\":\"convert-and-optimize\",\"arguments\":[]}}\n"))
+             "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"prompts/get\",\"params\":{\"name\":\"convert-and-optimize\",\"arguments\":[]}}\n"
+             (req-line 28 "tools/call" (call-params "migrate_init"
+                                         (put (put (put (put (make-map) "out" iout-wt) "name" "mcp_wt") "target" "python") "with_tests" (j/json-bool t))))
+             (req-line 29 "tools/call" (call-params "migrate_mutate"
+                                         (put (put (put (put (make-map) "target" "examples/vec_f32_simd_pilot/vec_f32.als") "test_cmd" "true") "min_score" 10000) "pit_bin" pit-stub)))))
          (pr (sh/exec-env env (list bin "mcp") req))
          (rs (decode-lines (s/split-lines (at pr 1)) (vec)))
          (r1 (find-by-id rs 1 0 (len rs)))
@@ -261,6 +268,8 @@
          (r25 (find-by-id rs 25 0 (len rs)))
          (r26 (find-by-id rs 26 0 (len rs)))
          (r27 (find-by-id rs 27 0 (len rs)))
+         (r28 (find-by-id rs 28 0 (len rs)))
+         (r29 (find-by-id rs 29 0 (len rs)))
          (mut-ok (if has-pit
                    (and (tool-ok-contains-p r16 "\"mutation_score_pct\": 100")
                         (tool-ok-contains-p r16 "\"meets_threshold\": true")
@@ -268,7 +277,7 @@
                    (and (tool-err-p r16) (s/contains (j/encode r16) "alien-pit binary not found"))))
          (ok (and
                (chk (fx= (at pr 0) 0) "mcp server: exits 0 cleanly on EOF")
-               (chk (fx= (len rs) 30) (cat "mcp framing: 30 responses (notification emitted none), got " (str (len rs))))
+               (chk (fx= (len rs) 32) (cat "mcp framing: 32 responses (notification emitted none), got " (str (len rs))))
                (chk (and (mapp r1) (equal (j/jget-str (j/jget-map (j/jget-map r1 "result" (make-map)) "serverInfo" (make-map)) "name" "") "alien-migrate"))
                     "mcp initialize: returns serverInfo alien-migrate")
                (chk (and (mapp r2) (has r2 "result")) "mcp ping: returns empty result")
@@ -315,7 +324,11 @@
                (chk (and (tool-err-p r26) (not (sh/exists-p par-mark)))
                     "mcp R3: migrate_suite_parity requires fallback_env and refuses dispatch without it")
                (chk (and (mapp r27) (fx= (j/jget-int (j/jget-map r27 "error" (make-map)) "code" 0) -32602))
-                    "mcp R3: prompts/get rejects non-object arguments with -32602")))
+                    "mcp R3: prompts/get rejects non-object arguments with -32602")
+               (chk (and (tool-ok-contains-p r28 "test_mcp_wt.py") (sh/file-p (sh/path-join iout-wt "test_mcp_wt.py")))
+                    "mcp v0.5.0: migrate_init with_tests scaffolds runnable parity test file")
+               (chk (and (tool-ok-contains-p r29 "\"mutation_score_pct\": 100") (tool-ok-contains-p r29 "\"meets_threshold\": true"))
+                    "mcp v0.5.0: migrate_mutate passes live pit_bin stub gate")))
          (_rm (sh/rm-rf tmp)))
     (if ok
       (progn (write-stdout "\n[OK] ALL alien-migrate MCP tests passed.\n") 0)

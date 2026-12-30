@@ -39,18 +39,19 @@
       (cat (sub s0 0 61) "...")
       s0))
 
-  ;; True when any parameter in ps has type f64.
+  ;; True when any parameter in ps has type f32 or f64.
   (def- params-use-fp-p ((ps (list sp/ParamSpec))) -> bool
     (cond
       ((null ps) nil)
-      ((equal (sp/paramspec-ty (car ps)) "f64") t)
+      ((or (equal (sp/paramspec-ty (car ps)) "f64") (equal (sp/paramspec-ty (car ps)) "f32")) t)
       (t (params-use-fp-p (cdr ps)))))
 
-  ;; True when any export in fs passes or returns scalar f64.
+  ;; True when any export in fs passes or returns scalar f32 or f64.
   (def- exports-use-fp-p ((fs (list sp/FnSpec))) -> bool
     (cond
       ((null fs) nil)
       ((or (equal (sp/fnspec-ret (car fs)) "f64")
+           (equal (sp/fnspec-ret (car fs)) "f32")
            (params-use-fp-p (sp/fnspec-params (car fs)))) t)
       (t (exports-use-fp-p (cdr fs)))))
 
@@ -62,6 +63,7 @@
   ;; True when parameter type ty acquires a TypedArray/Buffer backing pointer.
   (def- buf-param-p ((ty str)) -> bool
     (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f32-slice") (equal ty "mut-f32-slice")
         (equal ty "f64-slice") (equal ty "mut-f64-slice")
         (equal ty "i64-slice") (equal ty "mut-i64-slice")))
 
@@ -71,6 +73,9 @@
       (cond
         ((or (equal ty "i64") (equal ty "int")) (cat "(p" si " i64)"))
         ((equal ty "u64") (cat "(p" si " u64)"))
+        ((equal ty "i32") (cat "(p" si " i32)"))
+        ((equal ty "u32") (cat "(p" si " u32)"))
+        ((equal ty "f32") (cat "(p" si " f32)"))
         ((equal ty "f64") (cat "(p" si " f64)"))
         ((equal ty "bool") (if (equal mode "alien-lib") (cat "(p" si " u8)") (cat "(p" si " i64)")))
         ((or (equal ty "str") (buf-param-p ty)) (cat "(p" si " i64) (l" si " i64)"))
@@ -88,6 +93,9 @@
     (cond
       ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")) "i64")
       ((equal ret "u64") "u64")
+      ((equal ret "i32") "i32")
+      ((equal ret "u32") "u32")
+      ((equal ret "f32") "f32")
       ((equal ret "f64") "f64")
       ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
       ((equal ret "void") "void")
@@ -154,12 +162,16 @@
              (sj (str j))
              (msg (cond
                     ((or (equal ty "i64") (equal ty "int")) (cat "expected integer number or bigint for '" pnm "'"))
+                    ((equal ty "i32") (cat "expected signed 32-bit integer for '" pnm "'"))
+                    ((equal ty "u32") (cat "expected unsigned 32-bit integer for '" pnm "'"))
                     ((equal ty "u64") (cat "expected unsigned bigint or non-negative integer for '" pnm "'"))
-                    ((equal ty "f64") (cat "expected number for '" pnm "'"))
+                    ((or (equal ty "f32") (equal ty "f64")) (cat "expected number for '" pnm "'"))
                     ((equal ty "bool") (cat "expected boolean for '" pnm "'"))
                     ((equal ty "str") (cat "expected string for '" pnm "'"))
                     ((or (equal ty "bytes") (equal ty "mut-bytes"))
                      (cat "expected Buffer or Uint8Array/Int8Array for '" pnm "'"))
+                    ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
+                     (cat "expected aligned Float32Array for '" pnm "'"))
                     ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
                      (cat "expected aligned Float64Array for '" pnm "'"))
                     ((or (equal ty "i64-slice") (equal ty "mut-i64-slice"))
@@ -315,6 +327,17 @@
       "                (if (or (= t0 0) (= t0 1))\n"
       "                  (progn (ptr-put-i64! out2 0 (ptr-load-i64 dp 0)) (ptr-put-i64! out2 1 (ptr-load-i64 lp 0)) (return 1)))))))))\n"
       "    (return (call-leaf am-throw env 1 msg))))\n\n"
+      "(def- am-get-ta4-arg ((env i64) (val i64) (want-ty i32) (out2 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed fl (array u8 1) :align 1\n"
+      "    (if (and (= (np_is_ta env val fl) 0) (!= (ptr-load-u8 fl 0) 0))\n"
+      "      (alloca-fixed ty (array i32 1) :align 4\n"
+      "        (alloca-fixed lp (array i64 1) :align 8\n"
+      "          (alloca-fixed dp (array i64 1) :align 8\n"
+      "            (if (= (np_ta_info env val ty lp dp 0 0) 0)\n"
+      "              (let ((t0 i32 (ptr-load-i32 ty 0)) (d0 i64 (ptr-load-i64 dp 0)) (l0 i64 (ptr-load-i64 lp 0)))\n"
+      "                (if (and (= t0 want-ty) (or (= l0 0) (= (bit-and d0 3) 0)))\n"
+      "                  (progn (ptr-put-i64! out2 0 d0) (ptr-put-i64! out2 1 l0) (return 1)))))))))\n"
+      "    (return (call-leaf am-throw env 1 msg))))\n\n"
       "(def- am-get-ta8-arg ((env i64) (val i64) (want-ty i32) (out2 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
       "  (alloca-fixed fl (array u8 1) :align 1\n"
       "    (if (and (= (np_is_ta env val fl) 0) (!= (ptr-load-u8 fl 0) 0))\n"
@@ -349,16 +372,26 @@
                     (cat "(am_kfn_" si ")")))
            (rty (cond
                   ((equal ret "f64") "f64")
+                  ((equal ret "f32") "f32")
                   ((equal ret "u64") "u64")
                   ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
                   (t "i64")))
-           (rinit (if (equal ret "f64") "0.0" "0"))
+           (rinit (cond
+                    ((equal ret "f64") "0.0")
+                    ((equal ret "f32") "(f64->f32 0.0)")
+                    (t "0")))
            (do-call (if (equal ret "void") kcall (cat "(set! am_res " kcall ")")))
            (box-stmt (cond
                        ((or (equal ret "i64") (equal ret "int"))
                         "(call-leaf am-mk-i64 env am_res am_outp)")
+                       ((equal ret "i32")
+                        "(np_mk_i64 env (sar (shl am_res 32) 32) am_outp)")
+                       ((equal ret "u32")
+                        "(np_mk_i64 env (bit-and am_res 4294967295) am_outp)")
                        ((equal ret "u64")
                         "(np_mk_bu64 env am_res am_outp)")
+                       ((equal ret "f32")
+                        "(np_mk_f64 env (f32->f64 am_res) am_outp)")
                        ((equal ret "f64")
                         "(np_mk_f64 env am_res am_outp)")
                        ((equal ret "bool")
@@ -403,6 +436,26 @@
            (cat "(alloca-fixed vb_" si " (array u64 1) :align 8\n"
                 "  (if (!= (call-leaf am-get-u64-arg env a_" si " vb_" si " " emsg ") 0)\n"
                 "    (let ((v_" si " u64 (ptr-load-u64 vb_" si " 0))) " rest ")))"))
+          ((equal ty "i32")
+           (cat "(alloca-fixed vb_" si " (array i64 1) :align 8\n"
+                "  (if (!= (call-leaf am-get-i64-arg env a_" si " vb_" si " " emsg ") 0)\n"
+                "    (let ((v_" si " i64 (ptr-load-i64 vb_" si " 0)))\n"
+                "      (if (or (< v_" si " -2147483648) (> v_" si " 2147483647))\n"
+                "        (call-leaf am-throw env 2 " emsg ")\n"
+                "        " rest "))))"))
+          ((equal ty "u32")
+           (cat "(alloca-fixed vb_" si " (array i64 1) :align 8\n"
+                "  (if (!= (call-leaf am-get-i64-arg env a_" si " vb_" si " " emsg ") 0)\n"
+                "    (let ((v_" si " i64 (ptr-load-i64 vb_" si " 0)))\n"
+                "      (if (or (< v_" si " 0) (> v_" si " 4294967295))\n"
+                "        (call-leaf am-throw env 2 " emsg ")\n"
+                "        " rest "))))"))
+          ((equal ty "f32")
+           (cat "(alloca-fixed ty_" si " (array i32 1) :align 4\n"
+                "  (alloca-fixed vb_" si " (array u64 1) :align 8\n"
+                "    (if (and (= (np_typeof env a_" si " ty_" si ") 0) (= (ptr-load-i32 ty_" si " 0) 3) (= (np_get_f64_bits env a_" si " vb_" si ") 0))\n"
+                "      (let ((v_" si " f32 (f64->f32 (bits->f64 (ptr-load-u64 vb_" si " 0))))) " rest ")\n"
+                "      (call-leaf am-throw env 1 " emsg "))))"))
           ((equal ty "f64")
            (cat "(alloca-fixed ty_" si " (array i32 1) :align 4\n"
                 "  (alloca-fixed vb_" si " (array u64 1) :align 8\n"
@@ -437,6 +490,13 @@
                 "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0))\n"
                 "           (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_empty_ptr 0))))\n"
                 "      " rest ")))"))
+          ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
+           (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
+                "  (if (!= (call-leaf am-get-ta4-arg env a_" si " 7 bi_" si " " emsg ") 0)\n"
+                "    (let* ((l_" si " i64 (ptr-load-i64 bi_" si " 1))\n"
+                "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0))\n"
+                "           (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_empty_ptr 0))))\n"
+                "      " rest ")))"))
           ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")
                (equal ty "i64-slice") (equal ty "mut-i64-slice"))
            (let ((want-ty (if (or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "8" "9")))
@@ -457,13 +517,15 @@
 
   ;; True when buffer type ty is mutable.
   (def- mut-buf-param-p ((ty str)) -> bool
-    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+    (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
+        (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
 
   ;; Byte-length expression for buffer param idx of type ty.
   (def- buf-blen-expr ((idx i64) (ty str)) -> str
-    (if (or (equal ty "bytes") (equal ty "mut-bytes"))
-      (cat "l_" (str idx))
-      (cat "(* l_" (str idx) " 8)")))
+    (cond
+      ((or (equal ty "bytes") (equal ty "mut-bytes")) (cat "l_" (str idx)))
+      ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) (cat "(* l_" (str idx) " 4)"))
+      (t (cat "(* l_" (str idx) " 8)"))))
 
   ;; Collects buffer (idx . ty) pairs from ps.
   (def- collect-buf-params ((ps (list sp/ParamSpec)) (idx i64) (acc (list any))) -> (list any)

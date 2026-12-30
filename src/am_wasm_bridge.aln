@@ -20,11 +20,13 @@
 
   (def- slice-ty-p ((ty str)) -> bool
     (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f32-slice") (equal ty "mut-f32-slice")
         (equal ty "f64-slice") (equal ty "mut-f64-slice")
         (equal ty "i64-slice") (equal ty "mut-i64-slice")))
 
   (def- mut-slice-ty-p ((ty str)) -> bool
-    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+    (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
+        (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
 
   (def- count-slices ((ps (list sp/ParamSpec)) (n i64) (has-mut bool)) -> (vec any)
     (if (null ps)
@@ -54,12 +56,20 @@
          (cons (cat "    const " pn " = __am_toI64(" an ", \"" nm "\");\n") acc))
         ((equal ty "u64")
          (cons (cat "    const " pn " = __am_toU64(" an ", \"" nm "\");\n") acc))
+        ((equal ty "i32")
+         (cons (cat "    const " pn " = __am_toI32(" an ", \"" nm "\");\n") acc))
+        ((equal ty "u32")
+         (cons (cat "    const " pn " = __am_toU32(" an ", \"" nm "\");\n") acc))
+        ((equal ty "f32")
+         (cons (cat "    const " pn " = __am_toF32(" an ", \"" nm "\");\n") acc))
         ((equal ty "f64")
          (cons (cat "    const " pn " = __am_toF64(" an ", \"" nm "\");\n") acc))
         ((equal ty "bool")
          (cons (cat "    const " pn " = " an " ? 1n : 0n;\n") acc))
         ((or (equal ty "bytes") (equal ty "mut-bytes"))
          (cons (cat "    const " pn " = __am_pushBytes(" an ", \"" nm "\");\n") acc))
+        ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
+         (cons (cat "    const " pn " = __am_pushF32(" an ", \"" nm "\");\n") acc))
         ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
          (cons (cat "    const " pn " = __am_pushF64(" an ", \"" nm "\");\n") acc))
         ((or (equal ty "i64-slice") (equal ty "mut-i64-slice"))
@@ -93,6 +103,9 @@
           ((equal ty "mut-bytes")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
              (cons (cat "    new Uint8Array(" an ".buffer, " an ".byteOffset, " an ".byteLength).set(new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+          ((equal ty "mut-f32-slice")
+           (emit-mut-writebacks (cdr ps) (fx+ idx 1)
+             (cons (cat "    " an ".set(new Float32Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-f64-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
              (cons (cat "    " an ".set(new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
@@ -104,7 +117,9 @@
   (def- emit-ret-expr ((ty str)) -> str
     (cond
       ((equal ty "void") "    return undefined;\n")
-      ((equal ty "f64") "    return __am_res;\n")
+      ((or (equal ty "f32") (equal ty "f64")) "    return __am_res;\n")
+      ((equal ty "i32") "    return (__am_res | 0);\n")
+      ((equal ty "u32") "    return (__am_res >>> 0);\n")
       ((equal ty "bool") "    return __am_res !== 0n;\n")
       ((equal ty "u64") "    return BigInt.asUintN(64, __am_res);\n")
       (t "    return __am_fromI64(__am_res);\n")))
@@ -181,6 +196,32 @@
         "  }\n"
         "  throw new TypeError(name + \" must be a non-negative integer or bigint\");\n"
         "}\n"
+        "function __am_toI32(v, name) {\n"
+        "  if (typeof v === \"bigint\") {\n"
+        "    if (v < -2147483648n || v > 2147483647n) throw new RangeError(name + \" out of i32 range\");\n"
+        "    return Number(v) | 0;\n"
+        "  }\n"
+        "  if (typeof v === \"number\") {\n"
+        "    if (!Number.isSafeInteger(v) || v < -2147483648 || v > 2147483647) throw new RangeError(name + \" out of i32 range\");\n"
+        "    return v | 0;\n"
+        "  }\n"
+        "  throw new TypeError(name + \" must be a signed 32-bit integer\");\n"
+        "}\n"
+        "function __am_toU32(v, name) {\n"
+        "  if (typeof v === \"bigint\") {\n"
+        "    if (v < 0n || v > 4294967295n) throw new RangeError(name + \" out of u32 range\");\n"
+        "    return Number(v) | 0;\n"
+        "  }\n"
+        "  if (typeof v === \"number\") {\n"
+        "    if (!Number.isSafeInteger(v) || v < 0 || v > 4294967295) throw new RangeError(name + \" out of u32 range\");\n"
+        "    return v | 0;\n"
+        "  }\n"
+        "  throw new TypeError(name + \" must be an unsigned 32-bit integer\");\n"
+        "}\n"
+        "function __am_toF32(v, name) {\n"
+        "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
+        "  return Math.fround(v);\n"
+        "}\n"
         "function __am_toF64(v, name) {\n"
         "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
         "  return v;\n"
@@ -192,6 +233,9 @@
         "  if (!ArrayBuffer.isView(v)) return false;\n"
         "  const tag = __am_toTag.call(v);\n"
         "  return tag === \"[object Uint8Array]\" || tag === \"[object Int8Array]\";\n"
+        "}\n"
+        "function __am_isF32View(v) {\n"
+        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float32Array]\";\n"
         "}\n"
         "function __am_isF64View(v) {\n"
         "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float64Array]\";\n"
@@ -240,6 +284,12 @@
         "    const ptr = __am_alloc(src.byteLength, 16);\n"
         "    new Uint8Array(__am_mem.buffer, ptr, src.byteLength).set(src);\n"
         "    return { ptr, len: src.byteLength };\n"
+        "  }\n"
+        "  function __am_pushF32(v, name) {\n"
+        "    if (!__am_isF32View(v)) throw new TypeError(name + \" must be Float32Array\");\n"
+        "    const ptr = __am_alloc(v.byteLength, 16);\n"
+        "    new Float32Array(__am_mem.buffer, ptr, v.length).set(v);\n"
+        "    return { ptr, len: v.length };\n"
         "  }\n"
         "  function __am_pushF64(v, name) {\n"
         "    if (!__am_isF64View(v)) throw new TypeError(name + \" must be Float64Array\");\n"
@@ -364,10 +414,11 @@
     (cond
       ((or (equal ty "i64") (equal ty "int")) "number | bigint")
       ((equal ty "u64") "bigint | number")
-      ((equal ty "f64") "number")
+      ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "bool") "boolean")
       ((equal ty "str") "string")
       ((or (equal ty "bytes") (equal ty "mut-bytes")) "Uint8Array | Int8Array")
+      ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) "Float32Array")
       ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "Float64Array")
       ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "BigInt64Array")
       (t "unknown")))
@@ -375,7 +426,7 @@
   (def- ts-ret-type ((ty str)) -> str
     (cond
       ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "number | bigint")
-      ((equal ty "f64") "number")
+      ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "u64") "bigint")
       ((equal ty "bool") "boolean")
       ((equal ty "void") "void")

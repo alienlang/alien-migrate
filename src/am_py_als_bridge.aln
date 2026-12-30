@@ -45,18 +45,19 @@
       (cat "(static-data " nm " (array u8 " (str n) ") ("
            (bytes-dec-loop txt 0 (len txt) (strbuf-new (fx* n 4))) ") :ro)\n")))
 
-  ;; True when any parameter in ps has type f64.
+  ;; True when any parameter in ps has type f32 or f64.
   (def- params-use-fp-p ((ps (list sp/ParamSpec))) -> bool
     (cond
       ((null ps) nil)
-      ((equal (sp/paramspec-ty (car ps)) "f64") t)
+      ((or (equal (sp/paramspec-ty (car ps)) "f64") (equal (sp/paramspec-ty (car ps)) "f32")) t)
       (t (params-use-fp-p (cdr ps)))))
 
-  ;; True when any export in fs passes or returns scalar f64.
+  ;; True when any export in fs passes or returns scalar f32 or f64.
   (def- exports-use-fp-p ((fs (list sp/FnSpec))) -> bool
     (cond
       ((null fs) nil)
       ((or (equal (sp/fnspec-ret (car fs)) "f64")
+           (equal (sp/fnspec-ret (car fs)) "f32")
            (params-use-fp-p (sp/fnspec-params (car fs)))) t)
       (t (exports-use-fp-p (cdr fs)))))
 
@@ -68,6 +69,7 @@
   ;; True when parameter type ty acquires a CPython Py_buffer view.
   (def- buf-param-p ((ty str)) -> bool
     (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f32-slice") (equal ty "mut-f32-slice")
         (equal ty "f64-slice") (equal ty "mut-f64-slice")
         (equal ty "i64-slice") (equal ty "mut-i64-slice")))
 
@@ -77,6 +79,9 @@
       (cond
         ((or (equal ty "i64") (equal ty "int")) (cat "(p" si " i64)"))
         ((equal ty "u64") (cat "(p" si " u64)"))
+        ((equal ty "i32") (cat "(p" si " i32)"))
+        ((equal ty "u32") (cat "(p" si " u32)"))
+        ((equal ty "f32") (cat "(p" si " f32)"))
         ((equal ty "f64") (cat "(p" si " f64)"))
         ((equal ty "bool") (if (equal mode "alien-lib") (cat "(p" si " u8)") (cat "(p" si " i64)")))
         ((or (equal ty "str") (buf-param-p ty))
@@ -95,6 +100,9 @@
     (cond
       ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")) "i64")
       ((equal ret "u64") "u64")
+      ((equal ret "i32") "i32")
+      ((equal ret "u32") "u32")
+      ((equal ret "f32") "f32")
       ((equal ret "f64") "f64")
       ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
       ((equal ret "void") "void")
@@ -177,6 +185,9 @@
                  ((or (equal ty "bytes") (equal ty "mut-bytes"))
                   (cons (cat "(const-cstr am_eb_" si "_" sj
                              " \"expected 1D C-contiguous byte buffer (B/b/c) for '" pnm "'\")\n") acc))
+                 ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
+                  (cons (cat "(const-cstr am_eb_" si "_" sj
+                             " \"expected aligned 1D C-contiguous native float32 buffer for '" pnm "'\")\n") acc))
                  ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
                   (cons (cat "(const-cstr am_eb_" si "_" sj
                              " \"expected aligned 1D C-contiguous native float64 buffer for '" pnm "'\")\n") acc))
@@ -235,6 +246,8 @@
   (def- emit-helpers () -> str
     (cat
       "(const-cstr am_e_fixnum \"i64 parameter exceeds 61-bit Alien fixnum range\")\n"
+      "(const-cstr am_e_i32 \"i32 parameter out of signed 32-bit range\")\n"
+      "(const-cstr am_e_u32 \"u32 parameter out of unsigned 32-bit range\")\n"
       "(const-cstr am_e_overlap \"mutable buffer parameters must not overlap\")\n"
       "(const-cstr am_e_init \"alien_lib_init failed\")\n\n"
       "(def- am-set-exc ((sym-addr i64) (msg (slice u8))) -> i64\n"
@@ -317,6 +330,17 @@
       "        (if (and (not (= c 66)) (not (= c 98)) (not (= c 99)))\n"
       "          (return (call-leaf am-set-exc (extern-addr am_exc_value) msg)))))\n"
       "    (return 1)))\n\n"
+      "(def- am-chk-f32 ((v (ptr PyBuffer) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (let* ((cg i32 (py_buf_contig v 67))\n"
+      "         (nd i32 (field-get PyBuffer ndim v))\n"
+      "         (iz i64 (field-get PyBuffer itemsize v))\n"
+      "         (ln i64 (field-get PyBuffer len v))\n"
+      "         (bp i64 (field-get PyBuffer buf v))\n"
+      "         (c i64 (call-leaf am-fmt-code (field-get PyBuffer format v))))\n"
+      "    (if (or (= cg 0) (not (= nd 1)) (not (= iz 4)) (not (= (bit-and ln 3) 0))\n"
+      "            (not (= c 102)) (and (> ln 0) (not (= (bit-and bp 3) 0))))\n"
+      "      (return (call-leaf am-set-exc (extern-addr am_exc_value) msg)))\n"
+      "    (return 1)))\n\n"
       "(def- am-chk-f64 ((v (ptr PyBuffer) :borrowed) (msg (slice u8))) -> i64\n"
       "  (let* ((cg i32 (py_buf_contig v 67))\n"
       "         (nd i32 (field-get PyBuffer ndim v))\n"
@@ -381,11 +405,13 @@
            (use-gil (and gil (not (equal imm "nil"))))
            (rty (cond
                   ((equal ret "f64") "f64")
+                  ((equal ret "f32") "f32")
                   ((equal ret "u64") "u64")
                   ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
                   (t "i64")))
            (rinit (cond
                     ((equal ret "f64") "0.0")
+                    ((equal ret "f32") "(f64->f32 0.0)")
                     (t "0")))
            (do-call (if (equal ret "void")
                       kcall
@@ -399,8 +425,14 @@
            (box-stmt (cond
                        ((or (equal ret "i64") (equal ret "int"))
                         "(set! am_out (py_long_from_ll am_res))")
+                       ((equal ret "i32")
+                        "(set! am_out (py_long_from_ll (sar (shl am_res 32) 32)))")
+                       ((equal ret "u32")
+                        "(set! am_out (py_long_from_ll (bit-and am_res 4294967295)))")
                        ((equal ret "u64")
                         "(set! am_out (py_long_from_ull am_res))")
+                       ((equal ret "f32")
+                        "(set! am_out (py_float_from_d (f32->f64 am_res)))")
                        ((equal ret "f64")
                         "(set! am_out (py_float_from_d am_res))")
                        ((equal ret "bool")
@@ -446,6 +478,22 @@
            (cat "(let ((v_" si " u64 (py_long_as_ull a_" si ")))\n"
                 "  (if (= (py_err_occ) 0)\n"
                 "    " rest "))"))
+          ((equal ty "i32")
+           (cat "(let ((v_" si " i64 (py_long_as_ll a_" si ")))\n"
+                "  (if (not (and (= v_" si " -1) (!= (py_err_occ) 0)))\n"
+                "    (if (or (< v_" si " -2147483648) (> v_" si " 2147483647))\n"
+                "      (call-leaf am-set-exc (extern-addr am_exc_overflow) am_e_i32)\n"
+                "      " rest ")))"))
+          ((equal ty "u32")
+           (cat "(let ((v_" si " i64 (py_long_as_ll a_" si ")))\n"
+                "  (if (not (and (= v_" si " -1) (!= (py_err_occ) 0)))\n"
+                "    (if (or (< v_" si " 0) (> v_" si " 4294967295))\n"
+                "      (call-leaf am-set-exc (extern-addr am_exc_overflow) am_e_u32)\n"
+                "      " rest ")))"))
+          ((equal ty "f32")
+           (cat "(let ((vf_" si " f64 (py_float_as_d a_" si ")))\n"
+                "  (if (= (py_err_occ) 0)\n"
+                "    (let ((v_" si " f32 (f64->f32 vf_" si "))) " rest ")))"))
           ((equal ty "f64")
            (cat "(let ((v_" si " f64 (py_float_as_d a_" si ")))\n"
                 "  (if (= (py_err_occ) 0)\n"
@@ -464,15 +512,21 @@
                 "               (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_ptrs 24))))\n"
                 "          " rest ")))))"))
           ((buf-param-p ty)
-           (let* ((mut-p (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+           (let* ((mut-p (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
+                             (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
                   (flags (if mut-p "29" "28"))
                   (chk-fn (cond
                             ((or (equal ty "bytes") (equal ty "mut-bytes")) "am-chk-bytes")
+                            ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) "am-chk-f32")
                             ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "am-chk-f64")
                             (t "am-chk-i64")))
-                  (div-len (if (or (equal ty "bytes") (equal ty "mut-bytes"))
-                             (cat "(field-get PyBuffer len vb_" si ")")
-                             (cat "(shr (field-get PyBuffer len vb_" si ") 3)"))))
+                  (div-len (cond
+                             ((or (equal ty "bytes") (equal ty "mut-bytes"))
+                              (cat "(field-get PyBuffer len vb_" si ")"))
+                             ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
+                              (cat "(shr (field-get PyBuffer len vb_" si ") 2)"))
+                             (t
+                              (cat "(shr (field-get PyBuffer len vb_" si ") 3)")))))
              (cat "(alloca-fixed vb_" si " PyBuffer :align 8\n"
                   "  (if (= (py_get_buf a_" si " vb_" si " " flags ") 0)\n"
                   "    (progn\n"
@@ -493,13 +547,15 @@
 
   ;; True when buffer type ty is mutable.
   (def- mut-buf-param-p ((ty str)) -> bool
-    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+    (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
+        (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
 
   ;; Byte-length expression for buffer param idx of type ty.
   (def- buf-blen-expr ((idx i64) (ty str)) -> str
-    (if (or (equal ty "bytes") (equal ty "mut-bytes"))
-      (cat "l_" (str idx))
-      (cat "(* l_" (str idx) " 8)")))
+    (cond
+      ((or (equal ty "bytes") (equal ty "mut-bytes")) (cat "l_" (str idx)))
+      ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) (cat "(* l_" (str idx) " 4)"))
+      (t (cat "(* l_" (str idx) " 8)"))))
 
   ;; Collects buffer (idx . ty) pairs from ps.
   (def- collect-buf-params ((ps (list sp/ParamSpec)) (idx i64) (acc (list any))) -> (list any)

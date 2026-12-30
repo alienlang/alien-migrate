@@ -317,3 +317,6 @@ jobs:
           make ALIEN_DIR="$PWD/_alien" build
           make ALIEN_DIR="$PWD/_alien" CHECK_BASE="$CHECK_BASE_SHA" CHECK_HEAD="$CHECK_TARGET" check
           make ALIEN_DIR="$PWD/_alien" CHECK_BASE="$CHECK_BASE_SHA" CHECK_HEAD="$CHECK_TARGET" test
+          if command -v alien-pit >/dev/null 2>&1; then
+            ./build/alien-migrate mutate --target examples/math_stats/stats_s.als --test-cmd "true" --min-score 0 --max 4
+          fi

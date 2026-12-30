@@ -917,6 +917,27 @@
          "  console.log(mod.BACKEND);\n"
          "})().catch((e) => { console.error(e && e.message ? e.message : String(e)); process.exit(1); });\n"))
 
+  ;; Returns true iff s is a 64-character lowercase hexadecimal SHA-256 string.
+  (def- hex64-loop ((s str) (i i64)) -> bool
+    (if (fx>= i 64)
+      t
+      (let ((c (at s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+          (hex64-loop s (fx+ i 1))
+          nil))))
+
+  (def- hex64-p ((s str)) -> bool
+    (and (fx= (len s) 64) (hex64-loop s 0)))
+
+  ;; Computes SHA-256 hex digest of a single file using Node.js crypto.
+  (def- file-sha256-node ((node-bin str) (p str)) -> str (!io !fs-ro !exec !try)
+    (let ((r (sh/exec-cmd
+               (list node-bin "-e"
+                 "const c=require('crypto'),f=require('fs');process.stdout.write(c.createHash('sha256').update(f.readFileSync(process.argv[1])).digest('hex'));"
+                 p)
+               "")))
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
   ;; Smoke-imports the native _<slice>_alien.node addon and JS/MJS wrapper, verifying exact realpath, BACKEND, and FALLBACK_ENV.
   (def- smoke-import-node ((node-bin str) (dir str) (nm str) (js-mod str)
                            (fb-env str) (node-path str) (is-esm bool)) -> (vec any) (!io !fs-ro !exec !try)
@@ -1072,27 +1093,31 @@
                 ((not (at chk-ren 0)) (vec nil (at chk-ren 1) (map)))
                 ((not (at smk 0)) (vec nil (at smk 1) (map)))
                 (t
-                 (let* ((info (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
-                                "slice" nm)
-                                "target" "node")
-                                "mode" mode)
-                                "bridge" (at lr 1))
-                                "esm" is-esm)
-                                "host_module" js-mod)
-                                "node_version" node-ver)
-                                "obj_bytes" (sh/file-size obj-path))
-                                "so_bytes" (sh/file-size stg-so))
-                                "backend" (at smk 1))
-                                "abi_fingerprint" (sp/spec-abi-fingerprint spec))
-                                "source_sha256" src-sha)
-                                "render_view" out-ren))
-                        (wrc (sh/write-atomic stg-rcpt (cat (j/encode-pretty info) "\n") nil)))
-                   (if (not wrc)
-                     (vec nil (cat "failed to write staged build receipt: " stg-rcpt) (map))
-                     (let ((pub (publish-staged-node-outputs node-bin stage-dir out-dir so-name js-mod (sp/slicespec-fallback-env spec) is-esm)))
-                       (if (not (at pub 0))
-                         (vec nil (at pub 1) (map))
-                         (vec t "ok" info)))))))))))))
+                 (let ((so-sha (file-sha256-node node-bin stg-so)))
+                   (if (not (hex64-p so-sha))
+                     (vec nil (cat "failed to compute valid 64-hex addon_sha256 for staged addon: " stg-so) (map))
+                     (let* ((info (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                    "slice" nm)
+                                    "target" "node")
+                                    "mode" mode)
+                                    "bridge" (at lr 1))
+                                    "esm" is-esm)
+                                    "host_module" js-mod)
+                                    "node_version" node-ver)
+                                    "obj_bytes" (sh/file-size obj-path))
+                                    "so_bytes" (sh/file-size stg-so))
+                                    "addon_sha256" so-sha)
+                                    "backend" (at smk 1))
+                                    "abi_fingerprint" (sp/spec-abi-fingerprint spec))
+                                    "source_sha256" src-sha)
+                                    "render_view" out-ren))
+                            (wrc (sh/write-atomic stg-rcpt (cat (j/encode-pretty info) "\n") nil)))
+                       (if (not wrc)
+                         (vec nil (cat "failed to write staged build receipt: " stg-rcpt) (map))
+                         (let ((pub (publish-staged-node-outputs node-bin stage-dir out-dir so-name js-mod (sp/slicespec-fallback-env spec) is-esm)))
+                           (if (not (at pub 0))
+                             (vec nil (at pub 1) (map))
+                             (vec t "ok" info)))))))))))))))
 
   ;; Verifies out-dir matches Node's effective CommonJS package scope (respecting --preserve-symlinks, BOM, and node_modules).
   (def- check-node-cjs-context ((node-bin str) (out-dir str)) -> (vec any) (!io !fs-ro !exec !try)
@@ -1393,7 +1418,7 @@
                  (tgt (sp/slicespec-target spec)))
             (cond
               ((and (windows-host-p) (or (equal tgt "python") (equal tgt "node")))
-               (vec nil "native Windows python/node builds are not yet supported (pending upstream Win64 COFF extern-c and PE import-library linking); use --target wasm, build on Linux/macOS, or use pack --matrix for Win64 COFF kernel cross-compilation" (map)))
+               (vec nil "native Windows python/node builds are not yet supported (pending upstream Win64 COFF extern-c, leaf-addr, .rdata ADDR64 relocations, and PE import-library linking); use --target wasm, build on Linux/macOS, or use pack --matrix for verified Win64 COFF kernel cross-compilation" (map)))
               ((equal tgt "python")
                (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin))
               ((equal tgt "node")

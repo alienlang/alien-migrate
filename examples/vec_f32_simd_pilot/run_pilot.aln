@@ -1,0 +1,85 @@
+;;; examples/vec_f32_simd_pilot/run_pilot.aln -- Reproducible 3-target v128 f32x4 SIMD embedding pilot runner.
+;;; Builds vec_f32.als zero-C to Python abi3, Node N-API v8, and WebAssembly, checks parity across all 3 functions,
+;;; and prints interleaved A/B benchmark medians (with p95 and CV%) for all three targets.
+(import sh)
+(import str :as s)
+
+(def- env-or ((k str) (dflt str)) -> str (!exec)
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v dflt)))
+
+(def- run-step ((argv (list str))) -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx> (len (at r 1)) 0) (write-stdout (at r 1)) 0)
+    (if (fx> (len (at r 2)) 0) (print (at r 2)) 0)
+    (at r 0)))
+
+(def- main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((root (sh/realpath "."))
+         (adir (env-or "ALIEN_DIR" (sh/path-join (sh/dirname root) "alien")))
+         (py (env-or "PYTHON" "python3"))
+         (nd (env-or "NODE" "node"))
+         (cli (sh/path-join root "build/alien-migrate"))
+         (tmp (sh/mktemp-dir "vec_f32_pilot_"))
+         (opy (sh/path-join tmp "out_py"))
+         (ond (sh/path-join tmp "out_nd"))
+         (owm (sh/path-join tmp "out_wm")))
+    (if (not (sh/exec-p cli))
+      (progn (print "missing build/alien-migrate (run `make build` first)\n") 1)
+      (let* ((r1 (run-step (list cli "build" "--spec" "examples/vec_f32_simd_pilot/migrate_py.sexp" "--out" opy "--alien-dir" adir "--python" py)))
+             (r2 (if (fx= r1 0) (run-step (list cli "build" "--spec" "examples/vec_f32_simd_pilot/migrate_node.sexp" "--out" ond "--alien-dir" adir "--node" nd)) r1))
+             (r3 (if (fx= r2 0) (run-step (list cli "build" "--spec" "examples/vec_f32_simd_pilot/migrate_wasm.sexp" "--out" owm "--alien-dir" adir "--node" nd)) r2))
+             (py-setup (cat "import array, math, sys; sys.path.insert(0, '" opy "'); import vec_f32_py as v\n"
+                            "N = 65536\n"
+                            "a = array.array('f', [((i * 17) % 199 - 99) * 0.01 for i in range(N)])\n"
+                            "b = array.array('f', [((i * 31) % 197 - 98) * 0.01 for i in range(N)])\n"
+                            "y0 = array.array('f', b); assert v.saxpy_f32(0.5, a, y0) == N\n"
+                            "y_ref = array.array('f', [b[i] + 0.5 * a[i] for i in range(N)])\n"
+                            "assert all(abs(y0[i] - y_ref[i]) <= 1e-6 for i in range(N))\n"
+                            "qout = bytearray(N); assert v.quantize_u8_f32(a, qout, 100.0, 128) == N\n"
+                            "q_ref = bytearray(max(0, min(255, round(a[i] * 100.0) + 128)) for i in range(N))\n"
+                            "assert qout == q_ref\n"
+                            "def py_cos(x, y):\n"
+                            "    d = sa = sb = 0.0\n"
+                            "    for xa, xb in zip(x, y): d += xa * xb; sa += xa * xa; sb += xb * xb\n"
+                            "    return round(d / math.sqrt(sa * sb), 5)\n"
+                            "def al_cos(x, y): return round(v.cosine_sim_f32(x, y), 5)\n"))
+             (r4 (if (fx= r3 0)
+                   (run-step (list cli "bench" "--target" "python" "--python" py "--label" "vec_f32_python"
+                                   "--setup" py-setup "--baseline-stmt" "py_cos(a, b)" "--alien-stmt" "al_cos(a, b)"
+                                   "--rounds" "7" "--inner" "15"))
+                   r3))
+             (js-setup-nd (cat "const v = require('" ond "/vec_f32_node.js');\n"
+                               "const N = 65536, a = new Float32Array(N), b = new Float32Array(N);\n"
+                               "for (let i = 0; i < N; i++) { a[i] = ((i * 17) % 199 - 99) * 0.01; b[i] = ((i * 31) % 197 - 98) * 0.01; }\n"
+                               "const y0 = new Float32Array(b); if (v.saxpy_f32(0.5, a, y0) !== N) throw new Error('saxpy');\n"
+                               "for (let i = 0; i < N; i++) { const w = Math.fround(b[i] + Math.fround(0.5 * a[i])); if (Math.abs(y0[i] - w) > 1e-6) throw new Error('saxpy val ' + i); }\n"
+                               "const qout = new Uint8Array(N); if (v.quantize_u8_f32(a, qout, 100.0, 128) !== N) throw new Error('quant');\n"
+                               "function rEven(x) { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : (d < 0.5 ? f : (f % 2 === 0 ? f : f + 1)); }\n"
+                               "for (let i = 0; i < N; i++) { const w = Math.max(0, Math.min(255, rEven(Math.fround(a[i] * 100.0)) + 128)); if (qout[i] !== w) throw new Error('quant val ' + i); }\n"
+                               "function jsCos(x, y) { let d = 0, sa = 0, sb = 0; for (let i = 0; i < x.length; i++) { const xa = x[i], xb = y[i]; d += xa * xb; sa += xa * xa; sb += xb * xb; } return Math.round((d / Math.sqrt(sa * sb)) * 1e5); }\n"
+                               "function alCos(x, y) { return Math.round(v.cosine_sim_f32(x, y) * 1e5); }\n"))
+             (r5 (if (fx= r4 0)
+                   (run-step (list cli "bench" "--target" "node" "--node" nd "--label" "vec_f32_node"
+                                   "--setup" js-setup-nd "--baseline-stmt" "jsCos(a, b)" "--alien-stmt" "alCos(a, b)"
+                                   "--rounds" "9" "--inner" "120"))
+                   r4))
+             (js-setup-wm (cat "const v = require('" owm "/vec_f32_wasm.cjs');\n"
+                               "const N = 65536, a = new Float32Array(N), b = new Float32Array(N);\n"
+                               "for (let i = 0; i < N; i++) { a[i] = ((i * 17) % 199 - 99) * 0.01; b[i] = ((i * 31) % 197 - 98) * 0.01; }\n"
+                               "const y0 = new Float32Array(b); if (v.saxpy_f32(0.5, a, y0) !== N) throw new Error('saxpy');\n"
+                               "for (let i = 0; i < N; i++) { const w = Math.fround(b[i] + Math.fround(0.5 * a[i])); if (Math.abs(y0[i] - w) > 1e-6) throw new Error('saxpy val ' + i); }\n"
+                               "const qout = new Uint8Array(N); if (v.quantize_u8_f32(a, qout, 100.0, 128) !== N) throw new Error('quant');\n"
+                               "function rEven(x) { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : (d < 0.5 ? f : (f % 2 === 0 ? f : f + 1)); }\n"
+                               "for (let i = 0; i < N; i++) { const w = Math.max(0, Math.min(255, rEven(Math.fround(a[i] * 100.0)) + 128)); if (qout[i] !== w) throw new Error('quant val ' + i); }\n"
+                               "function jsCos(x, y) { let d = 0, sa = 0, sb = 0; for (let i = 0; i < x.length; i++) { const xa = x[i], xb = y[i]; d += xa * xb; sa += xa * xa; sb += xb * xb; } return Math.round((d / Math.sqrt(sa * sb)) * 1e5); }\n"
+                               "function alCos(x, y) { return Math.round(v.cosine_sim_f32(x, y) * 1e5); }\n"))
+             (r6 (if (fx= r5 0)
+                   (run-step (list cli "bench" "--target" "wasm" "--node" nd "--label" "vec_f32_wasm"
+                                   "--setup" js-setup-wm "--baseline-stmt" "jsCos(a, b)" "--alien-stmt" "alCos(a, b)"
+                                   "--rounds" "9" "--inner" "120"))
+                   r5)))
+        (sh/rm-rf tmp)
+        r6))))
+
+(if (fx= (main) 0) 0 (error "vec_f32_simd_pilot failed"))

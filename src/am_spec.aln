@@ -189,11 +189,17 @@
       (and (node-mod-byte-p (at s0 i))
            (node-mod-bytes-ok-p s0 (fx+ i 1) n))))
 
-  ;; True when s0 is empty or a valid Node.js module specifier (e.g. "escape-html", "@scope/pkg", "./ref").
+  ;; True when s0 is empty or a valid Node.js module specifier (e.g. "escape-html", "@scope/pkg", "node:util", "./ref").
   (def valid-node-mod-p ((s0 str)) -> bool
     (let ((n (len s0)))
       (cond
         ((fx= n 0) t)
+        ((s/starts-with s0 "node:")
+         (and (fx> n 5)
+              (node-mod-bytes-ok-p s0 5 n)
+              (not (fx= (at s0 5) 47))
+              (not (or (s/ends-with s0 "/") (s/contains s0 "//")
+                       (s/contains s0 "..") (s/contains s0 "@")))))
         ((not (node-mod-bytes-ok-p s0 0 n)) nil)
         ((or (s/starts-with s0 "/") (s/ends-with s0 "/") (s/contains s0 "//") (s/contains s0 "..")) nil)
         ((s/starts-with s0 "@")
@@ -261,14 +267,17 @@
 
   ;; True when s0 is a supported parameter type name in migrate.sexp.
   (def valid-param-type-p ((s0 str)) -> bool
-    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64") (equal s0 "f64") (equal s0 "bool")
+    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
+        (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64") (equal s0 "bool")
         (equal s0 "bytes") (equal s0 "mut-bytes") (equal s0 "str")
+        (equal s0 "f32-slice") (equal s0 "mut-f32-slice")
         (equal s0 "f64-slice") (equal s0 "mut-f64-slice")
         (equal s0 "i64-slice") (equal s0 "mut-i64-slice")))
 
   ;; True when parameter type ty is a writable mutable buffer slice.
   (def- mut-param-p ((ty str)) -> bool
-    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+    (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
+        (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
 
   ;; True when any parameter in ps is a writable mutable buffer slice.
   (def- has-mut-param-p ((ps (list ParamSpec))) -> bool
@@ -279,7 +288,8 @@
 
   ;; True when s0 is a supported return type name in migrate.sexp.
   (def valid-ret-type-p ((s0 str)) -> bool
-    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64") (equal s0 "f64")
+    (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
+        (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64")
         (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")))
 
   ;; True when s0 is a supported optimization flag (-O0, -O1, -O2, -Os).

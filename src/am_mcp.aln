@@ -18,7 +18,7 @@
   (import am_svg :as svg)
 
   ;; Returns MCP server semantic version string.
-  (def- server-version () -> str "0.4.0")
+  (def- server-version () -> str "0.5.0")
 
   ;; Returns concise MCP server instructions guiding agents to convert and optimize.
   (def- server-instructions () -> str
@@ -107,13 +107,14 @@
           "bench_json" (prop "string" "Inline bench JSON string"))
         (vec) t nil nil)
       (tool-def "migrate_init"
-        "Scaffold validated migrate.sexp and Typed Alien-S .als starter kernel from scan JSON or name."
-        (put (put (put (put (put (put (make-map)
+        "Scaffold validated migrate.sexp, Typed Alien-S .als starter kernel, and optional parity tests."
+        (put (put (put (put (put (put (put (make-map)
           "out" (prop "string" "Output directory for migrate.sexp and starter .als"))
           "scan" (prop "string" "Optional scan JSON receipt path"))
           "name" (prop "string" "Optional slice name"))
           "target" (prop "string" "Target: python, node, or wasm (defaults to scan target or python)"))
           "esm" (prop "boolean" "Emit (esm t) for node/wasm manifests"))
+          "with_tests" (prop "boolean" "Also scaffold a stdlib pytest/node:test parity test file"))
           "force" (prop "boolean" "Overwrite existing scaffold files"))
         (vec "out") nil t nil)
       (tool-def "migrate_build"
@@ -126,15 +127,16 @@
           "node" (prop "string" "Optional Node.js executable path"))
         (vec "spec" "out") nil t t)
       (tool-def "migrate_pack"
-        "Package verified zero-C wheel (.whl), dual CJS+ESM Node package, or Wasm npm package."
-        (put (put (put (put (put (put (make-map)
+        "Package verified zero-C wheel (.whl), dual CJS+ESM Node package, Wasm npm package, or assembled npm bundle."
+        (put (put (put (put (put (put (put (make-map)
           "spec" (prop "string" "Path to migrate.sexp manifest"))
-          "out" (prop "string" "Build output directory"))
+          "out" (prop "string" "Build output directory (omit when assemble_npm is set)"))
+          "assemble_npm" (prop "string" "Optional comma-separated platform Node package dirs to assemble"))
           "dist" (prop "string" "Output distribution directory"))
           "version" (prop "string" "Package version (PEP 440 for Python, SemVer for npm)"))
           "python" (prop "string" "Optional Python interpreter path"))
           "node" (prop "string" "Optional Node.js executable path"))
-        (vec "spec" "out" "dist") nil t t)
+        (vec "spec" "dist") nil t t)
       (tool-def "migrate_verify"
         "Run differential fuzzing across semantic cliffs (imports and executes built and reference modules)."
         (put (put (put (put (put (put (put (make-map)
@@ -375,10 +377,11 @@
               (nm (j/jget-str args "name" ""))
               (tgt (j/jget-str args "target" ""))
               (esm-p (j/jget-bool args "esm" nil))
+              (wt-p (j/jget-bool args "with_tests" nil))
               (frc-p (j/jget-bool args "force" nil)))
          (if (fx= (len out-d) 0)
            (tool-reply "out directory is required" t)
-           (let ((r (ini/scaffold-slice out-d sc nm tgt esm-p frc-p)))
+           (let ((r (ini/scaffold-slice-ex out-d sc nm tgt esm-p frc-p wt-p)))
              (if (at r 0) (tool-reply (at r 1) nil) (tool-reply (at r 2) t))))))
       ((equal name "migrate_build")
        (let* ((spec-p (j/jget-str args "spec" ""))
@@ -392,18 +395,24 @@
       ((equal name "migrate_pack")
        (let* ((spec-p (j/jget-str args "spec" ""))
               (out-d (j/jget-str args "out" ""))
+              (asm-csv (j/jget-str args "assemble_npm" ""))
               (dist-d (j/jget-str args "dist" ""))
-              (ver (j/jget-str args "version" "0.4.0")))
+              (ver (j/jget-str args "version" "0.5.0")))
          (cond
-           ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len dist-d) 0))
-            (tool-reply "spec, out, and dist are required" t))
+           ((or (fx= (len spec-p) 0) (fx= (len dist-d) 0)
+                (and (fx= (len out-d) 0) (fx= (len asm-csv) 0)))
+            (tool-reply "spec, dist, and either out or assemble_npm are required" t))
+           ((and (fx> (len out-d) 0) (fx> (len asm-csv) 0))
+            (tool-reply "assemble_npm cannot be combined with out" t))
            ((not (sh/file-p spec-p))
             (tool-reply (cat "manifest not found: " spec-p) t))
            (t
             (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
               (if (not (at pr 0))
                 (tool-reply (cat "manifest error: " (at pr 2)) t)
-                (let ((r (pck/pack-slice (at pr 1) spec-p out-d dist-d ver (arg-python args) (arg-node args))))
+                (let ((r (if (fx> (len asm-csv) 0)
+                           (pck/pack-assemble-npm (at pr 1) spec-p asm-csv dist-d ver (arg-node args))
+                           (pck/pack-slice (at pr 1) spec-p out-d dist-d ver (arg-python args) (arg-node args)))))
                   (if (at r 0) (tool-reply (at r 1) nil) (tool-reply (at r 2) t)))))))))
       ((equal name "migrate_verify")
        (let* ((spec-p (j/jget-str args "spec" ""))

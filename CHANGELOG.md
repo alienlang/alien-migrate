@@ -4,6 +4,14 @@ All notable changes to `alien-migrate` are documented in this file by date (`Ame
 
 ## Unreleased
 
+## 2026-12-30
+
+- **v0.5.0 -- Extended zero-copy numeric/SIMD ABI, `vec_f32_simd_pilot`, multi-platform npm bundle assembly, and parity test scaffolding:**
+  - Added `i32`, `u32`, `f32`, `f32-slice`, and `mut-f32-slice` across `migrate.sexp`, compile-time header ABI verification, all three zero-C bridges (CPython `abi3`, Node-API v8, Wasm32), and differential fuzzing, with strict range/type/overlap checks.
+  - Added single-source 3-target `v128` `f32x4` SIMD embedding pilot (`examples/vec_f32_simd_pilot/`: `cosine_sim_f32`, `saxpy_f32`, `quantize_u8_f32`): **355.40x** over pure Python `array('f')`, **5.19x** over V8 `Float32Array` (`91.4%` less V8 heapUsed), and **2.87x** in WebAssembly (`2.9 KiB` `.wasm`), plus Win64 COFF `--export-dll` verification and paired dark/light SVGs.
+  - Added `alien-migrate pack --assemble-npm <d1,d2,...>` (and MCP `migrate_pack` `assemble_npm`) to assemble verified per-platform Node prebuild directories into a publish-ready multi-platform npm bundle with real `optionalDependencies` and SHA-256 `assembly_receipt.json`, plus `.github/workflows/reusable-pack.yml`.
+  - Added `alien-migrate init --with-tests` (and MCP `migrate_init` `with_tests`) scaffolding runnable `unittest`/`pytest` and `node:test` parity suites across Python, Node CJS/ESM, and Wasm, plus stdout-error regression tests and live `alien-pit` stub gate tests (`184` offline zero-C tests).
+
 ## 2026-12-29
 
 - **v0.4.0 -- Windows host portability, MCP server, seam advisor, mutation gate, 3-target SIMD CSV pilot, and 5-target `pack --matrix`:**
