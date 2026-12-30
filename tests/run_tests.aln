@@ -2072,7 +2072,7 @@
                        "}\n"
                        "const sp1 = path.join(d, 'relabel'); fs.cpSync(src, sp1, { recursive: true });\n"
                        "const p1 = JSON.parse(fs.readFileSync(path.join(sp1, 'package.json'), 'utf8')); p1.os = [p1.os[0] === 'darwin' ? 'linux' : 'darwin']; p1.cpu = ['arm64']; fs.writeFileSync(path.join(sp1, 'package.json'), JSON.stringify(p1));\n"
-                       "expectFail(src + ',' + sp1, 'mismatch', 'relabel');\n"
+                       "expectFail(src + ',' + sp1, p1.os[0] === 'linux' ? 'expected ELF binary' : 'Mach-O header/arch mismatch', 'relabel');\n"
                        "const sp2 = path.join(d, 'garbage'); fs.cpSync(src, sp2, { recursive: true });\n"
                        "const p2 = JSON.parse(fs.readFileSync(path.join(sp2, 'package.json'), 'utf8')); p2.os = ['win32']; p2.cpu = ['x64']; fs.writeFileSync(path.join(sp2, 'package.json'), JSON.stringify(p2)); fs.writeFileSync(path.join(sp2, '_vec_f32_node_alien.node'), 'not a real pe dll '.repeat(8));\n"
                        "expectFail(sp2, 'PE/MZ', 'garbage');\n"
