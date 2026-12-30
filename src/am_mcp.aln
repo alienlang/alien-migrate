@@ -1,0 +1,613 @@
+;;; src/am_mcp.aln -- Pure-Alien stdio JSON-RPC 2.0 MCP server for alien-migrate.
+;;; Exposes 10 convert-and-optimize tools and 2 prompt templates over newline-delimited stdio.
+(module am_mcp
+  (export run-mcp-server)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+  (import am_render :as rnd)
+  (import am_build :as bld)
+  (import am_scan :as scn)
+  (import am_verify :as vrf)
+  (import am_bench :as bnc)
+  (import am_advise :as adv)
+  (import am_mutate :as mut)
+  (import am_init :as ini)
+  (import am_pack :as pck)
+  (import am_svg :as svg)
+
+  ;; Returns MCP server semantic version string.
+  (def- server-version () -> str "0.4.0")
+
+  ;; Returns concise MCP server instructions guiding agents to convert and optimize.
+  (def- server-instructions () -> str
+    (cat "alien-migrate converts hot codebase slices to Alien with closed-loop optimization (100% zero-C across Python, Node.js, and WebAssembly). "
+         "Workflow: migrate_scan -> migrate_advise -> migrate_init -> migrate_build (-O2, --verify-ir) -> "
+         "migrate_verify (0 mismatches) -> migrate_suite_parity -> migrate_mutate (optional alien-pit gate) -> "
+         "migrate_bench (interleaved A/B + p95/CV%) -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render."))
+
+  ;; Resolves Python executable from tool args, PYTHON3 env, or python3.
+  (def- arg-python ((args (map str any))) -> str (!fs-ro !exec)
+    (let ((v (j/jget-str args "python" "")))
+      (if (fx> (len v) 0) v (sh/getenv-or "PYTHON3" "python3"))))
+
+  ;; Resolves Node.js executable from tool args, NODE env, or node.
+  (def- arg-node ((args (map str any))) -> str (!fs-ro !exec)
+    (let ((v (j/jget-str args "node" "")))
+      (if (fx> (len v) 0) v (sh/getenv-or "NODE" "node"))))
+
+  ;; True when target string refers to Node.js / JS / TS / Wasm (uses Node runtime driver).
+  (def- node-target-p ((tgt str)) -> bool
+    (or (equal tgt "node") (equal tgt "js") (equal tgt "javascript")
+        (equal tgt "ts") (equal tgt "typescript")
+        (equal tgt "wasm") (equal tgt "wasm32")))
+
+  ;; Resolves ALIEN_DIR from tool args or ALIEN_DIR env (empty triggers PATH auto-detect).
+  (def- arg-alien-dir ((args (map str any))) -> str (!fs-ro !exec)
+    (let ((v (j/jget-str args "alien_dir" "")))
+      (if (fx> (len v) 0) v (sh/getenv-or "ALIEN_DIR" ""))))
+
+  ;; Writes one newline-terminated JSON-RPC message directly to stdout.
+  (def- emit-json ((msg (map str any))) -> i64 !io
+    (progn
+      (write-stdout (cat (j/encode msg) "\n"))
+      0))
+
+  ;; Emits a JSON-RPC 2.0 success response preserving the caller's request id.
+  (def- emit-result ((req-id any) (result-val any)) -> i64 !io
+    (emit-json
+      (put (put (put (make-map) "jsonrpc" "2.0") "id" req-id) "result" result-val)))
+
+  ;; Emits a JSON-RPC 2.0 error response preserving req-id (or JSON null).
+  (def- emit-error ((req-id any) (code i64) (msg str)) -> i64 !io
+    (let ((err-obj (put (put (make-map) "code" code) "message" msg)))
+      (emit-json
+        (put (put (put (make-map) "jsonrpc" "2.0") "id" req-id) "error" err-obj))))
+
+  ;; Builds an MCP tools/call result map with text content and isError boolean.
+  (def- tool-reply ((text str) (is-err bool)) -> (map str any)
+    (let ((item (put (put (make-map) "type" "text") "text" text)))
+      (put (put (make-map) "content" (vec item)) "isError" (j/json-bool is-err))))
+
+  ;; Helper building a JSON Schema property descriptor map with type and description.
+  (def- prop ((ty str) (desc str)) -> (map str any)
+    (put (put (make-map) "type" ty) "description" desc))
+
+  ;; Helper building a compact MCP tool entry map with explicit readOnlyHint, destructiveHint, and openWorldHint.
+  (def- tool-def ((name str) (desc str) (props (map str any)) (req (vec any))
+                  (ro bool) (destr bool) (ow bool)) -> (map str any)
+    (let* ((schema (put (put (make-map) "type" "object") "properties" props))
+           (schema2 (if (fx> (len req) 0) (put schema "required" req) schema))
+           (ann (put (put (put (make-map)
+                    "readOnlyHint" (j/json-bool ro))
+                    "destructiveHint" (j/json-bool destr))
+                    "openWorldHint" (j/json-bool ow))))
+      (put (put (put (put (make-map) "name" name) "description" desc) "inputSchema" schema2) "annotations" ann)))
+
+  ;; Builds the compact tools/list array covering all 12 convert-and-optimize MCP tools.
+  (def- build-tools-list () -> (vec any)
+    (vec
+      (tool-def "migrate_scan"
+        "Profile repo with cProfile/V8 + AST to rank coarse seams (executes workload locally)."
+        (put (put (put (put (put (put (make-map)
+          "repo" (prop "string" "Repository root directory to scan"))
+          "workload" (prop "string" "Host snippet exercising a real workload"))
+          "target" (prop "string" "Host target: python (default), node, or wasm"))
+          "pythonpath" (prop "string" "Optional extra PYTHONPATH or NODE_PATH"))
+          "python" (prop "string" "Optional Python interpreter path"))
+          "node" (prop "string" "Optional Node.js executable path"))
+        (vec "repo" "workload") nil t t)
+      (tool-def "migrate_advise"
+        "Analyze scan/bench JSON receipts to pick strategy, levers, gates, and manifest template."
+        (put (put (put (put (make-map)
+          "scan_path" (prop "string" "Path to scan JSON receipt file"))
+          "scan_json" (prop "string" "Inline scan JSON string"))
+          "bench_path" (prop "string" "Path to bench JSON receipt file"))
+          "bench_json" (prop "string" "Inline bench JSON string"))
+        (vec) t nil nil)
+      (tool-def "migrate_init"
+        "Scaffold validated migrate.sexp and Typed Alien-S .als starter kernel from scan JSON or name."
+        (put (put (put (put (put (put (make-map)
+          "out" (prop "string" "Output directory for migrate.sexp and starter .als"))
+          "scan" (prop "string" "Optional scan JSON receipt path"))
+          "name" (prop "string" "Optional slice name"))
+          "target" (prop "string" "Target: python, node, or wasm (defaults to scan target or python)"))
+          "esm" (prop "boolean" "Emit (esm t) for node/wasm manifests"))
+          "force" (prop "boolean" "Overwrite existing scaffold files"))
+        (vec "out") nil t nil)
+      (tool-def "migrate_build"
+        "Compile migrate.sexp slice to zero-C abi3/N-API/wasm32 artifacts, wrappers, stubs, and receipt."
+        (put (put (put (put (put (make-map)
+          "spec" (prop "string" "Path to migrate.sexp manifest"))
+          "out" (prop "string" "Build output directory"))
+          "alien_dir" (prop "string" "Optional Alien checkout/prefix path"))
+          "python" (prop "string" "Optional Python interpreter path"))
+          "node" (prop "string" "Optional Node.js executable path"))
+        (vec "spec" "out") nil t t)
+      (tool-def "migrate_pack"
+        "Package verified zero-C wheel (.whl), dual CJS+ESM Node package, or Wasm npm package."
+        (put (put (put (put (put (put (make-map)
+          "spec" (prop "string" "Path to migrate.sexp manifest"))
+          "out" (prop "string" "Build output directory"))
+          "dist" (prop "string" "Output distribution directory"))
+          "version" (prop "string" "Package version (PEP 440 for Python, SemVer for npm)"))
+          "python" (prop "string" "Optional Python interpreter path"))
+          "node" (prop "string" "Optional Node.js executable path"))
+        (vec "spec" "out" "dist") nil t t)
+      (tool-def "migrate_verify"
+        "Run differential fuzzing across semantic cliffs (imports and executes built and reference modules)."
+        (put (put (put (put (put (put (put (make-map)
+          "spec" (prop "string" "Path to migrate.sexp manifest"))
+          "out" (prop "string" "Build output directory"))
+          "ref" (prop "string" "Reference host module name"))
+          "ref_dir" (prop "string" "Optional directory containing ref module"))
+          "fuzz_cases" (prop "integer" "Number of random fuzz cases (default 200)"))
+          "python" (prop "string" "Optional Python interpreter path"))
+          "node" (prop "string" "Optional Node.js executable path"))
+        (vec "spec" "out" "ref") nil t t)
+      (tool-def "migrate_suite_parity"
+        "Run test command under both fallback=1 (baseline) and fallback=0 (Alien) modes."
+        (put (put (put (make-map)
+          "work_dir" (prop "string" "Working directory for test command"))
+          "fallback_env" (prop "string" "Rollback env var (e.g. ALIEN_MIGRATE_FALLBACK)"))
+          "cmd" (prop "string" "Shell test command passed to /bin/sh -c"))
+        (vec "work_dir" "fallback_env" "cmd") nil t t)
+      (tool-def "migrate_bench"
+        "Run interleaved A/B benchmark reporting medians, p95, CV%, call delta, and host heap delta."
+        (put (put (put (put (put (put (put (put (put (put (put (make-map)
+          "setup" (prop "string" "Host setup code"))
+          "baseline_stmt" (prop "string" "Baseline host expression"))
+          "alien_stmt" (prop "string" "Alien-backed host expression"))
+          "target" (prop "string" "Host target: python (default), node, or wasm"))
+          "pythonpath" (prop "string" "Optional PYTHONPATH or NODE_PATH"))
+          "rounds" (prop "integer" "Interleaved rounds (default 7)"))
+          "inner" (prop "integer" "Iterations per round (default 50)"))
+          "label" (prop "string" "Benchmark label"))
+          "json_out" (prop "string" "Optional path to write JSON receipt"))
+          "python" (prop "string" "Optional Python interpreter path"))
+          "node" (prop "string" "Optional Node.js executable path"))
+        (vec "baseline_stmt" "alien_stmt") nil t t)
+      (tool-def "migrate_scorecard"
+        "Combine slice bench JSON receipts, optionally emit paired dark+light SVGs, and enforce min_speedup."
+        (put (put (put (make-map)
+          "inputs" (prop "string" "Comma-separated bench JSON paths (or JSON array via array input)"))
+          "min_speedup" (prop "number" "Optional minimum speedup_x threshold"))
+          "svg_dir" (prop "string" "Optional output directory for paired 390px dark+light SVGs"))
+        (vec "inputs") nil t nil)
+      (tool-def "migrate_render"
+        "Render .aln or .als slice to read-only review view, verify host syntax, and optionally write out."
+        (put (put (put (put (put (put (make-map)
+          "file" (prop "string" "Path to .aln or .als file"))
+          "target" (prop "string" "Target language (default: python)"))
+          "orig" (prop "string" "Optional original source file for review header"))
+          "out" (prop "string" "Optional output file path"))
+          "alien_dir" (prop "string" "Optional Alien checkout/prefix path"))
+          "python" (prop "string" "Optional Python interpreter path"))
+        (vec "file") nil t t)
+      (tool-def "migrate_playbook"
+        "Return concise convert-and-optimize rules (overview|manifest|alien-s|alien-lib|event-tape|optimize-loop)."
+        (put (make-map) "topic" (prop "string" "Playbook topic name"))
+        (vec) t nil nil)
+      (tool-def "migrate_mutate"
+        "Run alien-pit mutation gate on .aln or .als target and report survived mutants."
+        (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+          "target" (prop "string" "Path to .aln or .als target file"))
+          "test_cmd" (prop "string" "Shell test command failing on mutants"))
+          "build_cmd" (prop "string" "Optional build command before tests"))
+          "kinds" (prop "string" "Mutator kinds CSV (default: boundary,cond_neg)"))
+          "lines" (prop "string" "Optional 1-based line numbers CSV"))
+          "fn" (prop "string" "Optional function names CSV"))
+          "jobs" (prop "integer" "Worker count (default 4)"))
+          "min_score" (prop "integer" "Min mutation score in bps (0..10000)"))
+          "max_mutants" (prop "integer" "Optional cap on mutants run"))
+          "schemata" (prop "boolean" "Enable 1-compile schemata on .aln"))
+          "json_out" (prop "string" "Optional path for alien-pit JSON"))
+          "sarif_out" (prop "string" "Optional path for SARIF 2.1.0 output"))
+          "pit_bin" (prop "string" "Optional alien-pit binary path"))
+        (vec "target" "test_cmd") nil t t)))
+
+  ;; Helper building a prompt argument descriptor map.
+  (def- prompt-arg ((name str) (desc str) (req bool)) -> (map str any)
+    (put (put (put (make-map) "name" name) "description" desc) "required" (j/json-bool req)))
+
+  ;; Builds the prompts/list array with convert-and-optimize and coalesce-chatty-slice.
+  (def- build-prompts-list () -> (vec any)
+    (vec
+      (put (put (put (make-map)
+        "name" "convert-and-optimize")
+        "description" "End-to-end closed-loop workflow to profile, convert, verify, benchmark, and optimize a slice.")
+        "arguments" (vec
+                      (prompt-arg "repo" "Target repository path" t)
+                      (prompt-arg "workload" "Host workload snippet" t)
+                      (prompt-arg "target_speedup" "Minimum desired speedup_x (default 3.0)" nil)))
+      (put (put (put (make-map)
+        "name" "coalesce-chatty-slice")
+        "description" "Refactor a chatty leaf-level migration into a coarse loop or flat event-tape slice.")
+        "arguments" (vec
+                      (prompt-arg "slice_dir" "Existing slice directory or spec path" t)
+                      (prompt-arg "bench_json" "Optional benchmark receipt JSON path" nil)))))
+
+  ;; Handles prompts/get returning structured messages for the requested template.
+  (def- handle-prompts-get ((params (map str any))) -> (vec any)
+    (let* ((nm (j/jget-str params "name" ""))
+           (pargs (j/jget-map params "arguments" (make-map))))
+      (cond
+        ((equal nm "convert-and-optimize")
+         (let* ((repo (j/jget-str pargs "repo" "<repo>"))
+                (wl (j/jget-str pargs "workload" "<workload>"))
+                (ts (j/jget-str pargs "target_speedup" "3.0"))
+                (txt (cat "Execute the closed-loop alien-migrate workflow for repo '" repo
+                          "' with workload `" wl "` (target speedup >= " ts "x):\n"
+                          "1. Call migrate_scan to profile hot self CPU and flag Grade [C] chatty leaves.\n"
+                          "2. Call migrate_advise with the scan receipt to choose strategy and manifest template.\n"
+                          "3. Author migrate.sexp and .als/.aln slice; build via migrate_build (-O2, --verify-ir).\n"
+                          "4. Run migrate_verify (require 0 mismatches) and migrate_suite_parity (fallback=1 vs 0).\n"
+                          "4.5. Run migrate_mutate (alien-pit gate) and harden tests/slice for any survived_mutants.\n"
+                          "5. Run migrate_bench (interleaved A/B); if speedup < " ts "x or call_reduction < 50%, "
+                          "coalesce the caller loop or move allocations to a flat tape and repeat.\n"
+                          "6. Finish with migrate_scorecard and migrate_render for read-only review.")))
+           (vec t (put (put (make-map)
+                        "description" "Closed-loop convert and optimize workflow")
+                        "messages" (vec (put (put (make-map) "role" "user")
+                                             "content" (put (put (make-map) "type" "text") "text" txt)))))))
+        ((equal nm "coalesce-chatty-slice")
+         (let* ((sdir (j/jget-str pargs "slice_dir" "<slice_dir>"))
+                (bj (j/jget-str pargs "bench_json" ""))
+                (bnote (if (fx> (len bj) 0) (cat " using receipt '" bj "'") ""))
+                (txt (cat "Coalesce the chatty slice at '" sdir "'" bnote ":\n"
+                          "1. Call migrate_advise with the current scan/bench receipt.\n"
+                          "2. Identify per-token/per-item host <-> Alien boundary crossings.\n"
+                          "3. Hoist the enclosing loop into Alien-S (.als) or emit a flat event tape parsed in one GIL-free call.\n"
+                          "4. Rebuild with migrate_build, re-check migrate_verify (0 mismatches), and re-measure via migrate_bench.\n"
+                          "5. Keep ALIEN_MIGRATE_FALLBACK=1 rollback parity intact.")))
+           (vec t (put (put (make-map)
+                        "description" "Coalesce chatty FFI leaves into a coarse slice")
+                        "messages" (vec (put (put (make-map) "role" "user")
+                                             "content" (put (put (make-map) "type" "text") "text" txt)))))))
+        (t (vec nil (cat "unknown prompt: " nm))))))
+
+  ;; Loads optional JSON map from inline string or file path, returning #(ok map-or-nil err).
+  (def- load-opt-json-map ((inline-s str) (path-s str) (label str)) -> (vec any) (!fs-ro !try)
+    (cond
+      ((fx> (len inline-s) 0)
+       (let ((d (j/decode inline-s)))
+         (if (and (eq (car d) 'ok) (mapp (cdr d)))
+           (vec t (cdr d) "")
+           (vec nil nil (cat "invalid inline JSON for " label)))))
+      ((fx> (len path-s) 0)
+       (if (not (sh/file-p path-s))
+         (vec nil nil (cat label " file not found: " path-s))
+         (let ((d (j/decode (sh/read-file-or path-s ""))))
+           (if (and (eq (car d) 'ok) (mapp (cdr d)))
+             (vec t (cdr d) "")
+             (vec nil nil (cat "invalid JSON in " path-s))))))
+      (t (vec t nil ""))))
+
+  ;; Converts vector of JSON path items into a trimmed list of strings.
+  (def- vec-to-str-list ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (vec-to-str-list v (fx+ i 1) n (cons (s/trim (str (at v i))) acc))))
+
+  ;; Converts JSON array or comma-separated string inputs into a list of file paths.
+  (def- parse-inputs-arg ((args (map str any))) -> (list str)
+    (if (not (has args "inputs"))
+      nil
+      (let ((raw (get args "inputs")))
+        (cond
+          ((vecp raw) (vec-to-str-list raw 0 (len raw) nil))
+          ((stringp raw) (s/split-char raw 44))
+          (t nil)))))
+
+  ;; Loads scorecard receipt maps strictly checking required numeric keys.
+  (def- load-scorecard-maps ((ps (list str)) (acc (list any))) -> (vec any) (!fs-ro !try)
+    (if (null ps)
+      (if (null acc)
+        (vec nil "no valid receipt files provided" nil)
+        (vec t "" (reverse acc)))
+      (let ((p (s/trim (car ps))))
+        (cond
+          ((fx= (len p) 0) (load-scorecard-maps (cdr ps) acc))
+          ((not (sh/file-p p)) (vec nil (cat "receipt not found: " p) nil))
+          (t
+           (let ((d (j/decode (sh/read-file-or p ""))))
+             (if (and (eq (car d) 'ok) (bnc/valid-receipt-p (cdr d)))
+               (load-scorecard-maps (cdr ps) (cons (cdr d) acc))
+               (vec nil (cat "invalid benchmark receipt: " p) nil))))))))
+
+  ;; True when every receipt map in xs meets or exceeds min-sp speedup_x.
+  (def- all-min-speedup-p ((xs (list any)) (min-sp f64)) -> bool
+    (cond
+      ((null xs) t)
+      ((f64< (j/jget-f64 (car xs) "speedup_x" 0.0) min-sp) nil)
+      (t (all-min-speedup-p (cdr xs) min-sp))))
+
+  ;; Executes migrate_scorecard, optionally emits paired dark+light SVGs, and optionally enforces min_speedup.
+  (def- exec-tool-scorecard ((args (map str any))) -> (map str any) (!io !fs-ro !fs !try)
+    (let* ((has-ms (has args "min_speedup"))
+           (raw-ms (if has-ms (get args "min_speedup") 0.0))
+           (ms-num-ok (or (not has-ms) (f64p raw-ms) (numberp raw-ms)))
+           (min-sp (if (and has-ms ms-num-ok) (j/jget-f64 args "min_speedup" -1.0) 0.0))
+           (ms-ok (and ms-num-ok (f64= min-sp min-sp) (not (f64< min-sp 0.0)) (f64< min-sp 1e300)))
+           (svg-dir (j/jget-str args "svg_dir" "")))
+      (if (not ms-ok)
+        (tool-reply "invalid min_speedup threshold (expected non-negative finite number)" t)
+        (let ((lr (load-scorecard-maps (parse-inputs-arg args) nil)))
+          (if (not (at lr 0))
+            (tool-reply (at lr 1) t)
+            (let* ((ms (at lr 2))
+                   (rep (bnc/format-cumulative-scorecard ms))
+                   (ok-gate (if (f64> min-sp 0.0) (all-min-speedup-p ms min-sp) t))
+                   (svg-r (if (fx> (len svg-dir) 0) (svg/emit-scorecard-svgs svg-dir ms) (vec t ""))))
+              (cond
+                ((not (at svg-r 0)) (tool-reply (at svg-r 1) t))
+                (ok-gate (tool-reply (if (fx> (len svg-dir) 0)
+                                       (cat rep "\n[OK] Wrote paired dark+light SVGs into " svg-dir)
+                                       rep) nil))
+                (t (tool-reply (cat rep "\n[FAIL] one or more slices fell below min_speedup=" (s/fmt-f64-2 min-sp) "x") t)))))))))
+
+  ;; Executes migrate_scan, migrate_advise, migrate_build, and migrate_verify.
+  (def- exec-tool-group-a ((name str) (args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (cond
+      ((equal name "migrate_scan")
+       (let* ((tgt (j/jget-str args "target" "python"))
+              (repo (j/jget-str args "repo" ""))
+              (wl (j/jget-str args "workload" ""))
+              (pp (j/jget-str args "pythonpath" "")))
+         (if (or (fx= (len repo) 0) (fx= (len wl) 0))
+           (tool-reply "repo and workload are required" t)
+           (let* ((hbin (if (node-target-p tgt) (arg-node args) (arg-python args)))
+                  (r (scn/run-scan tgt hbin repo wl pp)))
+             (if (at r 0)
+               (tool-reply (j/encode-pretty (at r 2)) nil)
+               (tool-reply (at r 1) t))))))
+      ((equal name "migrate_advise")
+       (let ((sr (load-opt-json-map (j/jget-str args "scan_json" "") (j/jget-str args "scan_path" "") "scan"))
+             (br (load-opt-json-map (j/jget-str args "bench_json" "") (j/jget-str args "bench_path" "") "bench")))
+         (cond
+           ((not (at sr 0)) (tool-reply (at sr 2) t))
+           ((not (at br 0)) (tool-reply (at br 2) t))
+           (t (tool-reply (j/encode-pretty (adv/advise-from-receipts (at sr 1) (at br 1))) nil)))))
+      ((equal name "migrate_init")
+       (let* ((out-d (j/jget-str args "out" ""))
+              (sc (j/jget-str args "scan" ""))
+              (nm (j/jget-str args "name" ""))
+              (tgt (j/jget-str args "target" ""))
+              (esm-p (j/jget-bool args "esm" nil))
+              (frc-p (j/jget-bool args "force" nil)))
+         (if (fx= (len out-d) 0)
+           (tool-reply "out directory is required" t)
+           (let ((r (ini/scaffold-slice out-d sc nm tgt esm-p frc-p)))
+             (if (at r 0) (tool-reply (at r 1) nil) (tool-reply (at r 2) t))))))
+      ((equal name "migrate_build")
+       (let* ((spec-p (j/jget-str args "spec" ""))
+              (out-d (j/jget-str args "out" "")))
+         (if (or (fx= (len spec-p) 0) (fx= (len out-d) 0))
+           (tool-reply "spec and out are required" t)
+           (let ((r (bld/build-slice-target spec-p out-d (arg-alien-dir args) (arg-python args) (arg-node args))))
+             (if (at r 0)
+               (tool-reply (j/encode-pretty (at r 2)) nil)
+               (tool-reply (at r 1) t))))))
+      ((equal name "migrate_pack")
+       (let* ((spec-p (j/jget-str args "spec" ""))
+              (out-d (j/jget-str args "out" ""))
+              (dist-d (j/jget-str args "dist" ""))
+              (ver (j/jget-str args "version" "0.4.0")))
+         (cond
+           ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len dist-d) 0))
+            (tool-reply "spec, out, and dist are required" t))
+           ((not (sh/file-p spec-p))
+            (tool-reply (cat "manifest not found: " spec-p) t))
+           (t
+            (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
+              (if (not (at pr 0))
+                (tool-reply (cat "manifest error: " (at pr 2)) t)
+                (let ((r (pck/pack-slice (at pr 1) spec-p out-d dist-d ver (arg-python args) (arg-node args))))
+                  (if (at r 0) (tool-reply (at r 1) nil) (tool-reply (at r 2) t)))))))))
+      ((equal name "migrate_verify")
+       (let* ((spec-p (j/jget-str args "spec" ""))
+              (out-d (j/jget-str args "out" ""))
+              (ref-m (j/jget-str args "ref" ""))
+              (ref-d (j/jget-str args "ref_dir" ""))
+              (n-f (j/jget-int args "fuzz_cases" 200)))
+         (if (or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len ref-m) 0))
+           (tool-reply "spec, out, and ref are required" t)
+           (let ((pr (if (sh/file-p spec-p) (sp/parse-slice-spec (sh/read-file-or spec-p "")) (vec nil nil "manifest not found"))))
+             (if (not (at pr 0))
+               (tool-reply (cat "manifest error: " (at pr 2)) t)
+               (let* ((spec (at pr 1))
+                      (hbin (if (node-target-p (sp/slicespec-target spec)) (arg-node args) (arg-python args)))
+                      (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-f 0) n-f 200))))
+                 (if (at vr 0)
+                   (tool-reply (j/encode-pretty (at vr 2)) nil)
+                   (tool-reply (cat (at vr 1) "\n" (j/encode-pretty (at vr 2))) t))))))))
+      (t (tool-reply (cat "unknown tool: " name) t))))
+
+  ;; Executes migrate_mutate via am_mutate, returning structured JSON + ASCII summary_report.
+  (def- exec-tool-mutate ((args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (let ((r (mut/run-mutate args)))
+      (cond
+        ((at r 0)
+         (let ((enriched (put (at r 2) "summary_report" (mut/format-mutate-report (at r 2)))))
+           (tool-reply (j/encode-pretty enriched) nil)))
+        ((has (at r 2) "total")
+         (let ((enriched (put (at r 2) "summary_report" (mut/format-mutate-report (at r 2)))))
+           (tool-reply (cat (at r 1) "\n" (j/encode-pretty enriched)) t)))
+        (t (tool-reply (at r 1) t)))))
+
+  ;; Executes migrate_suite_parity, migrate_bench, migrate_scorecard, migrate_render, migrate_playbook, migrate_mutate.
+  (def- exec-tool-group-b ((name str) (args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (cond
+      ((equal name "migrate_suite_parity")
+       (let* ((wd (j/jget-str args "work_dir" ""))
+              (env-k (j/jget-str args "fallback_env" ""))
+              (cmd (j/jget-str args "cmd" "")))
+         (cond
+           ((or (fx= (len wd) 0) (fx= (len env-k) 0) (fx= (len cmd) 0))
+            (tool-reply "work_dir, fallback_env, and cmd are required" t))
+           ((not (sp/valid-env-ident-p env-k))
+            (tool-reply (cat "invalid fallback_env identifier: " env-k) t))
+           (t
+            (let ((r (vrf/run-suite-parity wd env-k (list "/bin/sh" "-c" cmd))))
+              (if (at r 0)
+                (tool-reply (j/encode-pretty (at r 2)) nil)
+                (tool-reply (cat (at r 1) "\n" (j/encode-pretty (at r 2))) t)))))))
+      ((equal name "migrate_bench")
+       (let* ((tgt (j/jget-str args "target" "python"))
+              (setup (j/jget-str args "setup" ""))
+              (bst (j/jget-str args "baseline_stmt" ""))
+              (ast (j/jget-str args "alien_stmt" ""))
+              (pp (j/jget-str args "pythonpath" ""))
+              (rds (j/jget-int args "rounds" 7))
+              (inn (j/jget-int args "inner" 50))
+              (lbl (j/jget-str args "label" "slice"))
+              (jout (j/jget-str args "json_out" "")))
+         (if (or (fx= (len bst) 0) (fx= (len ast) 0))
+           (tool-reply "baseline_stmt and alien_stmt are required" t)
+           (let* ((hbin (if (node-target-p tgt) (arg-node args) (arg-python args)))
+                  (r (bnc/run-ab-bench tgt hbin pp setup bst ast
+                       (if (fx> rds 0) rds 7) (if (fx> inn 0) inn 50) lbl)))
+             (if (not (at r 0))
+               (tool-reply (at r 1) t)
+               (let ((wok (if (fx> (len jout) 0)
+                            (sh/write-atomic jout (cat (j/encode-pretty (at r 2)) "\n") nil)
+                            t)))
+                 (if wok
+                   (tool-reply (j/encode-pretty (at r 2)) nil)
+                   (tool-reply (cat "failed to write bench JSON: " jout) t))))))))
+      ((equal name "migrate_scorecard")
+       (exec-tool-scorecard args))
+      ((equal name "migrate_render")
+       (let* ((src (j/jget-str args "file" ""))
+              (tgt (j/jget-str args "target" "python"))
+              (orig (j/jget-str args "orig" ""))
+              (out (j/jget-str args "out" "")))
+         (if (fx= (len src) 0)
+           (tool-reply "file is required" t)
+           (let* ((tools (bld/resolve-alien-tools (arg-alien-dir args)))
+                  (rbin (if (at tools 0) (at tools 2) ""))
+                  (rr (rnd/render-file-for-target src tgt rbin)))
+             (if (not (at rr 0))
+               (tool-reply (cat (at rr 1) (at rr 2)) t)
+               (let* ((view (at rr 1))
+                      (syn (if (or (equal tgt "python") (equal tgt "py"))
+                             (rnd/validate-rendered-py (arg-python args) view)
+                             (vec t ""))))
+                 (if (not (at syn 0))
+                   (tool-reply (at syn 1) t)
+                   (let ((wok (if (fx> (len out) 0) (sh/write-atomic out view nil) t)))
+                     (cond
+                       ((not wok) (tool-reply (cat "failed to write render output: " out) t))
+                       ((and (fx> (len orig) 0) (sh/file-p orig))
+                        (tool-reply (rnd/build-review-report src tgt view orig (sh/read-file-or orig "")) nil))
+                       (t (tool-reply view nil)))))))))))
+      ((equal name "migrate_playbook")
+       (tool-reply (adv/playbook-text (j/jget-str args "topic" "overview")) nil))
+      ((equal name "migrate_mutate")
+       (exec-tool-mutate args))
+      (t (tool-reply (cat "unknown tool: " name) t))))
+
+  ;; Dispatches a tools/call request safely inside xa-try so failures never kill the MCP loop.
+  (def- dispatch-tool-call ((params (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (let* ((nm (j/jget-str params "name" ""))
+           (args (j/jget-map params "arguments" (make-map)))
+           (res (xa-try
+                  (lambda ()
+                    (if (or (equal nm "migrate_scan") (equal nm "migrate_advise")
+                            (equal nm "migrate_init") (equal nm "migrate_build")
+                            (equal nm "migrate_pack") (equal nm "migrate_verify"))
+                      (exec-tool-group-a nm args)
+                      (exec-tool-group-b nm args))))))
+      (if (eq (at res 0) 'ok)
+        (at res 1)
+        (tool-reply (cat "tool execution error: " (str (at res 1))) t))))
+
+  ;; Negotiates MCP protocolVersion, returning caller version if supported else 2025-11-25.
+  (def- negotiate-version ((req-v str)) -> str
+    (if (or (equal req-v "2025-11-25") (equal req-v "2025-06-18")
+            (equal req-v "2025-03-26") (equal req-v "2024-11-05"))
+      req-v
+      "2025-11-25"))
+
+  ;; True when JSON-RPC request id is a valid JSON-RPC 2.0 string or integer (rejects bool/null/obj/arr).
+  (def- valid-rpc-id-p ((v any)) -> bool
+    (or (stringp v) (numberp v)))
+
+  ;; Handles one decoded JSON-RPC 2.0 request object map with strict envelope validation.
+  (def- handle-request ((req (map str any))) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((jver (if (has req "jsonrpc") (get req "jsonrpc") nil))
+           (has-m (has req "method"))
+           (raw-m (if has-m (get req "method") nil))
+           (has-id (has req "id"))
+           (raw-id (if has-id (get req "id") nil))
+           (id-ok (or (not has-id) (valid-rpc-id-p raw-id)))
+           (resp-id (if (and has-id id-ok) raw-id (j/json-null)))
+           (has-p (has req "params"))
+           (raw-p (if has-p (get req "params") (make-map))))
+      (cond
+        ((or (not (stringp jver)) (not (equal jver "2.0"))
+             (not has-m) (not (stringp raw-m)) (fx= (len raw-m) 0)
+             (not id-ok))
+         (emit-error resp-id -32600 "Invalid Request"))
+        ((and has-p (not (mapp raw-p)))
+         (if (not has-id) 0 (emit-error resp-id -32602 "Invalid params: expected object")))
+        ((not has-id) 0)
+        (t
+         (let ((method raw-m)
+               (params raw-p))
+           (cond
+             ((equal method "initialize")
+              (let* ((pv (negotiate-version (j/jget-str params "protocolVersion" "")))
+                     (caps (put (put (make-map)
+                                  "tools" (put (make-map) "listChanged" (j/json-false)))
+                                  "prompts" (put (make-map) "listChanged" (j/json-false))))
+                     (info (put (put (make-map) "name" "alien-migrate") "version" (server-version)))
+                     (res (put (put (put (put (make-map)
+                                "protocolVersion" pv)
+                                "capabilities" caps)
+                                "serverInfo" info)
+                                "instructions" (server-instructions))))
+                (emit-result resp-id res)))
+             ((equal method "ping")
+              (emit-result resp-id (make-map)))
+             ((equal method "tools/list")
+              (emit-result resp-id (put (make-map) "tools" (build-tools-list))))
+             ((equal method "tools/call")
+              (if (and (has params "arguments") (not (mapp (get params "arguments"))))
+                (emit-error resp-id -32602 "Invalid params: arguments must be an object")
+                (emit-result resp-id (dispatch-tool-call params))))
+             ((equal method "prompts/list")
+              (emit-result resp-id (put (make-map) "prompts" (build-prompts-list))))
+             ((equal method "prompts/get")
+              (if (and (has params "arguments") (not (mapp (get params "arguments"))))
+                (emit-error resp-id -32602 "Invalid params: arguments must be an object")
+                (let ((pr (handle-prompts-get params)))
+                  (if (at pr 0)
+                    (emit-result resp-id (at pr 1))
+                    (emit-error resp-id -32602 (at pr 1))))))
+             ((equal method "resources/list")
+              (emit-result resp-id (put (make-map) "resources" (vec))))
+             (t
+              (emit-error resp-id -32601 (cat "Method not found: " method)))))))))
+
+  ;; Reads newline-delimited JSON-RPC 2.0 messages from stdin until EOF.
+  (def- serve-loop () -> i64 (!io !fs-ro !fs !exec !try)
+    (let ((ln (read-line)))
+      (if (null ln)
+        0
+        (let ((trimmed (s/trim ln)))
+          (if (fx> (len trimmed) 0)
+            (let ((dec (j/decode trimmed)))
+              (cond
+                ((not (eq (car dec) 'ok))
+                 (emit-error (j/json-null) -32700 "Parse error"))
+                ((not (mapp (cdr dec)))
+                 (emit-error (j/json-null) -32600 "Invalid Request"))
+                (t (handle-request (cdr dec)))))
+            0)
+          (serve-loop)))))
+
+  ;; Starts the alien-migrate MCP server over stdio and returns exit code 0 on EOF.
+  (def run-mcp-server () -> i64 (!io !fs-ro !fs !exec !try)
+    (serve-loop)))

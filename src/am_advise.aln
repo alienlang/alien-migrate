@@ -1,0 +1,274 @@
+;;; src/am_advise.aln -- Deterministic convert-and-optimize advisor and playbook for LLM agents.
+;;; Converts scan and benchmark JSON receipts into strategy recommendations, levers, gates, and templates.
+(module am_advise
+  (export advise-from-receipts format-advice-report playbook-text)
+  (import str :as s)
+  (import sjson :as j)
+  (import am_spec :as sp)
+  (import am_init :as ini)
+
+  ;; Normalizes scan/bench target string into canonical python|node|wasm.
+  (def- norm-target ((raw str)) -> str
+    (cond
+      ((or (equal raw "node") (equal raw "js") (equal raw "javascript")
+           (equal raw "ts") (equal raw "typescript")) "node")
+      ((or (equal raw "wasm") (equal raw "wasm32") (equal raw "wasm32-none")) "wasm")
+      (t "python")))
+
+  ;; Sanitizes a seam function name into a valid migrate-slice identifier via am_init rules.
+  (def- sanitize-slice-name ((nm str)) -> str
+    (let ((base (ini/norm-slice-name nm "hot_slice")))
+      (if (equal base "hot_slice") base (ini/norm-slice-name (cat base "_slice") "hot_slice"))))
+
+  ;; Counts candidates flagged chatty (true) or graded C.
+  (def- count-chatty ((cands (vec any)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((c (at cands i))
+             (ch (j/jget-bool c "chatty" nil))
+             (gr (j/jget-str c "grade" "")))
+        (count-chatty cands (fx+ i 1) n (if (or ch (equal gr "C")) (fx+ acc 1) acc)))))
+
+  ;; Returns the first candidate map whose grade is not D, or nil if none exist.
+  (def- first-non-d ((cands (vec any)) (i i64) (n i64)) -> any
+    (if (fx>= i n)
+      nil
+      (let ((c (at cands i)))
+        (if (not (equal (j/jget-str c "grade" "D") "D"))
+          c
+          (first-non-d cands (fx+ i 1) n)))))
+
+  ;; True when candidate name or file hints at parsing/lexing/tokenizing work.
+  (def- parser-hint-p ((nm str) (fl str)) -> bool
+    (or (s/contains nm "load") (s/contains nm "parse") (s/contains nm "lex")
+        (s/contains nm "scan") (s/contains nm "decode") (s/contains nm "token")
+        (s/contains fl "parse") (s/contains fl "lex") (s/contains fl "toml")
+        (s/contains fl "json") (s/contains fl "codec")))
+
+  ;; True when candidate name or file hints at float/vector/numeric kernel work.
+  (def- numeric-hint-p ((nm str) (fl str)) -> bool
+    (or (s/contains nm "dot") (s/contains nm "norm") (s/contains nm "sum")
+        (s/contains nm "mat") (s/contains nm "saxpy") (s/contains nm "conv")
+        (s/contains nm "vec") (s/contains nm "fft") (s/contains fl "math")
+        (s/contains fl "stats") (s/contains fl "linalg")))
+
+  ;; Appends item v to vector vec0 only when flag is true.
+  (def- push-if ((vec0 (vec any)) (flag bool) (v str)) -> (vec any)
+    (if flag (vec-push vec0 v) vec0))
+
+  ;; Chooses optimization strategy label from scan hints and optional benchmark receipt.
+  (def- choose-strategy ((has-seam bool) (seam-nm str) (seam-fl str) (chatty-cnt i64)
+                         (has-bench bool) (has-calls bool) (speedup f64) (call-red f64)) -> str
+    (cond
+      ((and has-bench (not (f64< speedup 3.0))
+            (or (not has-calls) (not (f64< call-red 50.0)) (not (f64< speedup 10.0))))
+       "keep-and-verify")
+      ((not has-seam) "need-workload-scan")
+      ((and (parser-hint-p seam-nm seam-fl) (fx>= chatty-cnt 1)) "coalesced-event-tape")
+      ((numeric-hint-p seam-nm seam-fl) "simd-numeric-slice")
+      (t "coalesced-coarse-loop")))
+
+  ;; Builds concrete optimization lever tags based on seam type, target, chatty leaves, and bench receipt.
+  (def- build-levers ((tgt str) (strategy str) (chatty-cnt i64) (has-bench bool) (has-calls bool)
+                      (speedup f64) (call-red f64) (mem-red f64) (alien-cv f64)) -> (vec any)
+    (let* ((l0 (vec "enable_verify_ir"))
+           (l1 (push-if l0 (or (fx> chatty-cnt 0) (and has-bench (f64< speedup 3.0)))
+                        "coalesce_chatty_leaves_into_caller"))
+           (l2 (push-if l1 (equal strategy "coalesced-event-tape")
+                        "emit_flat_event_tape_single_ffi_call"))
+           (l3 (push-if l2 (equal strategy "simd-numeric-slice")
+                        "enable_allow_fp_simd_for_f64_loops"))
+           (l4 (push-if l3 (and (equal tgt "python") (not (equal strategy "need-workload-scan")))
+                        "enable_gil_release_on_immutable_buffers"))
+           (l5 (push-if l4 (and has-bench (f64< mem-red 20.0) (f64< speedup 10.0))
+                        "move_intermediate_allocs_to_alien_scratch_or_tape"))
+           (l6 (push-if l5 (and has-bench has-calls (f64< call-red 50.0) (f64< speedup 10.0))
+                        "hoist_loop_across_ffi_boundary"))
+           (l7 (push-if l6 (and has-bench (f64> alien-cv 10.0))
+                        "increase_bench_rounds_high_cv"))
+           (l8 (push-if l7 (equal strategy "need-workload-scan")
+                        "run_migrate_scan_on_representative_workload")))
+      l8))
+
+  ;; Emits a validated migrate.sexp template for the recommended slice name, target, and mode.
+  (def- emit-manifest-template ((slice-nm str) (tgt str) (mode str) (seam-nm str) (use-simd bool)) -> str !try
+    (let* ((simd-s (if use-simd " (allow-fp-simd t)" ""))
+           (fn-nm (ini/norm-ident seam-nm "hot_entry"))
+           (c-nm (ini/norm-c-ident fn-nm))
+           (src-nm (cat slice-nm (if (equal mode "alien-s") ".als" ".aln")))
+           (fb-ln (if (equal tgt "wasm") "" "  (fallback-env \"ALIEN_MIGRATE_FALLBACK\")\n"))
+           (gil-ln (if (equal tgt "python") "\n      (gil-release t)" ""))
+           (raw (cat "(migrate-slice\n"
+                     "  (name \"" slice-nm "\")\n"
+                     "  (target " tgt ")\n"
+                     "  (mode " mode ")\n"
+                     "  (source \"" src-nm "\")\n"
+                     "  (host-module \"" slice-nm "\")\n"
+                     fb-ln
+                     "  (opt \"-O2\")\n"
+                     "  (verify-ir t)" simd-s "\n"
+                     "  (exports\n"
+                     "    (fn \"" fn-nm "\"\n"
+                     "      (c-name \"" c-nm "\")\n"
+                     "      (params (src bytes))\n"
+                     "      (return i64)" gil-ln ")))\n"))
+           (pr (sp/parse-slice-spec raw)))
+      (if (at pr 0)
+        raw
+        (cat "(migrate-slice\n"
+             "  (name \"hot_slice\")\n"
+             "  (target " tgt ")\n"
+             "  (mode alien-s)\n"
+             "  (source \"hot_slice.als\")\n"
+             "  (host-module \"hot_slice\")\n"
+             fb-ln
+             "  (opt \"-O2\")\n"
+             "  (verify-ir t)\n"
+             "  (exports\n"
+             "    (fn \"hot_entry\"\n"
+             "      (c-name \"am_k_hot_entry\")\n"
+             "      (params (src bytes))\n"
+             "      (return i64)" gil-ln ")))\n"))))
+
+  ;; Builds deterministic advice map from optional scan-map and bench-map JSON maps.
+  (def advise-from-receipts ((scan-map any) (bench-map any)) -> (map str any) !try
+    (let* ((has-scan (mapp scan-map))
+           (has-bench (mapp bench-map))
+           (raw-tgt (cond
+                      ((and has-scan (has scan-map "target")) (j/jget-str scan-map "target" "python"))
+                      ((and has-bench (has bench-map "target")) (j/jget-str bench-map "target" "python"))
+                      (t "python")))
+           (tgt (norm-target raw-tgt))
+           (cands (if has-scan (j/jget-vec scan-map "candidates" (vec)) (vec)))
+           (coals (if has-scan (j/jget-vec scan-map "coalesce_seams" (vec)) (vec)))
+           (chatty-cnt (count-chatty cands 0 (len cands) 0))
+           (top-seam (cond
+                       ((fx> (len coals) 0) (at coals 0))
+                       ((fx> (len cands) 0) (first-non-d cands 0 (len cands)))
+                       (t nil)))
+           (has-seam (mapp top-seam))
+           (seam-nm (if has-seam (j/jget-str top-seam "name" "") ""))
+           (seam-fl (if has-seam (j/jget-str top-seam "file" "") ""))
+           (speedup (if has-bench (j/jget-f64 bench-map "speedup_x" 0.0) 0.0))
+           (has-calls (and has-bench (equal tgt "python") (has bench-map "call_reduction_pct")))
+           (call-red (if has-calls (j/jget-f64 bench-map "call_reduction_pct" 0.0) 0.0))
+           (mem-red (if has-bench (j/jget-f64 bench-map "mem_reduction_pct" 0.0) 0.0))
+           (alien-cv (if has-bench (j/jget-f64 bench-map "alien_cv_pct" 0.0) 0.0))
+           (strategy (choose-strategy has-seam seam-nm seam-fl chatty-cnt has-bench has-calls speedup call-red))
+           (mode "alien-s")
+           (levers (build-levers tgt strategy chatty-cnt has-bench has-calls speedup call-red mem-red alien-cv))
+           (gates (put (put (put (put (make-map)
+                        "verify_mismatches" 0)
+                        "suite_parity_required" (j/json-true))
+                        "min_coarse_speedup_x" 3.0)
+                        "max_cv_pct" 10.0))
+           (slice-nm (sanitize-slice-name seam-nm))
+           (use-simd (equal strategy "simd-numeric-slice"))
+           (tmpl (emit-manifest-template slice-nm tgt mode seam-nm use-simd))
+           (seam-out (if has-seam
+                       (put (put (put (make-map)
+                             "name" seam-nm)
+                             "file" seam-fl)
+                             "cum_ms" (j/jget-f64 top-seam "cum_ms" 0.0))
+                       (j/json-null)))
+           (reason (cond
+                     ((equal strategy "keep-and-verify")
+                      (cond
+                        ((and has-calls (not (f64< call-red 50.0)))
+                         "Measured gain meets coarse speedup and call-reduction targets; keep slice and verify parity.")
+                        ((not has-calls)
+                         "Measured speedup meets coarse target (host call-count telemetry is unavailable for this target); keep slice and verify parity.")
+                        (t
+                         "Measured speedup is at least 10x coarse target (call-reduction gate waived); keep slice and verify parity.")))
+                     ((equal strategy "coalesced-event-tape")
+                      "Parser/scanner seam with chatty leaves detected; coalesce into one GIL-free event-tape call.")
+                     ((equal strategy "simd-numeric-slice")
+                      "Numeric loop seam detected; compile zero-GC Typed Alien-S with --allow-fp-simd over zero-copy buffers.")
+                     ((equal strategy "coalesced-coarse-loop")
+                      "Coarse non-dynamic seam detected; move the enclosing loop into Alien-S to minimize FFI crossings.")
+                     (t "Provide a representative scan JSON receipt to rank coarse seams before porting."))))
+      (put (put (put (put (put (put (put (put (make-map)
+        "recommended_seam" seam-out)
+        "recommended_mode" mode)
+        "strategy" strategy)
+        "reason" reason)
+        "chatty_leaf_count" chatty-cnt)
+        "levers" levers)
+        "acceptance_gates" gates)
+        "manifest_template" tmpl)))
+
+  ;; Formats vector of string tags as a bullet list.
+  (def- fmt-lever-lines ((xs (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (fmt-lever-lines xs (fx+ i 1) n (cons (cat "  - " (str (at xs i)) "\n") acc))))
+
+  ;; Formats an advice map into a concise 7-bit ASCII bullet report.
+  (def format-advice-report ((adv (map str any))) -> str
+    (let* ((seam (get adv "recommended_seam"))
+           (seam-s (if (mapp seam)
+                     (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", "
+                          (s/fmt-f64-2 (j/jget-f64 seam "cum_ms" 0.0)) " ms inclusive)")
+                     "none yet (run scan first)"))
+           (levs (j/jget-vec adv "levers" (vec)))
+           (head (list (cat "=== alien-migrate Convert + Optimize Advice ===\n"
+                            "- Recommended seam: " seam-s "\n"
+                            "- Recommended mode: " (j/jget-str adv "recommended_mode" "alien-s") "\n"
+                            "- Strategy: " (j/jget-str adv "strategy" "") "\n"
+                            "- Chatty leaves flagged: " (str (j/jget-int adv "chatty_leaf_count" 0)) "\n"
+                            "- Rationale: " (j/jget-str adv "reason" "") "\n"
+                            "- Optimization levers:\n")))
+           (with-levs (fmt-lever-lines levs 0 (len levs) head))
+           (tail (cons (cat "- Acceptance gates: verify_mismatches=0, suite_parity_required=true, "
+                            "min_coarse_speedup_x=3.0, max_cv_pct=10.0\n"
+                            "\nSuggested migrate.sexp template:\n"
+                            (j/jget-str adv "manifest_template" ""))
+                       with-levs)))
+      (s/join-nonempty (reverse tail) "")))
+
+  ;; Returns concise convert-and-optimize guidance for the requested playbook topic.
+  (def playbook-text ((topic str)) -> str
+    (let ((t0 (if (fx= (len topic) 0) "overview" topic)))
+      (cond
+        ((equal t0 "manifest")
+         (cat "Manifest rules (migrate.sexp):\n"
+              "- Top-level form: (migrate-slice (name \"...\") (target python|node|wasm) (mode alien-s|alien-lib) ...)\n"
+              "- Valid param types: i64, int, u64, f64, bool, bytes, mut-bytes, str, f64-slice, mut-f64-slice, i64-slice, mut-i64-slice.\n"
+              "- Valid return types: i64, int, u64, f64, bool, void, err-i64.\n"
+              "- Never put leading underscores in slice or fn names; avoid Python/JS/C/wrapper keywords (then, BACKEND, memory, etc.).\n"
+              "- (gil-release t) is rejected on writable mut-* buffer parameters.\n"
+              "- Include (fallback-env \"ALIEN_MIGRATE_FALLBACK\") on python/node (omitted on wasm) and (verify-ir t).\n"))
+        ((equal t0 "alien-s")
+         (cat "Typed Alien-S (.als) optimization rules:\n"
+              "- Zero GC, zero libc, zero TLS, zero C compiler (100% Pure Alien-S abi3/N-API/wasm32 bridges).\n"
+              "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF, and Wasm32.\n"
+              "- Pass caller-owned scratch slices instead of (local-buf ...) inside framed functions that call-leaf.\n"
+              "- Use explicit iterative stacks for nested parsers to avoid worker-thread stack overflow.\n"))
+        ((equal t0 "alien-lib")
+         (cat "Hosted Pure-Alien (.aln --lib) rules:\n"
+              "- Uses full Alien stdlib with automatic <name>_alien_lib_init() in PyInit_<mod>.\n"
+              "- Prefer zero-copy c-bytes-view / c-mut-bytes instead of copying buffers.\n"
+              "- On x86-64-linux uses --lib-tc=r15; on Darwin/Linux ARM64 omits --lib-tc automatically.\n"
+              "- Note: fixnum domain for i64 in alien-lib is signed 61-bit (-(1<<60)..(1<<60)-1).\n"))
+        ((equal t0 "event-tape")
+         (cat "Coalesced event-tape pattern (best for parsers/codecs):\n"
+              "- Never call native scanners per token or per line from Python/Node (chatty FFI caps gains near 1.1x).\n"
+              "- Scan the whole document in one GIL-free Alien-S call writing flat fixed-width records into a tape buffer.\n"
+              "- Materialize host dict/list/str objects in a single zero-C Typed Alien-S loop via (als-extra \"...\") and (custom-als \"...\").\n"
+              "- Fall back cleanly to the reference implementation on syntax errors, lone surrogates, or custom callbacks.\n"))
+        ((equal t0 "optimize-loop")
+         (cat "Iterative Convert + Optimize loop:\n"
+              "- Step 1: migrate_scan -> find Grade [A] coarse seams and Grade [C] chatty leaves.\n"
+              "- Step 2: migrate_advise -> pick strategy (coalesced-event-tape, simd-numeric-slice, coalesced-coarse-loop).\n"
+              "- Step 3: migrate_build with -O2 and --verify-ir (100% zero-C).\n"
+              "- Step 4: migrate_verify (0 mismatches) + migrate_suite_parity (fallback=1 vs 0 both pass).\n"
+              "- Step 4.5: migrate_mutate (alien-pit gate) -> kill survived_mutants by hardening tests or simplifying dead branches.\n"
+              "- Step 5: migrate_bench -> if speedup < 3.0x or call_reduction < 50%, coalesce caller loop and repeat.\n"
+              "- Step 6: if alien_cv_pct > 10%, increase --rounds/--inner before trusting medians.\n"
+              "- Step 7: migrate_scorecard + migrate_render for final review.\n"))
+        (t
+         (cat "alien-migrate Convert + Optimize Overview:\n"
+              "- Topics: overview, manifest, alien-s, alien-lib, event-tape, optimize-loop.\n"
+              "- Core rule: profile first, coalesce chatty leaves, verify semantic cliffs, prove speedup with interleaved A/B medians.\n"
+              "- Always keep ALIEN_MIGRATE_FALLBACK=1 rollback working.\n"
+              "- Typical targets: >= 3.0x coarse speedup, >= 50% call reduction, 0 verify mismatches, CV <= 10%.\n"))))))

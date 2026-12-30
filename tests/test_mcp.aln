@@ -1,0 +1,326 @@
+#!/usr/bin/env alien-run
+;;; tests/test_mcp.aln -- End-to-end stdio JSON-RPC 2.0 tests for `build/alien-migrate mcp`.
+;;; Covers handshake, notifications, tools/list, prompts/list, prompts/get, all 10 tools, and errors.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_mutate :as mut)
+
+;; Asserts ok is truthy, printing [PASS] or [FAIL] and returning ok.
+(def- chk ((ok bool) (label str)) -> bool !io
+  (if ok
+    (progn (write-stdout (cat "[PASS] " label "\n")) t)
+    (progn (print-err (cat "[FAIL] " label)) nil)))
+
+;; Builds a newline-terminated JSON-RPC 2.0 request line.
+(def- req-line ((id i64) (method str) (params any)) -> str
+  (cat (j/encode (put (put (put (put (make-map) "jsonrpc" "2.0") "id" id) "method" method) "params" params)) "\n"))
+
+;; Builds a tools/call params object for tool name and args map.
+(def- call-params ((nm str) (args (map str any))) -> (map str any)
+  (put (put (make-map) "name" nm) "arguments" args))
+
+;; Splits non-empty output lines into a vector of decoded JSON maps.
+(def- decode-lines ((ls (list str)) (acc (vec any))) -> (vec any)
+  (if (null ls)
+    acc
+    (let ((t0 (s/trim (car ls))))
+      (if (fx= (len t0) 0)
+        (decode-lines (cdr ls) acc)
+        (let ((d (j/decode t0)))
+          (decode-lines (cdr ls) (if (and (eq (car d) 'ok) (mapp (cdr d))) (vec-push acc (cdr d)) acc)))))))
+
+;; Finds the decoded response map with matching integer id, or nil if absent.
+(def- find-by-id ((rs (vec any)) (target i64) (i i64) (n i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((r (at rs i)))
+      (if (and (has r "id") (not (j/json-null-p (get r "id"))) (fx= (j/jget-int r "id" -999) target))
+        r
+        (find-by-id rs target (fx+ i 1) n)))))
+
+;; True when tool response r has result.isError == false and text contains needle.
+(def- tool-ok-contains-p ((r any) (needle str)) -> bool
+  (if (not (mapp r))
+    nil
+    (let* ((res (j/jget-map r "result" (make-map)))
+           (is-err (j/jget-bool res "isError" t))
+           (cont (j/jget-vec res "content" (vec)))
+           (txt (if (fx> (len cont) 0) (j/jget-str (at cont 0) "text" "") "")))
+      (and (not is-err) (s/contains txt needle)))))
+
+;; True when tool response r has result.isError == true.
+(def- tool-err-p ((r any)) -> bool
+  (and (mapp r) (j/jget-bool (j/jget-map r "result" (make-map)) "isError" nil)))
+
+;; Checks that tools/list exposes all 12 tools, compact schema, and explicit JSON boolean readOnly/destructive/openWorld annotations.
+(def- check-tools-list-loop ((ts (vec any)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((t0 (at ts i))
+           (nm (j/jget-str t0 "name" ""))
+           (ann (j/jget-map t0 "annotations" (make-map)))
+           (has-all (and (has ann "readOnlyHint") (has ann "destructiveHint") (has ann "openWorldHint")))
+           (all-bool (and has-all
+                          (j/json-bool-p (get ann "readOnlyHint"))
+                          (j/json-bool-p (get ann "destructiveHint"))
+                          (j/json-bool-p (get ann "openWorldHint"))))
+           (ro (j/jget-bool ann "readOnlyHint" nil))
+           (des (j/jget-bool ann "destructiveHint" nil))
+           (ow (j/jget-bool ann "openWorldHint" nil))
+           (want-ro (or (equal nm "migrate_advise") (equal nm "migrate_playbook")))
+           (want-des (not want-ro))
+           (want-ow (not (or (equal nm "migrate_advise") (equal nm "migrate_playbook")
+                             (equal nm "migrate_init") (equal nm "migrate_scorecard")))))
+      (if (and all-bool (eq ro want-ro) (eq des want-des) (eq ow want-ow))
+        (check-tools-list-loop ts (fx+ i 1) n)
+        nil))))
+
+(def- check-tools-list ((r any)) -> bool !io
+  (let* ((res (if (mapp r) (j/jget-map r "result" (make-map)) (make-map)))
+         (tools (j/jget-vec res "tools" (vec)))
+         (raw (j/encode res))
+         (names (cat (j/encode tools)))
+         (all-12 (and (fx= (len tools) 12)
+                      (s/contains names "migrate_scan")
+                      (s/contains names "migrate_advise")
+                      (s/contains names "migrate_init")
+                      (s/contains names "migrate_build")
+                      (s/contains names "migrate_pack")
+                      (s/contains names "migrate_verify")
+                      (s/contains names "migrate_suite_parity")
+                      (s/contains names "migrate_bench")
+                      (s/contains names "migrate_scorecard")
+                      (s/contains names "migrate_render")
+                      (s/contains names "migrate_playbook")
+                      (s/contains names "migrate_mutate")))
+         (ro-ok (and (fx= (len tools) 12) (check-tools-list-loop tools 0 (len tools)))))
+    (and (chk all-12 "mcp tools/list: exposes all 12 migrate_* tools")
+         (chk ro-ok "mcp tools/list: readOnlyHint is true ONLY on migrate_advise and migrate_playbook")
+         (chk (fx< (len raw) 12000) (cat "mcp tools/list: compact schema (" (str (len raw)) " chars < 12000)")))))
+
+;; Writes small reference repo, math_stats_ref.py, and isolated .als copy for live MCP tool calls.
+(def- setup-fixtures ((tmp str)) -> (vec str) (!fs-ro !fs !try)
+  (let* ((rdir (sh/path-join tmp "repo"))
+         (refd (sh/path-join tmp "refs"))
+         (pdir (sh/path-join tmp "pit_ms"))
+         (_m1 (sh/mkdir-p rdir))
+         (_m2 (sh/mkdir-p refd))
+         (_m3 (sh/mkdir-p pdir))
+         (_w1 (sh/write-atomic (sh/path-join rdir "work.py")
+                (cat "def leaf(x):\n    return (x * 5 + 3) & 255\n\n"
+                     "def parse_items(n):\n    acc = 0\n    for i in range(n):\n        acc += leaf(i)\n    return acc\n")
+                nil))
+         (_w2 (sh/write-atomic (sh/path-join refd "math_stats_ref.py")
+                (cat "def sum_bytes(buf): return sum(buf)\n"
+                     "def count_byte(buf, target): return sum(1 for b in buf if b == target)\n"
+                     "def dot_f64(a, b):\n    acc = 0.0\n    for i in range(min(len(a), len(b))): acc += a[i] * b[i]\n    return acc\n"
+                     "def saxpy_inplace(alpha, x, y):\n"
+                     "    if len(x) != len(y): raise ValueError('len')\n"
+                     "    for i in range(len(x)): y[i] = alpha * x[i] + y[i]\n"
+                     "    return len(x)\n")
+                nil))
+         (_w3 (sh/write-atomic (sh/path-join rdir "parity_chk.py")
+                (cat "import os, sys\n"
+                     "v = os.environ.get('ALIEN_MIGRATE_FALLBACK', '')\n"
+                     "assert v in ('0', '1')\n"
+                     "print('PARITY_OK_' + v)\n")
+                nil))
+         (_w4 (sh/write-atomic (sh/path-join pdir "stats_s.als")
+                (sh/read-file-or "examples/math_stats/stats_s.als" "") nil))
+         (_w5 (sh/write-atomic (sh/path-join pdir "migrate.sexp")
+                (sh/read-file-or "examples/math_stats/migrate.sexp" "") nil)))
+    (vec rdir refd pdir)))
+
+;; Runs all MCP protocol, prompt, tool, and negative-control checks.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
+         (py (sh/getenv-or "PYTHON3" "python3"))
+         (bin "build/alien-migrate")
+         (has-pit (at (mut/resolve-pit-bin "") 0))
+         (tmp (sh/mktemp-dir "am-mcp-test-"))
+         (fix (setup-fixtures tmp))
+         (rdir (at fix 0))
+         (refd (at fix 1))
+         (pdir (at fix 2))
+         (mout (sh/path-join tmp "out_math"))
+         (iout (sh/path-join tmp "init_demo"))
+         (iout-scan (sh/path-join tmp "init_wasm_scan"))
+         (wscan-p (sh/path-join tmp "wasm_scan.json"))
+         (_wws (sh/write-atomic wscan-p "{\"target\":\"wasm\",\"candidates\":[{\"name\":\"hot_fn\",\"grade\":\"A\",\"file\":\"a.js\"}]}\n" nil))
+         (bad-sc-p (sh/path-join tmp "bad_receipt.json"))
+         (_wbsc (sh/write-atomic bad-sc-p "{\"label\":\"lie\",\"speedup_x\":99.0,\"baseline_median_ms\":1.0,\"alien_median_ms\":1.0}\n" nil))
+         (bad-ren-p (sh/path-join tmp "should_not_exist.py"))
+         (par-mark (sh/path-join tmp "parity_should_not_run"))
+         (dout (sh/path-join tmp "dist_math"))
+         (sout (sh/path-join tmp "svg_out"))
+         (pout (sh/path-join tmp "out_pit"))
+         (bj (sh/path-join tmp "bench.json"))
+         (pj (sh/path-join tmp "pit.json"))
+         (env (list (cons "ALIEN_DIR" adir) (cons "PYTHON3" py) (cons "CC" "/nonexistent/cc")))
+         (req
+           (cat
+             (req-line 1 "initialize" (put (make-map) "protocolVersion" "2025-11-25"))
+             (j/encode (put (put (make-map) "jsonrpc" "2.0") "method" "notifications/initialized")) "\n"
+             (req-line 2 "ping" (make-map))
+             (req-line 3 "tools/list" (make-map))
+             (req-line 4 "prompts/list" (make-map))
+             (req-line 5 "prompts/get" (put (put (make-map) "name" "convert-and-optimize")
+                                            "arguments" (put (put (make-map) "repo" rdir) "workload" "run()")))
+             (req-line 6 "prompts/get" (put (put (make-map) "name" "coalesce-chatty-slice")
+                                            "arguments" (put (make-map) "slice_dir" mout)))
+             (req-line 7 "tools/call" (call-params "migrate_playbook" (put (make-map) "topic" "event-tape")))
+             (req-line 8 "tools/call" (call-params "migrate_scan"
+                                        (put (put (put (make-map) "repo" rdir) "pythonpath" rdir)
+                                             "workload" "import work; work.parse_items(3000)")))
+             (req-line 9 "tools/call" (call-params "migrate_advise"
+                                        (put (make-map) "scan_json"
+                                             "{\"candidates\":[{\"name\":\"leaf\",\"file\":\"p.py\",\"chatty\":true,\"grade\":\"C\"}],\"coalesce_seams\":[{\"name\":\"parse_doc\",\"file\":\"p.py\",\"cum_ms\":4.2}]}")))
+             (req-line 10 "tools/call" (call-params "migrate_build"
+                                         (put (put (make-map) "spec" "examples/math_stats/migrate.sexp") "out" mout)))
+             (req-line 11 "tools/call" (call-params "migrate_verify"
+                                         (put (put (put (put (put (make-map)
+                                           "spec" "examples/math_stats/migrate.sexp")
+                                           "out" mout) "ref" "math_stats_ref")
+                                           "ref_dir" refd) "fuzz_cases" 25)))
+             (req-line 12 "tools/call" (call-params "migrate_suite_parity"
+                                         (put (put (put (make-map)
+                                           "work_dir" rdir)
+                                           "fallback_env" "ALIEN_MIGRATE_FALLBACK")
+                                           "cmd" (cat py " parity_chk.py"))))
+             (req-line 13 "tools/call" (call-params "migrate_bench"
+                                         (put (put (put (put (put (put (put (put (make-map)
+                                           "pythonpath" (cat mout ":" refd))
+                                           "setup" "import array, math_stats, math_stats_ref; a = array.array('d', [float(i % 13) for i in range(1024)]); b = array.array('d', [float(i % 7) for i in range(1024)])")
+                                           "baseline_stmt" "math_stats_ref.dot_f64(a, b)")
+                                           "alien_stmt" "math_stats.dot_f64(a, b)")
+                                           "rounds" 5) "inner" 10) "label" "mcp_dot_f64") "json_out" bj)))
+             (req-line 14 "tools/call" (call-params "migrate_scorecard"
+                                         (put (put (put (make-map) "inputs" (vec bj)) "min_speedup" 1.0) "svg_dir" sout)))
+             (req-line 15 "tools/call" (call-params "migrate_render"
+                                         (put (make-map) "file" "examples/tomli_pilot/tomli_scanners.als")))
+             (req-line 19 "tools/call" (call-params "migrate_init"
+                                         (put (put (put (make-map) "out" iout) "name" "mcp_demo") "target" "wasm")))
+             (req-line 20 "tools/call" (call-params "migrate_pack"
+                                         (put (put (put (put (make-map)
+                                           "spec" "examples/math_stats/migrate.sexp")
+                                           "out" mout) "dist" dout) "version" "0.4.0")))
+             (req-line 16 "tools/call" (call-params "migrate_mutate"
+                                         (put (put (put (put (put (put (put (make-map)
+                                           "target" (sh/path-join pdir "stats_s.als"))
+                                           "build_cmd" (cat bin " build --spec " (sh/path-join pdir "migrate.sexp")
+                                                            " --out " pout " --alien-dir " adir " --python " py))
+                                           "test_cmd" (cat py " -c \"import sys; sys.path.insert(0, '" pout
+                                                           "'); import math_stats; assert math_stats.sum_bytes(b'\\x01\\x02\\x03') == 6\""))
+                                           "kinds" "boundary,cond_neg")
+                                           "fn" "sum_bytes")
+                                           "min_score" 10000)
+                                           "json_out" pj)))
+             "{bad json\n"
+             (req-line 17 "nonexistent/method" (make-map))
+             (req-line 18 "tools/call" (call-params "migrate_bogus" (make-map)))
+             "{\"jsonrpc\":\"1.0\",\"id\":21,\"method\":\"ping\"}\n"
+             "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n"
+             "{}\n"
+             (req-line 22 "tools/call" (call-params "migrate_bench" (make-map)))
+             (req-line 23 "tools/call" (call-params "migrate_scorecard" (put (put (make-map) "inputs" (vec bad-sc-p)) "min_speedup" 3.0)))
+             (req-line 24 "tools/call" (call-params "migrate_render"
+                                         (put (put (put (make-map) "file" "examples/tomli_pilot/tomli_scanners.als")
+                                              "python" "/nonexistent/python") "out" bad-ren-p)))
+             (req-line 25 "tools/call" (call-params "migrate_init"
+                                         (put (put (make-map) "out" iout-scan) "scan" wscan-p)))
+             (req-line 26 "tools/call" (call-params "migrate_suite_parity"
+                                         (put (put (make-map) "work_dir" rdir) "cmd" (cat "touch " par-mark))))
+             "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"prompts/get\",\"params\":{\"name\":\"convert-and-optimize\",\"arguments\":[]}}\n"))
+         (pr (sh/exec-env env (list bin "mcp") req))
+         (rs (decode-lines (s/split-lines (at pr 1)) (vec)))
+         (r1 (find-by-id rs 1 0 (len rs)))
+         (r2 (find-by-id rs 2 0 (len rs)))
+         (r3 (find-by-id rs 3 0 (len rs)))
+         (r4 (find-by-id rs 4 0 (len rs)))
+         (r5 (find-by-id rs 5 0 (len rs)))
+         (r6 (find-by-id rs 6 0 (len rs)))
+         (r7 (find-by-id rs 7 0 (len rs)))
+         (r8 (find-by-id rs 8 0 (len rs)))
+         (r9 (find-by-id rs 9 0 (len rs)))
+         (r10 (find-by-id rs 10 0 (len rs)))
+         (r11 (find-by-id rs 11 0 (len rs)))
+         (r12 (find-by-id rs 12 0 (len rs)))
+         (r13 (find-by-id rs 13 0 (len rs)))
+         (r14 (find-by-id rs 14 0 (len rs)))
+         (r15 (find-by-id rs 15 0 (len rs)))
+         (r16 (find-by-id rs 16 0 (len rs)))
+         (r17 (find-by-id rs 17 0 (len rs)))
+         (r18 (find-by-id rs 18 0 (len rs)))
+         (r19 (find-by-id rs 19 0 (len rs)))
+         (r20 (find-by-id rs 20 0 (len rs)))
+         (r21 (find-by-id rs 21 0 (len rs)))
+         (r22 (find-by-id rs 22 0 (len rs)))
+         (r23 (find-by-id rs 23 0 (len rs)))
+         (r24 (find-by-id rs 24 0 (len rs)))
+         (r25 (find-by-id rs 25 0 (len rs)))
+         (r26 (find-by-id rs 26 0 (len rs)))
+         (r27 (find-by-id rs 27 0 (len rs)))
+         (mut-ok (if has-pit
+                   (and (tool-ok-contains-p r16 "\"mutation_score_pct\": 100")
+                        (tool-ok-contains-p r16 "\"meets_threshold\": true")
+                        (sh/file-p pj))
+                   (and (tool-err-p r16) (s/contains (j/encode r16) "alien-pit binary not found"))))
+         (ok (and
+               (chk (fx= (at pr 0) 0) "mcp server: exits 0 cleanly on EOF")
+               (chk (fx= (len rs) 30) (cat "mcp framing: 30 responses (notification emitted none), got " (str (len rs))))
+               (chk (and (mapp r1) (equal (j/jget-str (j/jget-map (j/jget-map r1 "result" (make-map)) "serverInfo" (make-map)) "name" "") "alien-migrate"))
+                    "mcp initialize: returns serverInfo alien-migrate")
+               (chk (and (mapp r2) (has r2 "result")) "mcp ping: returns empty result")
+               (check-tools-list r3)
+               (chk (and (mapp r4) (fx= (len (j/jget-vec (j/jget-map r4 "result" (make-map)) "prompts" (vec))) 2))
+                    "mcp prompts/list: returns 2 convert+optimize prompts")
+               (chk (and (mapp r5) (s/contains (j/encode r5) "migrate_scan")) "mcp prompts/get: convert-and-optimize")
+               (chk (and (mapp r6) (s/contains (j/encode r6) "event tape")) "mcp prompts/get: coalesce-chatty-slice")
+               (chk (tool-ok-contains-p r7 "event-tape") "mcp tool: migrate_playbook")
+               (chk (tool-ok-contains-p r8 "parse_items") "mcp tool: migrate_scan")
+               (chk (tool-ok-contains-p r9 "coalesced-event-tape") "mcp tool: migrate_advise")
+               (chk (and (tool-ok-contains-p r10 "math_stats") (tool-ok-contains-p r10 "alien-s-abi3"))
+                    "mcp tool: migrate_build (zero-C abi3)")
+               (chk (tool-ok-contains-p r11 "\"mismatches\": 0") "mcp tool: migrate_verify")
+               (chk (tool-ok-contains-p r12 "baseline_rc") "mcp tool: migrate_suite_parity")
+               (chk (and (tool-ok-contains-p r13 "speedup_x") (tool-ok-contains-p r13 "alien_median_ms"))
+                    "mcp tool: migrate_bench")
+               (chk (and (tool-ok-contains-p r14 "Cumulative Migration Scorecard")
+                         (sh/file-p (sh/path-join sout "scorecard-dark.svg"))
+                         (sh/file-p (sh/path-join sout "scorecard-light.svg")))
+                    "mcp tool: migrate_scorecard (with paired dark+light SVGs)")
+               (chk (tool-ok-contains-p r15 "def skip_comment") "mcp tool: migrate_render")
+               (chk (and (tool-ok-contains-p r19 "mcp_demo") (sh/file-p (sh/path-join iout "migrate.sexp")))
+                    "mcp tool: migrate_init (wasm scaffold)")
+               (chk (and (tool-ok-contains-p r20 "\"format\": \"wheel\"") (tool-ok-contains-p r20 "cp311-abi3"))
+                    "mcp tool: migrate_pack (zero-C abi3 wheel)")
+               (chk mut-ok (if has-pit
+                             "mcp tool: migrate_mutate (live alien-pit .als gate 100% killed + JSON out)"
+                             "mcp tool: migrate_mutate (fail-closed install hint when alien-pit absent)"))
+               (chk (s/contains (at pr 1) "-32700") "mcp negative: invalid JSON returns -32700")
+               (chk (and (mapp r17) (fx= (j/jget-int (j/jget-map r17 "error" (make-map)) "code" 0) -32601))
+                    "mcp negative: unknown method returns -32601")
+               (chk (tool-err-p r18) "mcp negative: unknown tool returns isError=true")
+               (chk (and (mapp r21) (fx= (j/jget-int (j/jget-map r21 "error" (make-map)) "code" 0) -32600)
+                         (s/contains (at pr 1) "\"code\":-32600"))
+                    "mcp R2: jsonrpc 1.0, boolean id, and {} return -32600 Invalid Request")
+               (chk (tool-err-p r22) "mcp R2: migrate_bench with missing expressions fails closed")
+               (chk (tool-err-p r23) "mcp R2: migrate_scorecard rejects contradictory speedup receipt")
+               (chk (and (tool-err-p r24) (not (sh/exists-p bad-ren-p)))
+                    "mcp R2: migrate_render validates Python syntax before publishing out")
+               (chk (and (tool-ok-contains-p r25 "wasm")
+                         (s/contains (sh/read-file-or (sh/path-join iout-scan "migrate.sexp") "") "(target wasm)"))
+                    "mcp R2: migrate_init preserves scan target when target arg omitted")
+               (chk (and (tool-err-p r26) (not (sh/exists-p par-mark)))
+                    "mcp R3: migrate_suite_parity requires fallback_env and refuses dispatch without it")
+               (chk (and (mapp r27) (fx= (j/jget-int (j/jget-map r27 "error" (make-map)) "code" 0) -32602))
+                    "mcp R3: prompts/get rejects non-object arguments with -32602")))
+         (_rm (sh/rm-rf tmp)))
+    (if ok
+      (progn (write-stdout "\n[OK] ALL alien-migrate MCP tests passed.\n") 0)
+      (progn (print-err "\n[FAIL] One or more alien-migrate MCP tests failed.") 1))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

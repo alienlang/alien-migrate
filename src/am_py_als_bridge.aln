@@ -235,6 +235,7 @@
   (def- emit-helpers () -> str
     (cat
       "(const-cstr am_e_fixnum \"i64 parameter exceeds 61-bit Alien fixnum range\")\n"
+      "(const-cstr am_e_overlap \"mutable buffer parameters must not overlap\")\n"
       "(const-cstr am_e_init \"alien_lib_init failed\")\n\n"
       "(def- am-set-exc ((sym-addr i64) (msg (slice u8))) -> i64\n"
       "  (let ((es (slice u8) (slice-from-addr sym-addr 8)))\n"
@@ -297,6 +298,13 @@
       "            (let ((s2 (slice u8) (slice-from-addr (+ fp 2) 1)))\n"
       "              (if (= (at s2 0) 0) (return b1))))\n"
       "          (return -1))))))\n\n"
+      "(def- am-ranges-overlap ((a i64) (al i64) (b i64) (bl i64)) -> i64\n"
+      "  (if (or (<= al 0) (<= bl 0)) (return 0))\n"
+      "  (let* ((sa i64 (bit-xor a -9223372036854775808))\n"
+      "         (sb i64 (bit-xor b -9223372036854775808))\n"
+      "         (ea i64 (bit-xor (+ a al) -9223372036854775808))\n"
+      "         (eb i64 (bit-xor (+ b bl) -9223372036854775808)))\n"
+      "    (if (and (< sa eb) (< sb ea)) (return 1) (return 0))))\n\n"
       "(def- am-chk-bytes ((v (ptr PyBuffer) :borrowed) (msg (slice u8))) -> i64\n"
       "  (let* ((cg i32 (py_buf_contig v 67))\n"
       "         (nd i32 (field-get PyBuffer ndim v))\n"
@@ -483,6 +491,43 @@
       (emit-arg-loads n (fx+ i 1)
         (cons (cat "(a_" (str i) " i64 (ptr-load-u64 args " (str i) "))") acc))))
 
+  ;; True when buffer type ty is mutable.
+  (def- mut-buf-param-p ((ty str)) -> bool
+    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+
+  ;; Byte-length expression for buffer param idx of type ty.
+  (def- buf-blen-expr ((idx i64) (ty str)) -> str
+    (if (or (equal ty "bytes") (equal ty "mut-bytes"))
+      (cat "l_" (str idx))
+      (cat "(* l_" (str idx) " 8)")))
+
+  ;; Collects buffer (idx . ty) pairs from ps.
+  (def- collect-buf-params ((ps (list sp/ParamSpec)) (idx i64) (acc (list any))) -> (list any)
+    (if (null ps)
+      (reverse acc)
+      (let ((ty (sp/paramspec-ty (car ps))))
+        (collect-buf-params (cdr ps) (fx+ idx 1)
+          (if (buf-param-p ty) (cons (cons idx ty) acc) acc)))))
+
+  ;; Wraps inner with pairwise overlap checks against head b0 for all items in bs.
+  (def- wrap-overlap-pairs ((b0 any) (bs (list any)) (inner str)) -> str
+    (if (null bs)
+      inner
+      (let* ((b1 (car bs))
+             (rest (wrap-overlap-pairs b0 (cdr bs) inner)))
+        (if (or (mut-buf-param-p (cdr b0)) (mut-buf-param-p (cdr b1)))
+          (cat "(if (!= (call-leaf am-ranges-overlap p_" (str (car b0)) " " (buf-blen-expr (car b0) (cdr b0))
+               " p_" (str (car b1)) " " (buf-blen-expr (car b1) (cdr b1)) ") 0)\n"
+               "  (call-leaf am-set-exc (extern-addr am_exc_value) am_e_overlap)\n"
+               "  " rest ")")
+          rest))))
+
+  ;; Wraps inner with pairwise mutable-buffer aliasing checks across all buffer params bs.
+  (def- wrap-buf-overlaps ((bs (list any)) (inner str)) -> str
+    (if (or (null bs) (null (cdr bs)))
+      inner
+      (wrap-overlap-pairs (car bs) (cdr bs) (wrap-buf-overlaps (cdr bs) inner))))
+
   ;; Emits one METH_FASTCALL Alien-S wrapper leaf (or custom-als trampoline) for export index idx.
   (def- emit-one-pyfn ((f sp/FnSpec) (idx i64) (mode str)) -> str
     (let ((si (str idx)))
@@ -491,7 +536,7 @@
              "  (return (am_cust_" si " self args nargs)))\n\n")
         (let* ((ps (sp/fnspec-params f))
                (n (len ps))
-               (kbody (emit-kernel-call-body f idx mode))
+               (kbody (wrap-buf-overlaps (collect-buf-params ps 0 nil) (emit-kernel-call-body f idx mode)))
                (nested (emit-nested-params si ps 0 mode kbody))
                (body (if (fx= n 0)
                        nested

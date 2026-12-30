@@ -201,6 +201,7 @@
   (def- emit-helpers () -> str
     (cat
       "(const-cstr am_e_fixnum \"i64 parameter exceeds 61-bit Alien fixnum range\")\n"
+      "(const-cstr am_e_overlap \"mutable buffer parameters must not overlap\")\n"
       "(const-cstr am_e_init \"alien_lib_init failed\")\n"
       "(const-cstr am_e_oom \"out of memory copying string argument\")\n\n"
       "(def- am-throw ((env i64) (kind i64) (msg (slice u8))) -> i64\n"
@@ -296,6 +297,13 @@
       "              (progn (ptr-put-u64! out 0 (ptr-load-i64 sv 0)) (return 1))\n"
       "              (return (call-leaf am-throw env 2 msg))))))\n"
       "      (return (call-leaf am-throw env 1 msg)))))\n\n"
+      "(def- am-ranges-overlap ((a i64) (al i64) (b i64) (bl i64)) -> i64\n"
+      "  (if (or (<= al 0) (<= bl 0)) (return 0))\n"
+      "  (let* ((sa i64 (bit-xor a -9223372036854775808))\n"
+      "         (sb i64 (bit-xor b -9223372036854775808))\n"
+      "         (ea i64 (bit-xor (+ a al) -9223372036854775808))\n"
+      "         (eb i64 (bit-xor (+ b bl) -9223372036854775808)))\n"
+      "    (if (and (< sa eb) (< sb ea)) (return 1) (return 0))))\n\n"
       "(def- am-get-bytes-arg ((env i64) (val i64) (out2 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
       "  (alloca-fixed fl (array u8 1) :align 1\n"
       "    (if (and (= (np_is_ta env val fl) 0) (!= (ptr-load-u8 fl 0) 0))\n"
@@ -447,6 +455,43 @@
       (emit-arg-loads n (fx+ i 1)
         (cons (cat "(a_" (str i) " i64 (ptr-load-u64 am_argv " (str i) "))") acc))))
 
+  ;; True when buffer type ty is mutable.
+  (def- mut-buf-param-p ((ty str)) -> bool
+    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+
+  ;; Byte-length expression for buffer param idx of type ty.
+  (def- buf-blen-expr ((idx i64) (ty str)) -> str
+    (if (or (equal ty "bytes") (equal ty "mut-bytes"))
+      (cat "l_" (str idx))
+      (cat "(* l_" (str idx) " 8)")))
+
+  ;; Collects buffer (idx . ty) pairs from ps.
+  (def- collect-buf-params ((ps (list sp/ParamSpec)) (idx i64) (acc (list any))) -> (list any)
+    (if (null ps)
+      (reverse acc)
+      (let ((ty (sp/paramspec-ty (car ps))))
+        (collect-buf-params (cdr ps) (fx+ idx 1)
+          (if (buf-param-p ty) (cons (cons idx ty) acc) acc)))))
+
+  ;; Wraps inner with pairwise overlap checks against head b0 for all items in bs.
+  (def- wrap-overlap-pairs ((b0 any) (bs (list any)) (inner str)) -> str
+    (if (null bs)
+      inner
+      (let* ((b1 (car bs))
+             (rest (wrap-overlap-pairs b0 (cdr bs) inner)))
+        (if (or (mut-buf-param-p (cdr b0)) (mut-buf-param-p (cdr b1)))
+          (cat "(if (!= (call-leaf am-ranges-overlap p_" (str (car b0)) " " (buf-blen-expr (car b0) (cdr b0))
+               " p_" (str (car b1)) " " (buf-blen-expr (car b1) (cdr b1)) ") 0)\n"
+               "  (call-leaf am-throw env 2 am_e_overlap)\n"
+               "  " rest ")")
+          rest))))
+
+  ;; Wraps inner with pairwise mutable-buffer aliasing checks across all buffer params bs.
+  (def- wrap-buf-overlaps ((bs (list any)) (inner str)) -> str
+    (if (or (null bs) (null (cdr bs)))
+      inner
+      (wrap-overlap-pairs (car bs) (cdr bs) (wrap-buf-overlaps (cdr bs) inner))))
+
   ;; Emits one Node-API callback wrapper leaf (or custom-als trampoline) for export index idx.
   (def- emit-one-napifn ((f sp/FnSpec) (idx i64) (mode str)) -> str
     (let ((si (str idx)))
@@ -456,7 +501,7 @@
         (let* ((ps (sp/fnspec-params f))
                (n (len ps))
                (cap (fx+ n 1))
-               (kbody (emit-kernel-call-body f idx mode))
+               (kbody (wrap-buf-overlaps (collect-buf-params ps 0 nil) (emit-kernel-call-body f idx mode)))
                (nested (emit-nested-params si ps 0 mode kbody))
                (body (if (fx= n 0)
                        nested

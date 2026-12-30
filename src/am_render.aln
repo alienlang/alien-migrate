@@ -1,7 +1,7 @@
 ;;; src/am_render.aln -- Target-language readability view renderer for .aln and .als slices.
 ;;; Preserves lexical shadowing, cond tests, exact integer trunc_div/rem, and collision-free Python names.
 (module am_render
-  (export render-als-to-py render-file-for-target build-review-report)
+  (export render-als-to-py render-file-for-target build-review-report validate-rendered-py)
   (import str :as s)
   (import sh :as sh)
 
@@ -523,4 +523,11 @@
                  (cons (cat "--- Original " target " (" orig-path ") ---\n" orig-src "\n\n") a1)
                  a1)))
       (concat-rev
-        (cons (cat "--- Migrated Alien Rendered as " target " ---\n" rendered-src "\n") a2)))))
+        (cons (cat "--- Migrated Alien Rendered as " target " ---\n" rendered-src "\n") a2))))
+
+  ;; Validates Python syntax and bytecode compilation of rendered source text via compile().
+  (def validate-rendered-py ((py-bin str) (view str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((r (sh/exec-cmd (list py-bin "-c" "import sys; compile(sys.stdin.read(), '<render>', 'exec')") view)))
+      (if (fx= (at r 0) 0)
+        (vec t "")
+        (vec nil (cat "rendered Python failed compile(): " (s/trim (at r 2))))))))

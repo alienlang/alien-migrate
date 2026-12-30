@@ -3,7 +3,7 @@
 ;;; validates the generated manifest before writing, and emits a ready-to-compile
 ;;; migrate.sexp plus a typed zero-C Alien-S (.als) skeleton.
 (module am_init
-  (export scaffold-slice)
+  (export scaffold-slice norm-ident norm-slice-name norm-c-ident)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -55,19 +55,19 @@
           (prev-us (ident-norm-loop s0 (fx+ i 1) n t sb))
           (t (ident-norm-loop s0 (fx+ i 1) n t (strbuf-push-byte! sb 95)))))))
 
-  (def- norm-ident ((s0 str) (fallback str)) -> str
+  (def norm-ident ((s0 str) (fallback str)) -> str
     (let ((src (if (fx> (len s0) 0) s0 fallback)))
       (ident-norm-loop src 0 (len src) nil (strbuf-new (fx+ (len src) 4)))))
 
   ;; Normalizes a slice/module name by lowercasing first, then validating against all host targets.
-  (def- norm-slice-name ((s0 str) (fallback str)) -> str
+  (def norm-slice-name ((s0 str) (fallback str)) -> str
     (let ((lo (ascii-lower (norm-ident s0 fallback))))
       (if (and (sp/valid-c-ident-p lo) (not (reserved-scaffold-name-p lo)))
         lo
         (cat "k_" lo))))
 
   ;; Produces a lowercased C/Alien-S symbol prefixed with `am_k_` so generated kernels never collide with C stdlib/POSIX/bridge symbols.
-  (def- norm-c-ident ((host-nm str)) -> str
+  (def norm-c-ident ((host-nm str)) -> str
     (let ((lo (ascii-lower host-nm)))
       (if (s/starts-with lo "am_k_")
         lo

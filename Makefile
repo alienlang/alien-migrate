@@ -4,6 +4,7 @@
 ifeq ($(strip $(ALIEN_DIR)),)
 override ALIEN_DIR := $(shell if [ -x "../alien/build/alien" ]; then printf '%s' "../alien"; elif a=$$(command -v alien 2>/dev/null); then rp=$$(readlink -f "$$a" 2>/dev/null || realpath "$$a" 2>/dev/null || printf '%s' "$$a"); dirname "$$(dirname "$$rp")"; else printf '%s' "../alien"; fi)
 endif
+override ALIEN_DIR := $(shell ALIEN_DIR='$(subst ','\'',$(ALIEN_DIR))' sh -c 'if [ -d "$$ALIEN_DIR" ]; then (cd "$$ALIEN_DIR" && pwd -P); else printf "%s" "$$ALIEN_DIR"; fi')
 
 ALIEN_DIR_SQ := $(subst ','\'',$(ALIEN_DIR))
 ALIEN_BIN_DIR := $(shell ALIEN_DIR='$(ALIEN_DIR_SQ)' sh -c 'if [ -x "$$ALIEN_DIR/build/alien" ]; then printf "%s" "$$ALIEN_DIR/build"; elif [ -x "$$ALIEN_DIR/bin/alien" ]; then printf "%s" "$$ALIEN_DIR/bin"; else printf "%s" "$$ALIEN_DIR/build"; fi')
@@ -19,7 +20,7 @@ PREFIX_SQ := $(subst ','\'',$(PREFIX))
 DESTDIR_SQ := $(subst ','\'',$(DESTDIR))
 CHECK_HEAD ?= HEAD
 
-.PHONY: build install uninstall clean install-hooks check test
+.PHONY: build install uninstall clean install-hooks check test test-mcp
 
 # Compile the standalone native `build/alien-migrate` binary.
 build:
@@ -251,9 +252,20 @@ check:
 	git -c core.hooksPath=/dev/null ls-files -z ':(icase)*.aln' ':(icase)*.als' | \
 	  xargs -0 sh -c 'fmt="$$1"; shift; if [ "$$#" -gt 0 ]; then "$$fmt" --check -- "$$@"; fi' _ "$(ALIEN_FMT)"
 
-# Run repository Pure-Alien unit, bridge, verification, renderer, and pilot tests.
+# Run repository Pure-Alien unit, bridge, verification, renderer, pilot, and MCP tests.
 test: build check
 	@set -eu; \
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
 	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src --lib-dir examples/tomli_pilot \
 	  tests/run_tests.aln
+	@set -eu; \
+	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
+	  tests/test_mcp.aln
+
+# Run live stdio JSON-RPC 2.0 MCP server tests against build/alien-migrate.
+test-mcp: build
+	@set -eu; \
+	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
+	  tests/test_mcp.aln

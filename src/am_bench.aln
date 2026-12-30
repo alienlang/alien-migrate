@@ -1,7 +1,7 @@
 ;;; src/am_bench.aln -- Honest end-to-end interleaved A/B benchmarking and cumulative gain scorecards.
 ;;; Isolates baseline vs Alien namespaces and receipt I/O, leading reports with relative gains (Nx, %).
 (module am_bench
-  (export run-ab-bench format-bench-report format-cumulative-scorecard)
+  (export run-ab-bench format-bench-report format-cumulative-scorecard valid-receipt-p)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -97,40 +97,48 @@
       "c_setup = compile(setup_code, '<bench-setup>', 'exec')\n"
       "exec(c_setup, ns_py)\n"
       "exec(c_setup, ns_al)\n"
-      "c_py = compile(py_stmt, '<bench-py>', 'eval')\n"
-      "c_al = compile(alien_stmt, '<bench-alien>', 'eval')\n"
-      "r_py = eval(c_py, ns_py)\n"
-      "r_al = eval(c_al, ns_al)\n"
+      "code_py = compile('(' + py_stmt.strip() + '\\n)', '<bench-py>', 'eval')\n"
+      "code_al = compile('(' + alien_stmt.strip() + '\\n)', '<bench-alien>', 'eval')\n"
+      "r_py = eval(code_py, ns_py)\n"
+      "r_al = eval(code_al, ns_al)\n"
       "if not same_val(r_py, r_al):\n"
       "    raise SystemExit(f'parity mismatch before timing: baseline={r_py!r} alien={r_al!r}')\n"
       "for _ in range(max(1, min(3, inner))):\n"
-      "    eval(c_py, ns_py); eval(c_al, ns_al)\n"
-      "def time_one(code, ns):\n"
+      "    eval(code_py, ns_py); eval(code_al, ns_al)\n"
+      "def time_one(code_obj, ns):\n"
       "    t0 = time.perf_counter()\n"
       "    for _ in range(inner):\n"
-      "        eval(code, ns)\n"
+      "        eval(code_obj, ns)\n"
       "    return (time.perf_counter() - t0) * 1e3 / inner\n"
       "py_ms, al_ms = [], []\n"
       "for r in range(rounds):\n"
       "    if r % 2 == 0:\n"
-      "        py_ms.append(time_one(c_py, ns_py)); al_ms.append(time_one(c_al, ns_al))\n"
+      "        py_ms.append(time_one(code_py, ns_py)); al_ms.append(time_one(code_al, ns_al))\n"
       "    else:\n"
-      "        al_ms.append(time_one(c_al, ns_al)); py_ms.append(time_one(c_py, ns_py))\n"
-      "def measure_mem_calls(code, ns):\n"
+      "        al_ms.append(time_one(code_al, ns_al)); py_ms.append(time_one(code_py, ns_py))\n"
+      "def measure_mem_calls(code_obj, ns):\n"
       "    tracemalloc.start()\n"
-      "    eval(code, ns)\n"
+      "    eval(code_obj, ns)\n"
       "    _, peak = tracemalloc.get_traced_memory()\n"
       "    tracemalloc.stop()\n"
       "    pr = cProfile.Profile()\n"
       "    pr.enable()\n"
-      "    eval(code, ns)\n"
+      "    eval(code_obj, ns)\n"
       "    pr.disable()\n"
-      "    nc = sum(v[1] for v in pstats.Stats(pr).stats.values())\n"
+      "    nc = max(0, sum(v[1] for v in pstats.Stats(pr).stats.values()) - 1)\n"
       "    return peak, nc\n"
-      "py_peak, py_calls = measure_mem_calls(c_py, ns_py)\n"
-      "al_peak, al_calls = measure_mem_calls(c_al, ns_al)\n"
-      "med_py = statistics.median(py_ms)\n"
-      "med_al = statistics.median(al_ms)\n"
+      "py_peak, py_calls = measure_mem_calls(code_py, ns_py)\n"
+      "al_peak, al_calls = measure_mem_calls(code_al, ns_al)\n"
+      "def dist_stats(xs):\n"
+      "    s = sorted(xs)\n"
+      "    mn = s[0]\n"
+      "    med = statistics.median(s)\n"
+      "    p95 = s[min(len(s) - 1, max(0, int(math.ceil(0.95 * len(s))) - 1))]\n"
+      "    mean = statistics.fmean(s)\n"
+      "    cv = (statistics.stdev(s) / mean * 100.0) if (len(s) >= 2 and mean > 0) else 0.0\n"
+      "    return mn, med, p95, cv\n"
+      "min_py, med_py, p95_py, cv_py = dist_stats(py_ms)\n"
+      "min_al, med_al, p95_al, cv_al = dist_stats(al_ms)\n"
       "speedup = (med_py / med_al) if med_al > 0 else 0.0\n"
       "pct_faster = ((med_py - med_al) / med_py * 100.0) if med_py > 0 else 0.0\n"
       "call_red_pct = ((py_calls - al_calls) / py_calls * 100.0) if py_calls > 0 else 0.0\n"
@@ -139,6 +147,9 @@
       "    json.dump({\n"
       "        'target': 'python', 'label': label, 'rounds': rounds, 'inner': inner,\n"
       "        'baseline_median_ms': med_py, 'alien_median_ms': med_al,\n"
+      "        'baseline_min_ms': min_py, 'alien_min_ms': min_al,\n"
+      "        'baseline_p95_ms': p95_py, 'alien_p95_ms': p95_al,\n"
+      "        'baseline_cv_pct': round(cv_py, 2), 'alien_cv_pct': round(cv_al, 2),\n"
       "        'speedup_x': round(speedup, 6), 'wall_reduction_pct': round(pct_faster, 4),\n"
       "        'baseline_peak_bytes': py_peak, 'alien_peak_bytes': al_peak, 'mem_reduction_pct': round(mem_red_pct, 2),\n"
       "        'baseline_calls': py_calls, 'alien_calls': al_calls, 'call_reduction_pct': round(call_red_pct, 2),\n"
@@ -169,8 +180,18 @@
       "  const runA = () => { const s = process.hrtime.bigint(); for (let i = 0; i < inner; i++) fnAlien(); return Number(process.hrtime.bigint() - s) / 1e6 / inner; };\n"
       "  if (r % 2 === 0) { tBase.push(runB()); tAlien.push(runA()); } else { tAlien.push(runA()); tBase.push(runB()); }\n"
       "}\n"
-      "const med = xs => { const s = xs.slice().sort((a,b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2; };\n"
-      "const medB = med(tBase), medA = med(tAlien);\n"
+      "const distStats = xs => {\n"
+      "  const s = xs.slice().sort((a,b) => a - b);\n"
+      "  const n = s.length, m = Math.floor(n / 2);\n"
+      "  const med = n % 2 ? s[m] : (s[m-1] + s[m]) / 2;\n"
+      "  const p95 = s[Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1))];\n"
+      "  const mean = s.reduce((a, b) => a + b, 0) / n;\n"
+      "  const sd = n >= 2 ? Math.sqrt(s.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1)) : 0.0;\n"
+      "  const cv = (n >= 2 && mean > 0) ? Math.round((sd / mean * 100.0) * 100) / 100 : 0.0;\n"
+      "  return { min: s[0], med, p95, cv };\n"
+      "};\n"
+      "const stB = distStats(tBase), stA = distStats(tAlien);\n"
+      "const medB = stB.med, medA = stA.med;\n"
       "const speedup = medA > 0 ? medB / medA : 0.0;\n"
       "const pctFaster = medB > 0 ? (1.0 - medA / medB) * 100.0 : 0.0;\n"
       "const h0 = process.memoryUsage().heapUsed; fnBase(); const hb = process.memoryUsage().heapUsed - h0;\n"
@@ -179,6 +200,9 @@
       "fs.writeFileSync(outJson, JSON.stringify({\n"
       "  target: tgtLabel || 'node', label, rounds, inner,\n"
       "  baseline_median_ms: medB, alien_median_ms: medA,\n"
+      "  baseline_min_ms: stB.min, alien_min_ms: stA.min,\n"
+      "  baseline_p95_ms: stB.p95, alien_p95_ms: stA.p95,\n"
+      "  baseline_cv_pct: stB.cv, alien_cv_pct: stA.cv,\n"
       "  speedup_x: Math.round(speedup * 1e6) / 1e6,\n"
       "  wall_reduction_pct: Math.round(pctFaster * 1e4) / 1e4,\n"
       "  heap_metric: 'signed_net_heap_used_delta',\n"
@@ -198,25 +222,27 @@
         (vec nil (cat "bench target '" target "' is planned; implemented targets are python, node, and wasm") (map))
         (let* ((bin (bld/resolve-host-bin host-bin))
                (canon-tgt (if (or (equal target "wasm") (equal target "wasm32")) "wasm" "node"))
-               (tmp (sh/mktemp-dir "am-bench-"))
-               (out-j (sh/path-join tmp "bench.json"))
-               (r (if is-py
-                    (sh/exec-cmd
-                      (list bin "-c" (bench-python-script)
-                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
-                      "")
-                    (sh/exec-cmd
-                      (list bin "-e" (bench-node-script)
-                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j canon-tgt)
-                      "")))
-               (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
-               (_rm (sh/rm-rf tmp)))
-          (if (not (fx= (at r 0) 0))
-            (vec nil (cat "benchmark failed: " (s/trim (at r 2))) (map))
-            (let ((dec (j/decode (s/trim raw-j))))
-              (if (not (eq (car dec) 'ok))
-                (vec nil "failed to decode benchmark JSON" (map))
-                (vec t "ok" (cdr dec)))))))))
+               (tmp (sh/mktemp-dir "am-bench-")))
+          (if (or (fx= (len tmp) 0) (not (sh/dir-p tmp)))
+            (vec nil "failed to create bench temporary directory (check TMPDIR)" (map))
+            (let* ((out-j (sh/path-join tmp "bench.json"))
+                   (r (if is-py
+                        (sh/exec-cmd
+                          (list bin "-c" (bench-python-script)
+                                host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
+                          "")
+                        (sh/exec-cmd
+                          (list bin "-e" (bench-node-script)
+                                host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j canon-tgt)
+                          "")))
+                   (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
+                   (_rm (sh/rm-rf tmp)))
+              (if (not (fx= (at r 0) 0))
+                (vec nil (cat "benchmark failed: " (s/trim (at r 2))) (map))
+                (let ((dec (j/decode (s/trim raw-j))))
+                  (if (not (eq (car dec) 'ok))
+                    (vec nil "failed to decode benchmark JSON" (map))
+                    (vec t "ok" (cdr dec)))))))))))
 
   ;; Formats a signed reduction percentage with honest direction wording (fewer vs more).
   (def- fmt-dir-pct ((pct f64) (noun str)) -> str
@@ -243,6 +269,10 @@
            (pb (j/jget-int m "baseline_peak_bytes" 0))
            (ab (j/jget-int m "alien_peak_bytes" 0))
            (mp (j/jget-f64 m "mem_reduction_pct" 0.0))
+           (pp95 (j/jget-f64 m "baseline_p95_ms" pm))
+           (ap95 (j/jget-f64 m "alien_p95_ms" am))
+           (pcv (j/jget-f64 m "baseline_cv_pct" 0.0))
+           (acv (j/jget-f64 m "alien_cv_pct" 0.0))
            (rds (j/jget-int m "rounds" 0))
            (inn (j/jget-int m "inner" 0))
            (tgt (j/jget-str m "target" "python"))
@@ -265,7 +295,9 @@
            call-line
            mem-line
            "- Interleaved medians (" (str rds) " rounds x " (str inn) " iters): "
-           (s/fmt-f64-2 pm) " ms baseline vs " (s/fmt-f64-2 am) " ms Alien native bridge\n")))
+           (s/fmt-f64-2 pm) " ms baseline vs " (s/fmt-f64-2 am) " ms Alien native bridge\n"
+           "- Stability (p95 / CV%): baseline " (s/fmt-f64-2 pp95) " ms (" (s/fmt-f64-1 pcv)
+           "%) vs Alien " (s/fmt-f64-2 ap95) " ms (" (s/fmt-f64-1 acv) "%)\n")))
 
   ;; Formats a list of decoded slice benchmark maps into a cumulative bullet scorecard.
   (def- fmt-scorecard-loop ((ms (list any)) (idx i64) (acc (list str))) -> (list str)
@@ -298,4 +330,45 @@
 
   ;; Formats multiple slice JSON results into a cumulative At-a-Glance migration scorecard.
   (def format-cumulative-scorecard ((ms (list any))) -> str
-    (concat-rev (fmt-scorecard-loop ms 1 (list "=== Cumulative Migration Scorecard (At a Glance) ===\n")))))
+    (concat-rev (fmt-scorecard-loop ms 1 (list "=== Cumulative Migration Scorecard (At a Glance) ===\n"))))
+
+  ;; True when JSON decoded value x is a finite number (int or f64).
+  (def- json-num-p ((x any)) -> bool
+    (or (f64p x) (numberp x)))
+
+  ;; Returns the absolute difference of f64 x.
+  (def- f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True when f64 value x is finite (neither NaN nor +/-Inf).
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64< (f64-abs x) 1e300)))
+
+  ;; Validates that decoded JSON value v is a finite, mathematically consistent benchmark receipt map.
+  (def valid-receipt-p ((v any)) -> bool
+    (if (not (and (mapp v)
+                  (has v "label") (stringp (get v "label"))
+                  (has v "speedup_x") (json-num-p (get v "speedup_x"))
+                  (has v "baseline_median_ms") (json-num-p (get v "baseline_median_ms"))
+                  (has v "alien_median_ms") (json-num-p (get v "alien_median_ms"))))
+      nil
+      (let* ((sp (j/jget-f64 v "speedup_x" -1.0))
+             (bm (j/jget-f64 v "baseline_median_ms" 0.0))
+             (am (j/jget-f64 v "alien_median_ms" 0.0)))
+        (if (not (and (finite-f64-p sp) (finite-f64-p bm) (finite-f64-p am)
+                      (f64> sp 0.0) (f64> bm 0.0) (f64> am 0.0)))
+          nil
+          (let* ((exp-sp (f64/ bm am)))
+            (if (not (and (finite-f64-p exp-sp) (f64> exp-sp 0.0)))
+              nil
+              (let* ((sp-tol (if (f64> (f64* exp-sp 0.01) 0.0005) (f64* exp-sp 0.01) 0.0005))
+                     (sp-ok (not (f64> (f64-abs (f64- sp exp-sp)) sp-tol)))
+                     (wr-ok (if (not (has v "wall_reduction_pct"))
+                              t
+                              (and (json-num-p (get v "wall_reduction_pct"))
+                                   (let* ((wr (j/jget-f64 v "wall_reduction_pct" 0.0))
+                                          (exp-wr (f64* (f64- 1.0 (f64/ am bm)) 100.0)))
+                                     (and (finite-f64-p wr) (finite-f64-p exp-wr)
+                                          (not (f64> wr 100.0))
+                                          (not (f64> (f64-abs (f64- wr exp-wr)) 0.25))))))))
+                (and sp-ok wr-ok)))))))))

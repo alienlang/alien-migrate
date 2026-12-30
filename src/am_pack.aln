@@ -3,11 +3,12 @@
 ;;; and WebAssembly npm packages with zero setuptools/wheel/node-gyp/C, target-aware strict
 ;;; version validation, export-complete smoke checks, 0755 permissions, and immutable npm dirs.
 (module am_pack
-  (export pack-slice valid-pack-ver-p valid-semver-p)
+  (export pack-slice pack-slice-matrix valid-pack-ver-p valid-semver-p)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
   (import am_spec :as sp)
+  (import am_build :as bld)
 
   ;; Scans dot-separated numeric version segments forbidding leading zeros (e.g. "01") and path chars.
   (def- ver-scan-loop ((s0 str) (i i64) (n i64) (dots i64) (seg-len i64) (seg-lead-zero bool)
@@ -62,11 +63,11 @@
       (let ((f (car fs)))
         (export-pairs-json (cdr fs) (vec-push acc (vec (sp/fnspec-host-name f) (sp/fnspec-c-name f)))))))
 
-  ;; Resolves relative path p against spec-dir unless p is absolute or empty.
+  ;; Resolves relative path p against spec-dir unless p is absolute (POSIX or Windows) or empty.
   (def- resolve-spec-rel ((spec-dir str) (p str)) -> str
     (cond
       ((fx= (len p) 0) "")
-      ((s/starts-with p "/") p)
+      ((bld/abs-path-p p) p)
       (t (sh/path-join spec-dir p))))
 
   ;; Resolves optional als-extra matching build's exact search order (spec-dir first, then out-dir fallback).
@@ -85,14 +86,16 @@
     (let* ((nm (sp/slicespec-name spec))
            (hmod (sp/slicespec-host-module spec))
            (dist-nm (py-dist-name nm))
-           (so-name (cat "_" nm "_alien.abi3.so"))
+           (so-name (cat "_" nm "_alien" (if (bld/windows-host-p) ".pyd" ".abi3.so")))
            (py-name (cat hmod ".py"))
            (pyi-name (cat hmod ".pyi"))
            (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
            (exp-fp (sp/spec-abi-fingerprint spec))
+           (sh (bld/snapshot-sources-py py-bin src-path aex-path "" ""))
+           (exp-sha (if (at sh 0) (at sh 1) ""))
            (code (cat
-                   "import base64, hashlib, json, os, platform, stat, sys, tempfile, zipfile, importlib.util\n"
-                   "out_dir, dist_dir, dist_nm, ver, so_name, py_name, pyi_name, hmod, exp_json, exp_fp, src_p, aex_p = sys.argv[1:13]\n"
+                   "import base64, hashlib, json, os, platform, sys, tempfile, zipfile, importlib.util\n"
+                   "out_dir, dist_dir, dist_nm, ver, so_name, py_name, pyi_name, hmod, exp_json, exp_fp, exp_sha = sys.argv[1:12]\n"
                    "pairs = json.loads(exp_json)\n"
                    "out_dir = os.path.abspath(out_dir)\n"
                    "dist_dir = os.path.abspath(dist_dir)\n"
@@ -100,20 +103,7 @@
                    "if not os.path.isfile(rcpt_p): raise SystemExit(f'missing build_receipt.json in {out_dir}; rebuild before pack')\n"
                    "rcpt = json.load(open(rcpt_p, 'r', encoding='utf-8'))\n"
                    "if rcpt.get('abi_fingerprint') != exp_fp: raise SystemExit('stale build receipt: ABI fingerprint does not match manifest (rebuild first)')\n"
-                   "def read_reg(p, lbl):\n"
-                   "    try: st = os.stat(p)\n"
-                   "    except OSError: raise SystemExit(f'{lbl} not found: {p}')\n"
-                   "    if not stat.S_ISREG(st.st_mode): raise SystemExit(f'{lbl} is not a regular file: {p}')\n"
-                   "    return open(p, 'rb').read()\n"
-                   "sh = hashlib.sha256()\n"
-                   "sb = read_reg(src_p, 'manifest kernel source')\n"
-                   "sh.update(f'src:{len(sb)}:'.encode('ascii') + sb + b'\\n')\n"
-                   "if aex_p:\n"
-                   "    eb = read_reg(aex_p, 'manifest als-extra source')\n"
-                   "    sh.update(f'extra:{len(eb)}:'.encode('ascii') + eb + b'\\n')\n"
-                   "else:\n"
-                   "    sh.update(b'extra:none\\n')\n"
-                   "if rcpt.get('source_sha256') != sh.hexdigest(): raise SystemExit('stale build receipt: kernel source bytes changed since build (rebuild first)')\n"
+                   "if rcpt.get('source_sha256') != exp_sha: raise SystemExit('stale build receipt: kernel source bytes changed since build (rebuild first)')\n"
                    "so_p = os.path.join(out_dir, so_name)\n"
                    "py_p = os.path.join(out_dir, py_name)\n"
                    "pyi_p = os.path.join(out_dir, pyi_name)\n"
@@ -125,6 +115,8 @@
                    "elif sys_name == 'darwin' and mach in ('x86_64', 'amd64'): plat = 'macosx_14_0_x86_64'\n"
                    "elif sys_name == 'linux' and mach in ('aarch64', 'arm64'): plat = 'linux_aarch64'\n"
                    "elif sys_name == 'linux' and mach in ('x86_64', 'amd64'): plat = 'linux_x86_64'\n"
+                   "elif sys_name == 'windows' and mach in ('amd64', 'x86_64'): plat = 'win_amd64'\n"
+                   "elif sys_name == 'windows' and mach in ('arm64', 'aarch64'): plat = 'win_arm64'\n"
                    "else: plat = f'{sys_name}_{mach}'\n"
                    "if os.path.islink(dist_dir): raise SystemExit(f'refusing symlink dist-dir: {dist_dir}')\n"
                    "os.makedirs(dist_dir, exist_ok=True)\n"
@@ -165,7 +157,9 @@
                    "            if not callable(getattr(mod, hn, None)): raise SystemExit(f'stale build missing spec export: {hn}')\n"
                    "    os.replace(stg_whl, whl_path)\n"
                    "print(json.dumps({'artifact': whl_path, 'format': 'wheel', 'tag': f'cp311-abi3-{plat}', 'bytes': os.path.getsize(whl_path)}))\n"))
-           (r (sh/exec-cmd (list py-bin "-c" code out-dir dist-dir dist-nm ver so-name py-name pyi-name hmod exp-json exp-fp src-path aex-path) "")))
+           (r (if (not (at sh 0))
+                (vec 1 "" (at sh 2))
+                (sh/exec-cmd (list py-bin "-c" code out-dir dist-dir dist-nm ver so-name py-name pyi-name hmod exp-json exp-fp exp-sha) ""))))
       (if (fx= (at r 0) 0)
         (vec t (s/trim (at r 1)) "")
         (vec nil "" (cat "python wheel pack failed: " (s/trim (at r 2)))))))
@@ -182,7 +176,7 @@
       "  fs.renameSync(stgDir, pkgDir);\n"
       "}\n"))
 
-  ;; Shared JS helper computing source_sha256 identically to Python/build over regular files and validating build_receipt.json.
+  ;; Shared JS helper validating build_receipt.json ABI fingerprint and precomputed source_sha256.
   (def- npm-check-receipt-js () -> str
     (cat
       "function readRegFile(p, label) {\n"
@@ -191,19 +185,11 @@
       "  if (!st.isFile()) { console.error(label + ' is not a regular file: ' + p); process.exit(1); }\n"
       "  return fs.readFileSync(p);\n"
       "}\n"
-      "function checkReceipt(outDir, expFp, srcP, aexP) {\n"
-      "  const crypto = require('crypto');\n"
+      "function checkReceipt(outDir, expFp, expSha) {\n"
       "  const rcpt = path.join(outDir, 'build_receipt.json');\n"
       "  const rcptObj = JSON.parse(readRegFile(rcpt, 'build_receipt.json').toString('utf8'));\n"
       "  if (rcptObj.abi_fingerprint !== expFp) { console.error('stale build receipt: ABI fingerprint does not match manifest (rebuild first)'); process.exit(1); }\n"
-      "  const h = crypto.createHash('sha256');\n"
-      "  const sb = readRegFile(srcP, 'manifest kernel source');\n"
-      "  h.update('src:' + sb.length + ':'); h.update(sb); h.update('\\n');\n"
-      "  if (aexP) {\n"
-      "    const eb = readRegFile(aexP, 'manifest als-extra source');\n"
-      "    h.update('extra:' + eb.length + ':'); h.update(eb); h.update('\\n');\n"
-      "  } else { h.update('extra:none\\n'); }\n"
-      "  if (rcptObj.source_sha256 !== h.digest('hex')) { console.error('stale build receipt: kernel source bytes changed since build (rebuild first)'); process.exit(1); }\n"
+      "  if (rcptObj.source_sha256 !== expSha) { console.error('stale build receipt: kernel source bytes changed since build (rebuild first)'); process.exit(1); }\n"
       "  return rcpt;\n"
       "}\n"))
 
@@ -216,14 +202,16 @@
            (esm-only (if (sp/slicespec-esm spec) "1" "0"))
            (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
            (exp-fp (sp/spec-abi-fingerprint spec))
+           (sh (bld/snapshot-sources-node node-bin src-path aex-path "" ""))
+           (exp-sha (if (at sh 0) (at sh 1) ""))
            (code (cat
                    "const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
                    (npm-atomic-publish-js)
                    (npm-check-receipt-js)
-                   "const [outRaw, distRaw, pkgNm, ver, soName, hmod, esmOnly, expJson, expFp, srcP, aexP] = process.argv.slice(1);\n"
+                   "const [outRaw, distRaw, pkgNm, ver, soName, hmod, esmOnly, expJson, expFp, expSha] = process.argv.slice(1);\n"
                    "const pairs = JSON.parse(expJson);\n"
                    "const outDir = path.resolve(outRaw), distAbs = path.resolve(distRaw);\n"
-                   "const rcpt = checkReceipt(outDir, expFp, srcP, aexP);\n"
+                   "const rcpt = checkReceipt(outDir, expFp, expSha);\n"
                    "const soP = path.join(outDir, soName), mjsP = path.join(outDir, hmod + '.mjs'), jsP = path.join(outDir, hmod + '.js'), dtsP = path.join(outDir, hmod + '.d.ts');\n"
                    "if (!fs.existsSync(soP)) { console.error('missing built addon: ' + soP); process.exit(1); }\n"
                    "if (!fs.existsSync(mjsP)) { console.error('missing built ESM wrapper: ' + mjsP); process.exit(1); }\n"
@@ -268,7 +256,9 @@
                    "    console.error(err.message || err); process.exit(1);\n"
                    "  }\n"
                    "})();\n"))
-           (r (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver so-name hmod esm-only exp-json exp-fp src-path aex-path) "")))
+           (r (if (not (at sh 0))
+                (vec 1 "" (at sh 2))
+                (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver so-name hmod esm-only exp-json exp-fp exp-sha) ""))))
       (if (fx= (at r 0) 0)
         (vec t (s/trim (at r 1)) "")
         (vec nil "" (cat "node npm pack failed: " (s/trim (at r 2)))))))
@@ -281,14 +271,16 @@
            (wasm-name (cat nm ".wasm"))
            (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
            (exp-fp (sp/spec-abi-fingerprint spec))
+           (sh (bld/snapshot-sources-node node-bin src-path "" "" ""))
+           (exp-sha (if (at sh 0) (at sh 1) ""))
            (code (cat
                    "const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
                    (npm-atomic-publish-js)
                    (npm-check-receipt-js)
-                   "const [outRaw, distRaw, pkgNm, ver, wasmName, hmod, expJson, expFp, srcP] = process.argv.slice(1);\n"
+                   "const [outRaw, distRaw, pkgNm, ver, wasmName, hmod, expJson, expFp, expSha] = process.argv.slice(1);\n"
                    "const pairs = JSON.parse(expJson);\n"
                    "const outDir = path.resolve(outRaw), distAbs = path.resolve(distRaw);\n"
-                   "const rcpt = checkReceipt(outDir, expFp, srcP, '');\n"
+                   "const rcpt = checkReceipt(outDir, expFp, expSha);\n"
                    "const wp = path.join(outDir, wasmName), mjsP = path.join(outDir, hmod + '.mjs'), cjsP = path.join(outDir, hmod + '.cjs'), dtsP = path.join(outDir, hmod + '.d.ts');\n"
                    "if (!fs.existsSync(wp)) { console.error('missing built wasm: ' + wp); process.exit(1); }\n"
                    "if (!fs.existsSync(mjsP) || !fs.existsSync(cjsP)) { console.error('missing built wasm wrappers in ' + outDir); process.exit(1); }\n"
@@ -329,7 +321,9 @@
                    "    console.error(err.message || err); process.exit(1);\n"
                    "  }\n"
                    "})();\n"))
-           (r (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver wasm-name hmod exp-json exp-fp src-path) "")))
+           (r (if (not (at sh 0))
+                (vec 1 "" (at sh 2))
+                (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver wasm-name hmod exp-json exp-fp exp-sha) ""))))
       (if (fx= (at r 0) 0)
         (vec t (s/trim (at r 1)) "")
         (vec nil "" (cat "wasm npm pack failed: " (s/trim (at r 2)))))))
@@ -354,4 +348,179 @@
             (pack-node-pkg spec src-path aex-path out-dir dist-dir ver node-bin))
            (t (pack-wasm-pkg spec src-path out-dir dist-dir ver node-bin))))
         (t (vec nil "" (cat "pack unsupported for target: " tgt))))))
+
+  ;; Stages a verified 5-target cross-architecture object matrix in dist-dir BEFORE host pack publish.
+  ;; Returns #(ok stg-dir-and-entries-json err); fails closed if alien-ir-verify is missing under (verify-ir t).
+  (def- stage-matrix-objects ((spec sp/SliceSpec) (src-path str) (out-dir str) (dist-dir str) (ver str)
+                               (alien-dir str) (py-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((tools (bld/resolve-alien-tools alien-dir))
+           (nm (sp/slicespec-name spec))
+           (pkg-nm (npm-name-loop nm 0 (len nm) (strbuf-new (len nm))))
+           (need-vir (sp/slicespec-verify-ir spec)))
+      (cond
+        ((not (equal (sp/slicespec-mode spec) "alien-s"))
+         (vec nil "" "--matrix cross-target object bundle requires (mode alien-s)"))
+        ((fx> (len (sp/slicespec-als-extra spec)) 0)
+         (vec nil "" "--matrix does not yet support (als-extra ...) manifests"))
+        ((not (at tools 0))
+         (vec nil "" (cat "matrix pack requires alien compiler: " (at tools 4))))
+        (t
+         (let* ((alien-bin (at tools 1))
+                (irv-bin (sh/path-join (sh/dirname alien-bin) (bld/exe-name "alien-ir-verify" (bld/windows-host-p)))))
+           (if (and need-vir (not (sh/file-p irv-bin)))
+             (vec nil "" (cat "alien-ir-verify required for --matrix (verify-ir t) not found: " irv-bin))
+             (let* ((opt (sp/slicespec-opt spec))
+                    (simd (if (sp/slicespec-allow-fp-simd spec) "1" "0"))
+                    (vir (if need-vir "1" "0"))
+                    (exp-fp (sp/spec-abi-fingerprint spec))
+                    (code (cat
+                            "import hashlib, json, os, shutil, stat, subprocess, sys, tempfile\n"
+                            "alien_bin, irv_bin, src_p, out_dir, dist_raw, pkg_nm, ver, opt, simd, vir, exp_fp = sys.argv[1:12]\n"
+                            "dist_abs = os.path.abspath(dist_raw)\n"
+                            "if os.path.islink(dist_abs): raise SystemExit(f'refusing symlink dist-dir: {dist_abs}')\n"
+                            "mat_dir = os.path.join(dist_abs, f'{pkg_nm}-{ver}-obj-matrix')\n"
+                            "if os.path.lexists(mat_dir): raise SystemExit(f'refusing to overwrite existing matrix dir: {mat_dir}')\n"
+                            "rcpt_p = os.path.join(os.path.abspath(out_dir), 'build_receipt.json')\n"
+                            "if not os.path.isfile(rcpt_p): raise SystemExit(f'missing build_receipt.json in {out_dir}; rebuild before pack --matrix')\n"
+                            "rcpt = json.load(open(rcpt_p, 'r', encoding='utf-8'))\n"
+                            "if rcpt.get('abi_fingerprint') != exp_fp: raise SystemExit('stale build receipt: ABI fingerprint does not match manifest (rebuild first)')\n"
+                            "st = os.stat(src_p)\n"
+                            "if not stat.S_ISREG(st.st_mode): raise SystemExit(f'kernel source is not a regular file: {src_p}')\n"
+                            "raw_src = open(src_p, 'rb').read()\n"
+                            "sh = hashlib.sha256()\n"
+                            "sh.update(f'src:{len(raw_src)}:'.encode('ascii') + raw_src + b'\\nextra:none\\n')\n"
+                            "src_sha = sh.hexdigest()\n"
+                            "if rcpt.get('source_sha256') != src_sha: raise SystemExit('stale build receipt: kernel source bytes changed since build (rebuild first)')\n"
+                            "os.makedirs(dist_abs, exist_ok=True)\n"
+                            "stg = tempfile.mkdtemp(prefix='.am-mat-stg-', dir=dist_abs)\n"
+                            "hst = tempfile.mkdtemp(prefix='.am-host-stg-', dir=dist_abs)\n"
+                            "snap_p = os.path.join(stg, '.src_snap.als')\n"
+                            "targets = [\n"
+                            "    ('x86-64-linux', 'linux-x64', '.o'),\n"
+                            "    ('aarch64-linux', 'linux-arm64', '.o'),\n"
+                            "    ('aarch64-apple-darwin', 'darwin-arm64', '.o'),\n"
+                            "    ('x86-64-pc-windows-msvc', 'win32-x64', '.obj'),\n"
+                            "    ('wasm32-none', 'wasm32', '.o'),\n"
+                            "]\n"
+                            "try:\n"
+                            "    open(snap_p, 'wb').write(raw_src)\n"
+                            "    entries = []\n"
+                            "    for triple, label, ext in targets:\n"
+                            "        out_o = os.path.join(stg, f'{pkg_nm}-{label}{ext}')\n"
+                            "        argv = [alien_bin, '--alien-s', '--target', triple, opt]\n"
+                            "        if simd == '1': argv.append('--allow-fp-simd')\n"
+                            "        if vir == '1': argv.extend(['--verify-ir', '--ir-verify-bin', irv_bin])\n"
+                            "        argv.extend(['--file', snap_p, '--out-obj', out_o])\n"
+                            "        r = subprocess.run(argv, capture_output=True, text=True)\n"
+                            "        if r.returncode != 0: raise RuntimeError(f'cross-compile {triple} failed: {r.stderr or r.stdout}')\n"
+                            "        raw = open(out_o, 'rb').read()\n"
+                            "        entries.append({'triple': triple, 'platform': label, 'object': os.path.basename(out_o), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'ir_verified': vir == '1'})\n"
+                            "    os.unlink(snap_p)\n"
+                            "    print(json.dumps({'stg': stg, 'host_stg': hst, 'mat_dir': mat_dir, 'source_sha256': src_sha, 'verify_ir': vir == '1', 'targets': entries}))\n"
+                            "except Exception as exc:\n"
+                            "    shutil.rmtree(stg, ignore_errors=True)\n"
+                            "    shutil.rmtree(hst, ignore_errors=True)\n"
+                            "    raise SystemExit(str(exc))\n"))
+                    (r (sh/exec-cmd (list py-bin "-c" code alien-bin irv-bin src-path out-dir dist-dir pkg-nm ver opt simd vir exp-fp) "")))
+               (if (fx= (at r 0) 0)
+                 (vec t (s/trim (at r 1)) "")
+                 (vec nil "" (cat "matrix pack failed: " (s/trim (at r 2))))))))))))
+
+  ;; Finalizes staged matrix and host artifacts and atomically publishes both into dist-dir without clobbering pre-existing files on error.
+  (def- publish-matrix-stage ((py-bin str) (stg-json str) (host-json str) (host-stg str) (dist-dir str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((code (cat
+                   "import json, os, shutil, stat, sys\n"
+                   "info = json.loads(sys.argv[1])\n"
+                   "host_art = json.loads(sys.argv[2])\n"
+                   "host_stg, dist_dir = sys.argv[3], os.path.abspath(sys.argv[4])\n"
+                   "stg, mat_dir, entries = info['stg'], info['mat_dir'], info['targets']\n"
+                   "staged_art = host_art.get('artifact', '')\n"
+                   "final_art = os.path.join(dist_dir, os.path.basename(staged_art)) if staged_art else ''\n"
+                   "mat_published, host_published, old_bak = False, False, ''\n"
+                   "try:\n"
+                   "    if not staged_art or not os.path.lexists(staged_art): raise RuntimeError('missing staged host artifact')\n"
+                   "    if os.path.lexists(mat_dir): raise RuntimeError(f'refusing to overwrite existing matrix dir: {mat_dir}')\n"
+                   "    if os.path.islink(final_art): raise RuntimeError(f'refusing non-file destination: {final_art}')\n"
+                   "    if os.path.isdir(staged_art) and os.path.lexists(final_art): raise RuntimeError(f'refusing to overwrite existing package dir: {final_art}')\n"
+                   "    if os.path.isfile(staged_art) and os.path.lexists(final_art) and not stat.S_ISREG(os.lstat(final_art).st_mode): raise RuntimeError(f'refusing non-file destination: {final_art}')\n"
+                   "    host_art['artifact'] = final_art\n"
+                   "    n_ver = sum(1 for e in entries if e.get('ir_verified'))\n"
+                   "    receipt = {\n"
+                   "        'format': 'alien-object-matrix',\n"
+                   "        'zero_c': True,\n"
+                   "        'source_sha256': info['source_sha256'],\n"
+                   "        'verify_ir': info['verify_ir'],\n"
+                   "        'targets_compiled': len(entries),\n"
+                   "        'targets_verified': n_ver,\n"
+                   "        'host_artifact': host_art,\n"
+                   "        'matrix_dir': mat_dir,\n"
+                   "        'targets': entries,\n"
+                   "    }\n"
+                   "    out_line = json.dumps({'matrix_dir': mat_dir, 'format': 'alien-object-matrix', 'targets_compiled': len(entries), 'targets_verified': n_ver, 'host_artifact': host_art})\n"
+                   "    open(os.path.join(stg, 'matrix_receipt.json'), 'w', encoding='utf-8').write(json.dumps(receipt, indent=2) + '\\n')\n"
+                   "    os.chmod(stg, 0o755)\n"
+                   "    if os.path.isfile(staged_art) and os.path.lexists(final_art):\n"
+                   "        old_bak = os.path.join(host_stg, '.am-old-wheel.bak')\n"
+                   "        os.link(final_art, old_bak)\n"
+                   "    os.rename(stg, mat_dir)\n"
+                   "    mat_published = True\n"
+                   "    if os.path.isdir(staged_art):\n"
+                   "        os.rename(staged_art, final_art)\n"
+                   "    else:\n"
+                   "        os.replace(staged_art, final_art)\n"
+                   "    host_published = True\n"
+                   "    print(out_line, flush=True)\n"
+                   "except Exception as exc:\n"
+                   "    keep_host_stg = False\n"
+                   "    extra = ''\n"
+                   "    if host_published:\n"
+                   "        if old_bak and os.path.lexists(old_bak):\n"
+                   "            try:\n"
+                   "                os.replace(old_bak, final_art)\n"
+                   "            except Exception as rexc:\n"
+                   "                keep_host_stg = True\n"
+                   "                extra = f' (rollback of previous wheel failed: {rexc}; backup preserved at {old_bak})'\n"
+                   "        elif os.path.isdir(final_art): shutil.rmtree(final_art, ignore_errors=True)\n"
+                   "        elif os.path.lexists(final_art):\n"
+                   "            try: os.unlink(final_art)\n"
+                   "            except Exception: pass\n"
+                   "    if mat_published: shutil.rmtree(mat_dir, ignore_errors=True)\n"
+                   "    shutil.rmtree(stg, ignore_errors=True)\n"
+                   "    if not keep_host_stg: shutil.rmtree(host_stg, ignore_errors=True)\n"
+                   "    raise SystemExit(f'{exc}{extra}')\n"
+                   "shutil.rmtree(host_stg, ignore_errors=True)\n"))
+           (r (sh/exec-cmd (list py-bin "-c" code stg-json host-json host-stg dist-dir) "")))
+      (if (fx= (at r 0) 0)
+        (vec t (s/trim (at r 1)) "")
+        (vec nil "" (cat "matrix publish failed: " (s/trim (at r 2)))))))
+
+  ;; Preflights and stages all 5 cross-arch kernel objects AND the host artifact BEFORE atomically publishing both into dist-dir.
+  (def pack-slice-matrix ((spec sp/SliceSpec) (spec-path str) (out-dir str) (dist-dir str) (ver str)
+                          (alien-dir str) (py-bin str) (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((tgt (sp/slicespec-target spec))
+           (ver-ok (cond
+                     ((equal tgt "python") (valid-pack-ver-p ver))
+                     ((or (equal tgt "node") (equal tgt "wasm")) (valid-semver-p ver))
+                     (t nil))))
+      (if (not ver-ok)
+        (vec nil "" (cat "invalid --version for target " tgt ": " ver))
+        (let* ((spec-dir (sh/dirname spec-path))
+               (src-path (resolve-spec-rel spec-dir (sp/slicespec-source spec)))
+               (mr (stage-matrix-objects spec src-path out-dir dist-dir ver alien-dir py-bin)))
+          (if (not (at mr 0))
+            mr
+            (let* ((dec (j/decode (at mr 1)))
+                   (sd (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-str (cdr dec) "stg" "") ""))
+                   (hst (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-str (cdr dec) "host_stg" "") "")))
+              (if (or (fx= (len hst) 0) (not (sh/dir-p hst)))
+                (progn
+                  (if (fx> (len sd) 0) (sh/rm-rf sd) 0)
+                  (vec nil "" "matrix pack failed: could not create host staging directory"))
+                (let ((hr (pack-slice spec spec-path out-dir hst ver py-bin node-bin)))
+                  (if (not (at hr 0))
+                    (progn
+                      (if (fx> (len sd) 0) (sh/rm-rf sd) 0)
+                      (sh/rm-rf hst)
+                      hr)
+                    (publish-matrix-stage py-bin (at mr 1) (at hr 1) hst dist-dir))))))))))
 )

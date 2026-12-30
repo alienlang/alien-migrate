@@ -13,6 +13,9 @@
 (import am_pack :as pck)
 (import am_init :as ini)
 (import am_svg :as svg)
+(import am_advise :as adv)
+(import am_mutate :as mut)
+(import am_mcp :as mcp)
 
 ;; True when string x appears in allowed flag list xs.
 (def- str-in-list-p ((x str) (xs (list str))) -> bool
@@ -51,7 +54,7 @@
              (vec nil m (cat "unknown flag: " tok)))
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
-            ((and (equal tok "--force")
+            ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix"))
                   (or (null (cdr args)) (s/starts-with (car (cdr args)) "--")))
              (parse-flags-strict (cdr args) allowed (put m tok "true")))
             ((null (cdr args))
@@ -90,11 +93,15 @@
            "  scan       --repo <dir> --workload <code> [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--force]\n"
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  pack       --spec <migrate.sexp> --out <build-dir> --dist <dist-dir> [--version <ver>] [--python <py>] [--node <node>]\n"
+           "  pack       --spec <migrate.sexp> --out <build-dir> --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
            "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
-           "  scorecard  --inputs <a.json,b.json,...> [--svg-dir <dir>]\n"))
+           "  scorecard  --inputs <a.json,b.json,...> [--svg-dir <dir>]\n"
+           "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
+           "  parity     --dir <work-dir> --fallback-env <ENV> --cmd <shell-cmd>\n"
+           "  mutate     --target <file> --test-cmd <cmd> [--build-cmd <cmd>] [--kinds <csv>] [--fn <csv>] [--lines <csv>] [--jobs <N>] [--min-score <BPS>] [--max <N>] [--schemata] [--json <out>] [--sarif <out>] [--pit-bin <bin>]\n"
+           "  mcp\n"))
     0))
 
 ;; Validates Python syntax and bytecode compilation of rendered source text via compile().
@@ -184,7 +191,7 @@
            (progn (print-err (cat (at rr 1) (at rr 2))) 1)
            (let* ((view (at rr 1))
                   (chk (if (or (equal tgt "python") (equal tgt "py"))
-                         (validate-rendered-py py view)
+                         (rnd/validate-rendered-py py view)
                          (vec t ""))))
              (if (not (at chk 0))
                (progn (print-err (at chk 1)) 1)
@@ -324,7 +331,7 @@
            (cond
              ((not (eq (car dec) 'ok))
               (vec nil (cat "invalid JSON in " p) nil))
-             ((not (valid-receipt-p (cdr dec)))
+             ((not (bnc/valid-receipt-p (cdr dec)))
               (vec nil (cat "invalid benchmark receipt schema in " p) nil))
              (t (load-json-files (cdr ps) (cons (cdr dec) acc))))))))))
 
@@ -362,21 +369,34 @@
         (out-d (flag-or m "--out" ""))
         (dist-d (flag-or m "--dist" ""))
         (ver (flag-or m "--version" "0.1.0"))
+        (mat-raw (flag-or m "--matrix" "false"))
+        (adir (resolve-alien-dir m))
         (py (resolve-python m))
         (nd (resolve-node m)))
     (cond
       ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len dist-d) 0))
        (progn (print-err "pack requires --spec <manifest> --out <build-dir> --dist <dist-dir>") 1))
+      ((not (or (equal mat-raw "true") (equal mat-raw "false") (equal mat-raw "1") (equal mat-raw "0")))
+       (progn (print-err (cat "invalid boolean for --matrix: " mat-raw)) 2))
       ((not (sh/file-p spec-p))
        (progn (print-err (cat "manifest not found: " spec-p)) 1))
       (t
        (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
          (if (not (at pr 0))
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
-           (let ((res (pck/pack-slice (at pr 1) spec-p out-d dist-d ver py nd)))
+           (let ((res (if (or (equal mat-raw "true") (equal mat-raw "1"))
+                        (pck/pack-slice-matrix (at pr 1) spec-p out-d dist-d ver adir py nd)
+                        (pck/pack-slice (at pr 1) spec-p out-d dist-d ver py nd))))
              (if (not (at res 0))
                (progn (print-err (at res 2)) 1)
-               (progn (write-stdout (cat "[OK] Packed: " (at res 1) "\n")) 0)))))))))
+               (let ((wr (xa-try (lambda () -> i64
+                                   (progn (write-stdout (cat "[OK] Packed: " (at res 1) "\n")) 0)))))
+                 (if (eq (at wr 0) 'ok)
+                   0
+                   (progn
+                     (print-err (cat "package published, but writing summary to stdout failed: " (s/trim (str (at wr 1)))
+                                     " (published: " (at res 1) ")"))
+                     1)))))))))))
 
 ;; Executes the `scorecard` subcommand (with optional mobile-friendly dark+light SVG output).
 (def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
@@ -398,6 +418,120 @@
                     0)
                   (progn (print-err (at sr 1)) 1))))))))))
 
+;; Loads an optional JSON map from path p, returning #(ok map-or-nil err).
+(def- load-opt-map ((p str) (label str)) -> (vec any) (!fs-ro !try)
+  (cond
+    ((fx= (len p) 0) (vec t nil ""))
+    ((not (sh/file-p p)) (vec nil nil (cat label " file not found: " p)))
+    (t
+     (let ((dec (j/decode (sh/read-file-or p ""))))
+       (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+         (vec t (cdr dec) "")
+         (vec nil nil (cat "invalid JSON map in " p)))))))
+
+;; Executes the `advise` subcommand converting scan/bench receipts into optimization advice.
+(def- cmd-advise ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
+  (let* ((sp-p (flag-or m "--scan" ""))
+         (bp-p (flag-or m "--bench" ""))
+         (jout (flag-or m "--json" ""))
+         (sr (load-opt-map sp-p "scan"))
+         (br (load-opt-map bp-p "bench")))
+    (cond
+      ((not (at sr 0)) (progn (print-err (at sr 2)) 1))
+      ((not (at br 0)) (progn (print-err (at br 2)) 1))
+      (t
+       (let* ((res (adv/advise-from-receipts (at sr 1) (at br 1)))
+              (wok (if (fx> (len jout) 0)
+                     (sh/write-atomic jout (cat (j/encode-pretty res) "\n") nil)
+                     t)))
+         (if (not wok)
+           (progn (print-err (cat "failed to write advise JSON: " jout)) 1)
+           (progn (write-stdout (adv/format-advice-report res)) 0)))))))
+
+;; Executes the `parity` subcommand running a suite under fallback=1 and fallback=0.
+(def- cmd-parity ((m (map str str))) -> i64 (!io !fs-ro !exec !try)
+  (let ((wd (flag-or m "--dir" ""))
+        (fbe (flag-or m "--fallback-env" "ALIEN_MIGRATE_FALLBACK"))
+        (cmd (flag-or m "--cmd" "")))
+    (cond
+      ((or (fx= (len wd) 0) (fx= (len cmd) 0))
+       (progn (print-err "parity requires --dir <work-dir> and --cmd <shell-cmd>") 1))
+      ((not (sp/valid-env-ident-p fbe))
+       (progn (print-err (cat "invalid --fallback-env identifier: " fbe)) 2))
+      (t
+       (let ((pr (vrf/run-suite-parity wd fbe (list "/bin/sh" "-c" cmd))))
+         (if (at pr 0)
+           (progn
+             (write-stdout (cat "[OK] Suite parity passed under " fbe "=1 and " fbe "=0\n"))
+             0)
+           (progn
+             (print-err (cat "[FAIL] " (at pr 1)))
+             (print-err (j/encode-pretty (at pr 2)))
+             1)))))))
+
+;; Parses ASCII digits of s0 into a non-negative i64, returning -1 on invalid input or overflow.
+(def- parse-nonneg-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (at s0 i)))
+      (if (and (fx>= c 48) (fx<= c 57) (fx<= acc 90000000000000000))
+        (parse-nonneg-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        -1))))
+
+;; Parses optional non-negative integer flag k in [min-v..max-v], returning #(ok val err).
+(def- parse-int-flag ((m (map str str)) (k str) (dflt i64) (min-v i64) (max-v i64)) -> (vec any)
+  (if (not (has m k))
+    (vec t dflt "")
+    (let* ((raw (get m k))
+           (v (if (fx> (len raw) 0) (parse-nonneg-loop raw 0 (len raw) 0) -1)))
+      (if (or (fx< v min-v) (fx> v max-v))
+        (vec nil 0 (cat "invalid value for " k ": " raw))
+        (vec t v "")))))
+
+;; Executes the `mutate` subcommand running alien-pit mutation testing on .aln or .als targets.
+(def- cmd-mutate ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((target (flag-or m "--target" ""))
+        (tcmd (flag-or m "--test-cmd" ""))
+        (sch-raw (flag-or m "--schemata" "false"))
+        (jobs-r (parse-int-flag m "--jobs" 4 1 64))
+        (min-r (parse-int-flag m "--min-score" 0 0 10000))
+        (max-r (parse-int-flag m "--max" 0 0 100000)))
+    (cond
+      ((or (fx= (len target) 0) (fx= (len tcmd) 0))
+       (progn (print-err "mutate requires --target <file> and --test-cmd <cmd>") 1))
+      ((not (or (equal sch-raw "true") (equal sch-raw "false") (equal sch-raw "1") (equal sch-raw "0")))
+       (progn (print-err (cat "invalid boolean for --schemata: " sch-raw)) 2))
+      ((not (at jobs-r 0)) (progn (print-err (at jobs-r 2)) 2))
+      ((not (at min-r 0)) (progn (print-err (at min-r 2)) 2))
+      ((not (at max-r 0)) (progn (print-err (at max-r 2)) 2))
+      (t
+       (let* ((opts (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                      "target" target)
+                      "test_cmd" tcmd)
+                      "build_cmd" (flag-or m "--build-cmd" ""))
+                      "kinds" (flag-or m "--kinds" "boundary,cond_neg"))
+                      "fn" (flag-or m "--fn" ""))
+                      "lines" (flag-or m "--lines" ""))
+                      "jobs" (at jobs-r 1))
+                      "min_score" (at min-r 1))
+                      "max_mutants" (at max-r 1))
+                      "schemata" (j/json-bool (or (equal sch-raw "true") (equal sch-raw "1"))))
+                      "json_out" (flag-or m "--json" ""))
+                      "sarif_out" (flag-or m "--sarif" ""))
+                      "pit_bin" (flag-or m "--pit-bin" "")))
+              (res (mut/run-mutate opts)))
+         (cond
+           ((at res 0)
+            (write-stdout (mut/format-mutate-report (at res 2)))
+            0)
+           ((has (at res 2) "total")
+            (write-stdout (mut/format-mutate-report (at res 2)))
+            (print-err (cat "[FAIL] " (at res 1)))
+            2)
+           (t
+            (print-err (at res 1))
+            1)))))))
+
 ;; Prints strict flag parse error and returns exit code 2.
 (def- flag-err ((msg str)) -> i64 !io
   (progn (print-err msg) 2))
@@ -411,7 +545,7 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.3.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.4.0\n") 0))
           ((equal cmd "scan")
            (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
@@ -422,7 +556,7 @@
            (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "pack")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--dist" "--version" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--dist" "--version" "--matrix" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-pack (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "render")
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
@@ -436,6 +570,21 @@
           ((equal cmd "scorecard")
            (let ((pr (parse-flags-strict rest (list "--inputs" "--svg-dir") (make-map))))
              (if (at pr 0) (cmd-scorecard (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "advise")
+           (let ((pr (parse-flags-strict rest (list "--scan" "--bench" "--json") (make-map))))
+             (if (at pr 0) (cmd-advise (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "parity")
+           (let ((pr (parse-flags-strict rest (list "--dir" "--fallback-env" "--cmd") (make-map))))
+             (if (at pr 0) (cmd-parity (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "mutate")
+           (let ((pr (parse-flags-strict rest
+                       (list "--target" "--test-cmd" "--build-cmd" "--kinds" "--fn" "--lines"
+                             "--jobs" "--min-score" "--max" "--schemata" "--json" "--sarif" "--pit-bin")
+                       (make-map))))
+             (if (at pr 0) (cmd-mutate (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "mcp")
+           (let ((pr (parse-flags-strict rest nil (make-map))))
+             (if (at pr 0) (mcp/run-mcp-server) (flag-err (at pr 2)))))
           (t (progn (print-err (cat "unknown command: " cmd)) (print-usage) 1)))))))
 
 ;; Run main and return its integer exit code when invoked through alien-run.

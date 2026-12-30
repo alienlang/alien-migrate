@@ -55,11 +55,18 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          ZERO_SHA="0000000000000000000000000000000000000000"
           BASE="$PUSH_BEFORE"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
             BASE="$PR_BASE_SHA"
           fi
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            if [ -z "$BASE" ] || [ "$BASE" = "$ZERO_SHA" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$BASE" "$EFF_HEAD" 2>/dev/null; then
+              echo "base_sha=$ZERO_SHA" >> "$GITHUB_OUTPUT"
+              echo "code_changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -z "$BASE" ] || [ "$BASE" = "$ZERO_SHA" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "base_sha=" >> "$GITHUB_OUTPUT"
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -155,7 +162,7 @@ jobs:
                               raise SystemExit(f"Broken relative link in {p}: {ref} -> {target}")
           base_sha = os.environ.get("CHECK_BASE", "").strip()
           head_sha = os.environ.get("CHECK_HEAD", "").strip() or "HEAD"
-          rev_args = [f"{base_sha}..{head_sha}"] if base_sha else [head_sha]
+          rev_args = [f"{base_sha}..{head_sha}"] if (base_sha and base_sha != "0" * 40) else [head_sha]
           shas = [s for s in subprocess.check_output(["git", "rev-list"] + rev_args, text=True).splitlines() if s.strip()]
           if not shas:
               shas = [subprocess.check_output(["git", "rev-parse", head_sha], text=True).strip()]
@@ -297,11 +304,14 @@ jobs:
           CC: /nonexistent/cc
         run: |
           set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
           CHECK_TARGET="$EVENT_SHA"
           CHECK_BASE_SHA="$PUSH_BEFORE"
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
             CHECK_TARGET="$PR_HEAD_SHA"
             CHECK_BASE_SHA="$PR_BASE_SHA"
+          elif [ -n "$CHECK_BASE_SHA" ] && [ "$CHECK_BASE_SHA" != "$ZERO_SHA" ] && ! git merge-base --is-ancestor "$CHECK_BASE_SHA" "$CHECK_TARGET" 2>/dev/null; then
+            CHECK_BASE_SHA="$ZERO_SHA"
           fi
           make ALIEN_DIR="$PWD/_alien" install-hooks
           make ALIEN_DIR="$PWD/_alien" build
