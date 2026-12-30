@@ -1180,6 +1180,444 @@
                    (not (at v-bug 0)) (at b-u64 0) (not (at v-u64 0)))
               "node R3: plain-JS i64 refs pass with domain_rejected while u64 and BigInt.asIntN bugs fail closed"))))
 
+;; Tests v0.3.0 tracks: shared-kernel Node TOML pilot, --target wasm (zero wasm-ld), Node ESM, pack, init, and mobile scorecard SVGs.
+(def- test-v030-tracks ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         ;; 1. Shared-kernel Node TOML pilot (tomli_tape.als -> Node-API v8 JSON)
+         (tn-out (sh/path-join d "toml_node"))
+         (b-tn (bld/build-slice-target "examples/toml_node_pilot/migrate.sexp" tn-out adir py nd))
+         (tn-js (cat "const assert = require('assert'), m = require(process.argv[1]);\n"
+                     "const doc = '[srv]\\nname = \"alpha\\\\n\"\\nport = 8080\\nratio = 0.5\\nok = true\\narr = [1, 2]\\ninl = { a = 1, sub = { b = false } }\\n[[items]]\\nid = 1\\n[[items]]\\nid = 2\\n';\n"
+                     "const p = JSON.parse(m.tomlToJson(doc));\n"
+                     "assert.deepStrictEqual(p, { srv: { name: 'alpha\\n', port: 8080, ratio: 0.5, ok: true, arr: [1, 2], inl: { a: 1, sub: { b: false } } }, items: [{ id: 1 }, { id: 2 }] });\n"
+                     "assert.strictEqual(m.tomlToJson(Buffer.from(doc, 'utf8')), m.tomlToJson(doc));\n"
+                     "assert.strictEqual(m.tomlToJson('a = 1\\na = 2\\n'), null);\n"
+                     "assert.strictEqual(m.tomlToJson('__proto__ = 1\\n'), null);\n"
+                     "const dt = m.tomlToJson('d = 2026-12-29T10:00:00Z\\n');\n"
+                     "assert.strictEqual(dt.charCodeAt(0), 1);\n"
+                     "assert.strictEqual(JSON.parse(dt.slice(1)).d.__am_d, '2026-12-29T10:00:00Z');\n"
+                     "console.log('TN_OK');\n"))
+         (r-tn (if (at b-tn 0) (sh/exec-cmd (list nd "-e" tn-js (sh/path-join tn-out "toml_node_alien.js")) "") (vec 1 "" "")))
+         ;; 2. --target wasm (wasm_math + wasm_escape, double-verified via alien-ir-verify --wasm-kind linked)
+         (wm-out (sh/path-join d "wasm_math"))
+         (we-out (sh/path-join d "wasm_esc"))
+         (b-wm (bld/build-slice-target "examples/wasm_math/migrate.sexp" wm-out adir py nd))
+         (b-we (bld/build-slice-target "examples/wasm_escape/migrate.sexp" we-out adir py nd))
+         (_wref (sh/write-atomic (sh/path-join d "wref.js")
+                  "exports.sum_bytes=b=>{let s=0;for(let i=0;i<b.length;i++)s+=b[i];return s;};\nexports.count_byte=(b,t)=>{let c=0;for(let i=0;i<b.length;i++)if(b[i]===t)c++;return c;};\nexports.dot_f64=(a,b)=>{const n=Math.min(a.length,b.length);let s=0;for(let i=0;i<n;i++)s+=a[i]*b[i];return s;};\nexports.saxpy_inplace=(al,x,y)=>{if(x.length!==y.length)return -1;for(let i=0;i<x.length;i++)y[i]=al*x[i]+y[i];return x.length;};\n"
+                  nil))
+         (sp-wm (at (sp/parse-slice-spec (sh/read-file-or "examples/wasm_math/migrate.sexp" "")) 1))
+         (v-wm (if (at b-wm 0) (vrf/run-diff-fuzz nd sp-wm wm-out d "wref" 40) (vec nil "" (map))))
+         (we-js (cat "const assert = require('assert'), m = require(process.argv[1]);\n"
+                     "const src = Buffer.from('<div class=\"a\">&\\'</div>', 'utf8');\n"
+                     "const n = m.html_escape_len(src, 1);\n"
+                     "const dst = Buffer.alloc(n);\n"
+                     "assert.strictEqual(m.html_escape_write(src, dst, 1), n);\n"
+                     "assert.strictEqual(dst.toString('utf8'), '&lt;div class=&quot;a&quot;&gt;&amp;&#39;&lt;/div&gt;');\n"
+                     "console.log('WE_OK');\n"))
+         (r-we (if (at b-we 0) (sh/exec-cmd (list nd "-e" we-js (sh/path-join we-out "wasm_escape.cjs")) "") (vec 1 "" "")))
+         ;; 3. Node ESM (esm t) inside type:module dir + init scaffolding
+         (ie-dir (sh/path-join d "init_esm"))
+         (r-ie (sh/exec-cmd (list cli-bin "init" "--out" ie-dir "--name" "demo_esm" "--target" "node" "--esm" "true") ""))
+         (_wpkg (sh/write-atomic (sh/path-join ie-dir "package.json") "{\"type\":\"module\"}\n" nil))
+         (b-ie (if (fx= (at r-ie 0) 0)
+                 (bld/build-slice-target (sh/path-join ie-dir "migrate.sexp") (sh/path-join ie-dir "build") adir py nd)
+                 (vec nil "" (map))))
+         ;; 4. Zero-C pack across Python (.whl), Node (dual CJS+ESM), and Wasm (universal npm)
+         (ms-out (sh/path-join d "ms_py"))
+         (nm-out (sh/path-join d "nm_nd"))
+         (dist-d (sh/path-join d "dist"))
+         (b-ms (bld/build-slice-target "examples/math_stats/migrate.sexp" ms-out adir py nd))
+         (b-nm (bld/build-slice-target "examples/node_math/migrate.sexp" nm-out adir py nd))
+         (p-py (if (at b-ms 0) (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/math_stats/migrate.sexp" "--out" ms-out "--dist" dist-d "--version" "0.3.0" "--python" py) "") (vec 1 "" "")))
+         (p-nd (if (at b-nm 0) (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/node_math/migrate.sexp" "--out" nm-out "--dist" dist-d "--version" "0.3.0" "--node" nd) "") (vec 1 "" "")))
+         (p-wm (if (at b-wm 0) (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" dist-d "--version" "0.3.0" "--node" nd) "") (vec 1 "" "")))
+         ;; 5. Mobile-friendly scorecard --svg-dir
+         (rcpt-p (sh/path-join d "r.json"))
+         (_wrc (sh/write-atomic rcpt-p "{\"label\":\"wasm_cnt\",\"speedup_x\":8.0,\"baseline_median_ms\":0.08,\"alien_median_ms\":0.01,\"wall_reduction_pct\":87.5}\n" nil))
+         (svg-d (sh/path-join d "svgs"))
+         (r-svg (sh/exec-cmd (list cli-bin "scorecard" "--inputs" rcpt-p "--svg-dir" svg-d) ""))
+         (d-svg (sh/read-file-or (sh/path-join svg-d "scorecard-dark.svg") ""))
+         (l-svg (sh/read-file-or (sh/path-join svg-d "scorecard-light.svg") "")))
+    (and (chk (and (at b-tn 0) (fx= (at r-tn 0) 0) (s/contains (at r-tn 1) "TN_OK"))
+              "toml_node_pilot: zero-C Node-API v8 sharing tomli_tape.als (JSON parity, Buffer, dup-key & __proto__ safety)")
+         (chk (and (at b-wm 0) (at b-we 0) (at v-wm 0) (fx= (at r-we 0) 0) (s/contains (at r-we 1) "WE_OK"))
+              "wasm target: zero-C wasm32-none linker + alien-ir-verify linked + diff-fuzz 0 mismatches + SIMD HTML escape")
+         (chk (and (fx= (at r-ie 0) 0) (at b-ie 0) (sh/file-p (sh/path-join (sh/path-join ie-dir "build") "demo_esm.mjs")))
+              "init + node ESM: scaffolds and builds (esm t) inside type:module package with live ESM smoke import")
+         (chk (and (fx= (at p-py 0) 0) (s/contains (at p-py 1) ".whl")
+                   (fx= (at p-nd 0) 0) (s/contains (at p-nd 1) "npm-node")
+                   (fx= (at p-wm 0) 0) (s/contains (at p-wm 1) "npm-wasm"))
+              "pack: zero-C PEP 427 cp311-abi3 wheel + dual CJS/ESM Node package + universal Wasm npm package")
+         (chk (and (fx= (at r-svg 0) 0) (s/contains d-svg "viewBox=\"0 0 386") (s/contains d-svg "width=\"390\"")
+                   (s/contains l-svg "#f6f8fa") (s/contains d-svg "#161b22"))
+              "scorecard --svg-dir: emits mobile-friendly 390px paired dark and light SVGs"))))
+
+;; R2 regression tests for --target wasm (ABI verify, kind-2 GLOBAL + reloc type 3/4, aliasing guard, param shadowing, WebAssembly.Module, rollback).
+(def- test-v030-r2-wasm ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030_r2_w"))
+         (_mk (sh/mkdir-p d))
+         ;; 1. ABI check rejects missing c-name, wrong param type, custom-als, als-extra, fallback-module
+         (bad-sym (sh/path-join d "bad_sym.sexp"))
+         (_w1 (sh/write-atomic bad-sym "(migrate-slice (name \"bs\") (target wasm) (mode alien-s) (source \"examples/math_stats/stats_s.als\") (host-module \"bs\") (exports (fn \"nope\" (c-name \"does_not_exist\") (params (buf bytes)) (return i64))))\n" nil))
+         (bad-ty (sh/path-join d "bad_ty.sexp"))
+         (_w2 (sh/write-atomic bad-ty "(migrate-slice (name \"bt\") (target wasm) (mode alien-s) (source \"examples/math_stats/stats_s.als\") (host-module \"bt\") (exports (fn \"sum_bytes\" (c-name \"sum_bytes\") (params (buf f64-slice)) (return i64))))\n" nil))
+         (bad-ca (sh/path-join d "bad_ca.sexp"))
+         (_w3 (sh/write-atomic bad-ca "(migrate-slice (name \"bc\") (target wasm) (mode alien-s) (source \"examples/math_stats/stats_s.als\") (host-module \"bc\") (exports (fn \"sum_bytes\" (c-name \"sum_bytes\") (custom-als \"x\") (params (buf bytes)) (return i64))))\n" nil))
+         (r-bs (bld/build-slice-target bad-sym (sh/path-join d "o1") adir py nd))
+         (r-bt (bld/build-slice-target bad-ty (sh/path-join d "o2") adir py nd))
+         (r-bc (bld/build-slice-target bad-ca (sh/path-join d "o3") adir py nd))
+         ;; 2. Kernel combining const-table + alloca-fixed (__stack_pointer kind-2 GLOBAL + reloc type 3/4) + param named exports/memory
+         (k-als (sh/path-join d "tbl_stk.als"))
+         (_wk (sh/write-atomic k-als
+                "(const-table tbl (array u8 4) (10 20 30 40))\n(def lookup_sum ((exports (slice u8)) (memory i64)) -> i64\n  (alloca-fixed tmp (array i64 4) :align 8\n    (ptr-put-i64! tmp 0 (table-ref tbl (bit-and memory 3)))\n    (let ((acc i64 (ptr-load-i64 tmp 0)) (i i64 0) (n i64 (len exports)))\n      (while (< i n) (set! acc (+ acc (at exports i))) (set! i (+ i 1)))\n      (return acc))))\n"
+                nil))
+         (k-spec (sh/path-join d "tbl_stk.sexp"))
+         (_ws (sh/write-atomic k-spec
+                "(migrate-slice (name \"tbl_stk\") (target wasm) (mode alien-s) (source \"tbl_stk.als\") (host-module \"tbl_stk\") (verify-ir t) (exports (fn \"lookup_sum\" (c-name \"lookup_sum\") (params (exports bytes) (memory i64)) (return i64))))\n"
+                nil))
+         (k-out (sh/path-join d "k_out"))
+         (b-k (bld/build-slice-target k-spec k-out adir py nd))
+         (k-js (cat "const assert = require('assert'), fs = require('fs'), vm = require('vm');\n"
+                    "const m = require(process.argv[1]);\n"
+                    "const crossRealm = vm.runInNewContext('new Uint8Array([1, 2, 3])');\n"
+                    "assert.strictEqual(m.lookup_sum(crossRealm, 2), 36);\n"
+                    "const wm = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                    "(async () => {\n"
+                    "  const m2 = await m.instantiate(wm);\n"
+                    "  assert.strictEqual(m2.lookup_sum(new Uint8Array([4, 5]), 3), 49);\n"
+                    "  console.log('WASM_LNK_OK');\n"
+                    "})().catch(e => { console.error(e); process.exit(1); });\n"))
+         (r-k (if (at b-k 0) (sh/exec-cmd (list nd "-e" k-js (sh/path-join k-out "tbl_stk.cjs") (sh/path-join k-out "tbl_stk.wasm")) "") (vec 1 "" "")))
+         ;; 3. Overlapping mutable Float64Array views rejected fail-closed with RangeError
+         (wm-out (sh/path-join d "wm_ov"))
+         (b-wm (bld/build-slice-target "examples/wasm_math/migrate.sexp" wm-out adir py nd))
+         (ov-js (cat "const assert = require('assert'), m = require(process.argv[1]);\n"
+                     "const buf = new Float64Array([1, 2, 3, 4, 5, 6]);\n"
+                     "const x = buf.subarray(0, 5), y = buf.subarray(1, 6);\n"
+                     "assert.throws(() => m.saxpy_inplace(1.0, x, y), /overlapping TypedArray/);\n"
+                     "assert.deepStrictEqual(Array.from(buf), [1, 2, 3, 4, 5, 6]);\n"
+                     "console.log('OV_OK');\n"))
+         (r-ov (if (at b-wm 0) (sh/exec-cmd (list nd "-e" ov-js (sh/path-join wm-out "wasm_math.cjs")) "") (vec 1 "" "")))
+         ;; 4. Transactional publish rollback when a destination path is blocked by a directory
+         (rb-out (sh/path-join d "rb_out"))
+         (_mk1 (sh/mkdir-p (sh/path-join rb-out "tbl_stk.mjs")))
+         (_wrb1 (sh/write-atomic (sh/path-join rb-out "tbl_stk.wasm") "OLDWASM" nil))
+         (_wrb2 (sh/write-atomic (sh/path-join rb-out "build_receipt.json") "OLDRCPT" nil))
+         (b-rb (bld/build-slice-target k-spec rb-out adir py nd))
+         (rb-ok (and (not (at b-rb 0))
+                     (equal (sh/read-file-or (sh/path-join rb-out "tbl_stk.wasm") "") "OLDWASM")
+                     (equal (sh/read-file-or (sh/path-join rb-out "build_receipt.json") "") "OLDRCPT"))))
+    (and (chk (and (not (at r-bs 0)) (not (at r-bt 0)) (not (at r-bc 0)))
+              "wasm R2: ABI gate rejects missing export, wrong param type, and unsupported custom-als")
+         (chk (and (at b-k 0) (fx= (at r-k 0) 0) (s/contains (at r-k 1) "WASM_LNK_OK"))
+              "wasm R2: linker handles kind-2 GLOBAL + reloc type 3/4, exports/memory param names, vm realm, WebAssembly.Module")
+         (chk (and (at b-wm 0) (fx= (at r-ov 0) 0) (s/contains (at r-ov 1) "OV_OK"))
+              "wasm R2: overlapping mutable TypedArray views fail closed with RangeError without mutating caller")
+         (chk rb-ok
+              "wasm R2: failed publish preserves prior .wasm and build_receipt.json cleanly"))))
+
+;; R2 regression tests for init --scan/no-clobber, pack relative --dist/version/symlink, ESM verify, wasm target labels, svg, and TOML parity.
+(def- test-v030-r2-cli-and-toml ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030_r2_c"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         ;; 1. init --scan on real scan JSON + no-clobber + --force + --name a-b + --esm yes / bogus
+         (sc-repo (sh/path-join d "sc_repo"))
+         (_mksc (sh/mkdir-p sc-repo))
+         (_wsc (sh/write-atomic (sh/path-join sc-repo "hot.js") "exports.hotLoop=n=>{let s=0;for(let i=0;i<n;i++)s+=(i*3)&255;return s;};\n" nil))
+         (sc-j (sh/path-join d "scan.json"))
+         (r-sc (sh/exec-cmd (list cli-bin "scan" "--target" "wasm" "--repo" sc-repo "--workload" "require(require('path').join(__dirname,'hot')).hotLoop(500000)" "--json" sc-j "--node" nd) ""))
+         (sc-txt (sh/read-file-or sc-j ""))
+         (in-d (sh/path-join d "in_scan"))
+         (r-in1 (sh/exec-cmd (list cli-bin "init" "--out" in-d "--scan" sc-j "--name" "my-slice" "--esm" "yes") ""))
+         (r-in-clob (sh/exec-cmd (list cli-bin "init" "--out" in-d "--name" "my-slice") ""))
+         (r-in-frc (sh/exec-cmd (list cli-bin "init" "--out" in-d "--name" "my-slice" "--force" "true") ""))
+         (r-in-bad (sh/exec-cmd (list cli-bin "init" "--out" (sh/path-join d "in_bad") "--esm" "bogus") ""))
+         ;; 2. verify on ESM-only Node slice + bench --target wasm label
+         (esm-d (sh/path-join d "esm_v"))
+         (r-ie (sh/exec-cmd (list cli-bin "init" "--out" esm-d "--name" "esm_v" "--target" "node" "--esm" "true") ""))
+         (_wpkg (sh/write-atomic (sh/path-join esm-d "package.json") "{\"type\":\"module\"}\n" nil))
+         (b-ie (bld/build-slice-target (sh/path-join esm-d "migrate.sexp") (sh/path-join esm-d "build") adir py nd))
+         (_wref (sh/write-atomic (sh/path-join esm-d "ref.cjs") "exports.esm_v_kernel = b => { let s=0; for (let i=0;i<b.length;i++) s+=b[i]; return s; };\n" nil))
+         (sp-ie (at (sp/parse-slice-spec (sh/read-file-or (sh/path-join esm-d "migrate.sexp") "")) 1))
+         (v-ie (if (at b-ie 0) (vrf/run-diff-fuzz nd sp-ie (sh/path-join esm-d "build") esm-d "ref.cjs" 10) (vec nil "" (map))))
+         (wb-j (sh/path-join d "wb.json"))
+         (r-wb (sh/exec-cmd (list cli-bin "bench" "--target" "wasm" "--setup" "const x=1;" "--baseline-stmt" "x+1" "--alien-stmt" "x+1" "--rounds" "1" "--inner" "10" "--label" "t" "--json" wb-j "--node" nd) ""))
+         ;; 3. pack relative --dist + version validation + conservative linux_ tag
+         (nm-out (sh/path-join d "nm_rel"))
+         (b-nm (bld/build-slice-target "examples/node_math/migrate.sexp" nm-out adir py nd))
+         (p-rel (if (at b-nm 0) (sh/exec-in-dir d nil (list cli-bin "pack" "--spec" (sh/realpath "examples/node_math/migrate.sexp") "--out" nm-out "--dist" "rel_dist" "--version" "0.3.0" "--node" nd) "") (vec 1 "" "")))
+         (p-badv1 (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/node_math/migrate.sexp" "--out" nm-out "--dist" (sh/path-join d "d1") "--version" "../../../escape" "--node" nd) ""))
+         (p-badv2 (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/node_math/migrate.sexp" "--out" nm-out "--dist" (sh/path-join d "d2") "--version" "0.3.0-beta" "--node" nd) ""))
+         ;; 4. scorecard --svg-dir slowdown wording + XML control-char sanitization
+         (sl-j (sh/path-join d "slow.json"))
+         (_wsl (sh/write-atomic sl-j "{\"label\":\"bad\\u0001label_very_long_name_exceeding_margin\",\"speedup_x\":0.5,\"baseline_median_ms\":1.0,\"alien_median_ms\":2.0}\n" nil))
+         (sl-svgs (sh/path-join d "slow_svgs"))
+         (r-sl (sh/exec-cmd (list cli-bin "scorecard" "--inputs" sl-j "--svg-dir" sl-svgs) ""))
+         (sl-xml (sh/exec-cmd (list py "-c" "import sys,xml.etree.ElementTree as ET; d=open(sys.argv[1],'rb').read(); assert all(b<128 for b in d); ET.fromstring(d); s=d.decode(); assert '0.50x slower (+100.0% wall)' in s, s; print('SVG_OK')" (sh/path-join sl-svgs "scorecard-dark.svg")) ""))
+         ;; 5. toml_node_alien R2: double opening LF, native invalid calendar dates, strict Uint8Array, invalid UTF-8
+         (tn-out (sh/path-join d "tn_r2"))
+         (b-tn (bld/build-slice-target "examples/toml_node_pilot/migrate.sexp" tn-out adir py nd))
+         (tn-js (cat "const assert = require('assert'), m = require(process.argv[1]);\n"
+                     "assert.deepStrictEqual(JSON.parse(m.tomlToJson('a = \"\"\"\\n\\nabc\"\"\"\\n')), { a: '\\nabc' });\n"
+                     "assert.deepStrictEqual(JSON.parse(m.tomlToJson(\"a = '''\\n\\nabc'''\\n\")), { a: '\\nabc' });\n"
+                     "assert.strictEqual(m.tomlToJson('d = 2025-02-30\\n'), null);\n"
+                     "assert.strictEqual(m.tomlToJson('d = 2026-13-40\\n'), null);\n"
+                     "assert.strictEqual(m.tomlToJson('t = 25:61:61\\n'), null);\n"
+                     "assert.throws(() => m.tomlToJson(new DataView(new ArrayBuffer(4))), TypeError);\n"
+                     "assert.throws(() => m.tomlToJson(new Int16Array([1, 2])), TypeError);\n"
+                     "assert.strictEqual(m.tomlToJson(new Uint8Array([0x61, 0x20, 0x3d, 0x20, 0x22, 0xff, 0x22, 0x0a])), null);\n"
+                     "console.log('TN_R2_OK');\n"))
+         (r-tn (if (at b-tn 0) (sh/exec-cmd (list nd "-e" tn-js (sh/path-join tn-out "toml_node_alien.js")) "") (vec 1 "" ""))))
+    (and (chk (and (fx= (at r-sc 0) 0) (s/contains sc-txt "\"target\": \"wasm\"")
+                   (fx= (at r-in1 0) 0) (not (fx= (at r-in-clob 0) 0)) (fx= (at r-in-frc 0) 0) (fx= (at r-in-bad 0) 2))
+              "init R2: --scan parses real scan JSON, normalizes names, refuses clobber without --force, validates --esm")
+         (chk (and (fx= (at r-ie 0) 0) (at b-ie 0) (at v-ie 0)
+                   (fx= (at r-wb 0) 0) (s/contains (sh/read-file-or wb-j "") "\"target\": \"wasm\""))
+              "verify & bench R2: verify handles (esm t) .mjs builds and bench/scan --target wasm preserve target label")
+         (chk (and (fx= (at p-rel 0) 0) (not (fx= (at p-badv1 0) 0)) (not (fx= (at p-badv2 0) 0)))
+              "pack R2: relative --dist works and invalid/path-traversal --version values fail closed")
+         (chk (and (fx= (at r-sl 0) 0) (fx= (at sl-xml 0) 0) (s/contains (at sl-xml 1) "SVG_OK"))
+              "scorecard --svg-dir R2: slowdowns render honestly and control bytes/long labels emit valid ASCII XML")
+         (chk (and (at b-tn 0) (fx= (at r-tn 0) 0) (s/contains (at r-tn 1) "TN_R2_OK"))
+              "toml_node R2: double opening LF preserved, invalid datetimes/UTF-8 rejected natively, DataView/Int16Array fail closed"))))
+
+;; R3 regression tests for Wasm relative --out, __heap_base (with & without rodata), global-shadow exports, SAB, lone .mjs, fallback-env.
+(def- test-v030-r3-wasm ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030_r3_w"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         ;; 1. Relative --out Wasm build + fallback-env rejection
+         (r-rel (sh/exec-in-dir d nil (list cli-bin "build" "--spec" (sh/realpath "examples/wasm_math/migrate.sexp") "--out" "rel_wasm_out" "--alien-dir" adir "--node" nd) ""))
+         (fenv-sp (sh/path-join d "fenv.sexp"))
+         (_wf (sh/write-atomic fenv-sp (cat "(migrate-slice (name \"fenv\") (target wasm) (mode alien-s) (source \"" (sh/realpath "examples/math_stats/stats_s.als") "\") (fallback-env \"MY_FB\") (exports (fn \"sum_bytes\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))\n") nil))
+         (r-fenv (bld/build-slice-target fenv-sp (sh/path-join d "fenv_out") adir py nd))
+         ;; 2. __heap_base with rodata AND without rodata
+         (hb1-als (sh/path-join d "hb_ro.als"))
+         (_wh1 (sh/write-atomic hb1-als "(const-table T8 (array u8 8) (1 2 3 4 5 6 7 8))\n(def get_hb ((i i64)) -> i64 (let ((v i64 (load-u8 T8 (bit-and i 7)))) (return (+ (wasm-heap-base) (- v v)))))\n" nil))
+         (hb1-sp (sh/path-join d "hb_ro.sexp"))
+         (_wh1s (sh/write-atomic hb1-sp "(migrate-slice (name \"hb_ro\") (target wasm) (mode alien-s) (source \"hb_ro.als\") (verify-ir t) (exports (fn \"get_hb\" (c-name \"get_hb\") (params (i i64)) (return i64))))\n" nil))
+         (b-hb1 (bld/build-slice-target hb1-sp (sh/path-join d "hb1_out") adir py nd))
+         (hb2-als (sh/path-join d "hb_no.als"))
+         (_wh2 (sh/write-atomic hb2-als "(def get_hb ((i i64)) -> i64 (return (+ (wasm-heap-base) (- i i))))\n" nil))
+         (hb2-sp (sh/path-join d "hb_no.sexp"))
+         (_wh2s (sh/write-atomic hb2-sp "(migrate-slice (name \"hb_no\") (target wasm) (mode alien-s) (source \"hb_no.als\") (verify-ir t) (exports (fn \"get_hb\" (c-name \"get_hb\") (params (i i64)) (return i64))))\n" nil))
+         (b-hb2 (bld/build-slice-target hb2-sp (sh/path-join d "hb2_out") adir py nd))
+         (r-hb (if (and (at b-hb1 0) (at b-hb2 0))
+                 (sh/exec-cmd (list nd "-e"
+                   (cat "const assert=require('assert');\n"
+                        "const m1=require(process.argv[1]), m2=require(process.argv[2]);\n"
+                        "assert.strictEqual(m1.get_hb(0), Number(m1._instance.exports.__heap_base.value));\n"
+                        "assert.ok(m1.get_hb(0) > 65536);\n"
+                        "assert.strictEqual(m2.get_hb(0), Number(m2._instance.exports.__heap_base.value));\n"
+                        "assert.strictEqual(m2.get_hb(0), 65536);\n"
+                        "console.log('HB_OK');\n")
+                   (sh/path-join d "hb1_out/hb_ro.cjs") (sh/path-join d "hb2_out/hb_no.cjs")) "")
+                 (vec 1 "" "")))
+         ;; 3. Global-shadowing export name `Uint8Array` + SharedArrayBuffer rejection + lone .mjs without co-located .wasm
+         (sh-sp (sh/path-join d "shad.sexp"))
+         (_wsh (sh/write-atomic sh-sp (cat "(migrate-slice (name \"shad\") (target wasm) (mode alien-s) (source \"" (sh/realpath "examples/math_stats/stats_s.als") "\") (allow-fp-simd t) (verify-ir t) (exports (fn \"Uint8Array\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64)) (fn \"saxpy_inplace\" (c-name \"saxpy_inplace\") (params (alpha f64) (x f64-slice) (y mut-f64-slice)) (return i64))))\n") nil))
+         (b-sh (bld/build-slice-target sh-sp (sh/path-join d "sh_out") adir py nd))
+         (alone-d (sh/path-join d "alone_mjs"))
+         (_mka (sh/mkdir-p alone-d))
+         (_cpa (if (at b-sh 0) (sh/write-atomic (sh/path-join alone-d "shad.mjs") (sh/read-file-or (sh/path-join d "sh_out/shad.mjs") "") nil) nil))
+         (r-sh (if (at b-sh 0)
+                 (sh/exec-cmd (list nd "-e"
+                   (cat "const assert=require('assert'), fs=require('fs'), { pathToFileURL }=require('url');\n"
+                        "(async () => {\n"
+                        "  const c = require(process.argv[1]);\n"
+                        "  assert.strictEqual(c.Uint8Array(new Uint8Array([1, 2, 3])), 6);\n"
+                        "  const e = await import(pathToFileURL(process.argv[2]).href);\n"
+                        "  assert.strictEqual(e.Uint8Array(new Uint8Array([4, 5, 6])), 15);\n"
+                        "  const ab = new SharedArrayBuffer(32); const cl = structuredClone(ab);\n"
+                        "  assert.throws(() => c.saxpy_inplace(2, new Float64Array(ab, 0, 3), new Float64Array(cl, 8, 3)), RangeError);\n"
+                        "  const lone = await import(pathToFileURL(process.argv[3]).href);\n"
+                        "  assert.strictEqual(lone.BACKEND, 'alien-wasm');\n"
+                        "  const mod = new WebAssembly.Module(fs.readFileSync(process.argv[4]));\n"
+                        "  const inst = await lone.instantiate(mod);\n"
+                        "  assert.strictEqual(inst.Uint8Array(new Uint8Array([10, 20])), 30);\n"
+                        "  console.log('SH_OK');\n"
+                        "})().catch((err) => { console.error(err); process.exit(1); });\n")
+                   (sh/path-join d "sh_out/shad.cjs") (sh/path-join d "sh_out/shad.mjs")
+                   (sh/path-join alone-d "shad.mjs") (sh/path-join d "sh_out/shad.wasm")) "")
+                 (vec 1 "" ""))))
+    (and (chk (and (fx= (at r-rel 0) 0) (sh/file-p (sh/path-join d "rel_wasm_out/wasm_math.wasm")) (not (at r-fenv 0)))
+              "wasm R3: relative --out builds cleanly and explicit fallback-env fails closed")
+         (chk (and (at b-hb1 0) (at b-hb2 0) (fx= (at r-hb 0) 0) (s/contains (at r-hb 1) "HB_OK"))
+              "wasm R3: undefined __heap_base resolves to exact heap_base both with and without rodata")
+         (chk (and (at b-sh 0) (fx= (at r-sh 0) 0) (s/contains (at r-sh 1) "SH_OK"))
+              "wasm R3: Uint8Array export never shadows global, SharedArrayBuffer mutable view throws RangeError, lone .mjs loads WebAssembly.Module"))))
+
+;; R3 regression tests for init camelCase/reserved/bare --force, Python `new` param, pack SemVer/immutable/0755/stale-build, TOML cap/surrogate, scorecard text pct.
+(def- test-v030-r3-cli-pack-toml ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030_r3_c"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         ;; 1. init with camelCase scan candidate (`hotSum`) + reserved name (`main`) + bare --force
+         (sc-cc (sh/path-join d "scan_cc.json"))
+         (_wcc (sh/write-atomic sc-cc "{\"target\":\"wasm\",\"candidates\":[{\"name\":\"hotSum\",\"grade\":\"A\"}]}\n" nil))
+         (cc-d (sh/path-join d "cc_init"))
+         (r-cc1 (sh/exec-cmd (list cli-bin "init" "--out" cc-d "--scan" sc-cc) ""))
+         (r-cc-f (sh/exec-cmd (list cli-bin "init" "--out" cc-d "--scan" sc-cc "--force") ""))
+         (b-cc (bld/build-slice-target (sh/path-join cc-d "migrate.sexp") (sh/path-join cc-d "build") adir py nd))
+         (rs-d (sh/path-join d "res_init"))
+         (r-rs (sh/exec-cmd (list cli-bin "init" "--out" rs-d "--name" "main" "--target" "node") ""))
+         (b-rs (bld/build-slice-target (sh/path-join rs-d "migrate.sexp") (sh/path-join rs-d "build") adir py nd))
+         ;; 2. Python manifest with parameter named `new` still parses (target-scoped JS keywords)
+         (py-new (sp/parse-slice-spec "(migrate-slice (name \"py_new\") (target python) (mode alien-s) (source \"s.als\") (exports (fn \"delete\" (c-name \"sum_bytes\") (params (new bytes)) (return i64))))"))
+         ;; 3. pack strict SemVer (rejects 0.3, 0.3.0.1, 01.2.3), 0755 dir mode, immutable version dir, and stale-build export check
+         (wm-out (sh/path-join d "wm_p"))
+         (b-wm (bld/build-slice-target "examples/wasm_math/migrate.sexp" wm-out adir py nd))
+         (p-dist (sh/path-join d "p_dist"))
+         (p-ok (if (at b-wm 0) (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" p-dist "--version" "0.3.0" "--node" nd) "") (vec 1 "" "")))
+         (p-dup (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" p-dist "--version" "0.3.0" "--node" nd) ""))
+         (p-v2 (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" p-dist "--version" "0.3" "--node" nd) ""))
+         (p-v4 (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" p-dist "--version" "0.3.0.1" "--node" nd) ""))
+         (p-vz (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/wasm_math/migrate.sexp" "--out" wm-out "--dist" p-dist "--version" "01.2.3" "--node" nd) ""))
+         (p-mode (sh/exec-cmd (list nd "-e" "const fs=require('fs'); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));" (sh/path-join p-dist "wasm-math-0.3.0")) ""))
+         (stale-sp (sh/path-join d "stale.sexp"))
+         (_wst (sh/write-atomic stale-sp (cat "(migrate-slice (name \"wasm_math\") (target wasm) (mode alien-s) (source \"" (sh/realpath "examples/math_stats/stats_s.als") "\") (exports (fn \"sum_bytes\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64)) (fn \"missing_fn\" (c-name \"missing_fn\") (params (buf bytes)) (return i64))))\n") nil))
+         (p-stale (sh/exec-cmd (list cli-bin "pack" "--spec" stale-sp "--out" wm-out "--dist" p-dist "--version" "0.3.1" "--node" nd) ""))
+         ;; 4. TOML lone surrogate rejection & 20K-value retention cap + text scorecard derived wall_reduction_pct
+         (tn-out (sh/path-join d "tn_r3"))
+         (b-tn (bld/build-slice-target "examples/toml_node_pilot/migrate.sexp" tn-out adir py nd))
+         (r-tn (if (at b-tn 0)
+                 (sh/exec-cmd (list nd "-e"
+                   (cat "const assert=require('assert'), m=require(process.argv[1]);\n"
+                        "assert.strictEqual(m.tomlToJson('a = \"\\uD800\"\\n'), null);\n"
+                        "assert.strictEqual(m.tomlToJson('a = \"\\uDFFF\"\\n'), null);\n"
+                        "assert.deepStrictEqual(JSON.parse(m.tomlToJson('a = \"\\uFFFD\"\\n')), { a: '\\uFFFD' });\n"
+                        "const big = 'arr = [' + Array.from({length:20000}, (_,i)=>String(i)).join(',') + ']\\n';\n"
+                        "const parsed = JSON.parse(m.tomlToJson(big));\n"
+                        "assert.strictEqual(parsed.arr.length, 20000);\n"
+                        "assert.strictEqual(parsed.arr[19999], 19999);\n"
+                        "assert.deepStrictEqual(JSON.parse(m.tomlToJson('ok = 1\\n')), { ok: 1 });\n"
+                        "console.log('TN_R3_OK');\n")
+                   (sh/path-join tn-out "toml_node_alien.js")) "")
+                 (vec 1 "" "")))
+         (sc-j (sh/path-join d "nopct.json"))
+         (_wnp (sh/write-atomic sc-j "{\"label\":\"derived\",\"speedup_x\":2.0,\"baseline_median_ms\":2.0,\"alien_median_ms\":1.0}\n" nil))
+         (r-sc (sh/exec-cmd (list cli-bin "scorecard" "--inputs" sc-j) "")))
+    (and (chk (and (fx= (at r-cc1 0) 0) (fx= (at r-cc-f 0) 0) (at b-cc 0) (fx= (at r-rs 0) 0) (at b-rs 0) (at py-new 0))
+              "init & spec R3: camelCase/reserved names build on Node+Wasm, bare --force works, Python keeps `new` param")
+         (chk (and (fx= (at p-ok 0) 0) (not (fx= (at p-dup 0) 0)) (not (fx= (at p-v2 0) 0))
+                   (not (fx= (at p-v4 0) 0)) (not (fx= (at p-vz 0) 0))
+                   (equal (s/trim (at p-mode 1)) "755") (not (fx= (at p-stale 0) 0)))
+              "pack R3: enforces strict npm SemVer, 0755 dir mode, immutable version dirs, and stale-export rejection")
+         (chk (and (at b-tn 0) (fx= (at r-tn 0) 0) (s/contains (at r-tn 1) "TN_R3_OK"))
+              "toml_node R3: rejects lone UTF-16 surrogates, preserves real U+FFFD, and enforces total 1 MiB retention budget")
+         (chk (and (fx= (at r-sc 0) 0) (s/contains (at r-sc 1) "50.0% less wall time"))
+              "scorecard R3: text output derives wall_reduction_pct from medians when omitted"))))
+
+;; R4/R5 regression tests for init alias/manifest-preflight/libc-names, pack single-field ABI-fingerprint & dual-mode CJS gate, and reserved/thenable export rejection.
+(def- test-v030-r4-hardening ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v030_r4"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin (sh/path-join (sh/realpath ".") "build/alien-migrate"))
+         (stats-abs (sh/realpath "examples/math_stats/stats_s.als"))
+         ;; 1. init --target wasm32 canonicalizes cleanly (no fallback-env) & builds; --target python --esm true fails closed without writing; libc names (round/open/malloc/a--b) build
+         (w32-d (sh/path-join d "w32"))
+         (r-w32 (sh/exec-cmd (list cli-bin "init" "--out" w32-d "--name" "demo" "--target" "wasm32") ""))
+         (b-w32 (bld/build-slice-target (sh/path-join w32-d "migrate.sexp") (sh/path-join w32-d "build") adir py nd))
+         (pe-d (sh/path-join d "py_esm_bad"))
+         (r-pe (sh/exec-cmd (list cli-bin "init" "--out" pe-d "--name" "demo" "--target" "python" "--esm" "true") ""))
+         (rd-sc (sh/path-join d "scan_round.json"))
+         (_wrd (sh/write-atomic rd-sc "{\"target\":\"wasm\",\"candidates\":[{\"name\":\"round\",\"grade\":\"A\"}]}\n" nil))
+         (rd-d (sh/path-join d "round_d"))
+         (r-rd (sh/exec-cmd (list cli-bin "init" "--scan" rd-sc "--out" rd-d "--name" "round" "--target" "wasm") ""))
+         (b-rd (bld/build-slice-target (sh/path-join rd-d "migrate.sexp") (sh/path-join rd-d "build") adir py nd))
+         (us-d (sh/path-join d "us_d"))
+         (r-us (sh/exec-cmd (list cli-bin "init" "--out" us-d "--name" "a--b" "--target" "node") ""))
+         (b-us (bld/build-slice-target (sh/path-join us-d "migrate.sexp") (sh/path-join us-d "build") adir py nd))
+         ;; 2. pack rejects single-field param-type drift ((buf bytes)->(buf str), exact same 4 exports), single-field err-exc drift (ValueError->TypeError), and dual-mode Node missing .js
+         (wm-orig-txt (read-file "examples/wasm_math/migrate.sexp"))
+         (wm-orig-sp (sh/path-join d "wm_orig.sexp"))
+         (_wwo (sh/write-atomic wm-orig-sp (s/replace-all wm-orig-txt "../math_stats/stats_s.als" stats-abs) nil))
+         (wm-out (sh/path-join d "wm_fp"))
+         (b-wm (bld/build-slice-target wm-orig-sp wm-out adir py nd))
+         (wm-drift-sp (sh/path-join d "wm_param_drift.sexp"))
+         (_wwd (sh/write-atomic wm-drift-sp (s/replace-all (s/replace-all wm-orig-txt "../math_stats/stats_s.als" stats-abs) "(params (buf bytes))\n      (return i64)\n      (doc \"Sum" "(params (buf str))\n      (return i64)\n      (doc \"Sum") nil))
+         (p-drift (sh/exec-cmd (list cli-bin "pack" "--spec" wm-drift-sp "--out" wm-out "--dist" (sh/path-join d "dist_dr") "--version" "0.3.0" "--node" nd) ""))
+         (nm-orig-txt (read-file "examples/node_math/migrate.sexp"))
+         (nm-orig-sp (sh/path-join d "nm_orig.sexp"))
+         (_wno (sh/write-atomic nm-orig-sp (s/replace-all nm-orig-txt "../math_stats/stats_s.als" stats-abs) nil))
+         (nm-out (sh/path-join d "nm_dual"))
+         (b-nm (bld/build-slice-target nm-orig-sp nm-out adir py nd))
+         (nm-exc-sp (sh/path-join d "nm_exc_drift.sexp"))
+         (_wne (sh/write-atomic nm-exc-sp (s/replace-all (s/replace-all nm-orig-txt "../math_stats/stats_s.als" stats-abs) "(err-exc \"ValueError\")" "(err-exc \"TypeError\")") nil))
+         (p-exc (sh/exec-cmd (list cli-bin "pack" "--spec" nm-exc-sp "--out" nm-out "--dist" (sh/path-join d "dist_ex") "--version" "0.3.0" "--node" nd) ""))
+         (_rmjs (sh/rm-rf (sh/path-join nm-out "node_math.js")))
+         (p-nocjs (sh/exec-cmd (list cli-bin "pack" "--spec" nm-orig-sp "--out" nm-out "--dist" (sh/path-join d "dist_nc") "--version" "0.3.0" "--node" nd) ""))
+         ;; 3. Spec parser rejects reserved wrapper export names and ESM thenable `then` on both node and wasm fail-closed
+         (r-res1 (sp/parse-slice-spec "(migrate-slice (name \"r1\") (target wasm) (mode alien-s) (source \"s.als\") (exports (fn \"BACKEND\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))"))
+         (r-res2 (sp/parse-slice-spec "(migrate-slice (name \"r2\") (target wasm) (mode alien-s) (source \"s.als\") (exports (fn \"memory\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))"))
+         (r-res3 (sp/parse-slice-spec "(migrate-slice (name \"r3\") (target wasm) (mode alien-s) (source \"s.als\") (exports (fn \"then\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))"))
+         (r-res4 (sp/parse-slice-spec "(migrate-slice (name \"r4\") (target node) (mode alien-s) (source \"s.als\") (exports (fn \"then\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))"))
+         (r-res5 (sp/parse-slice-spec "(migrate-slice (name \"r5\") (target node) (mode alien-s) (source \"s.als\") (exports (fn \"FALLBACK_ENV\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))"))
+         ;; 4. R6 hardening: init --name INT/CLASS/VOID build; Node export named `process` builds & ESM-imports & packs; pack catches slash-ambiguity and in-place .als source edits
+         (uc-d (sh/path-join d "uc_int"))
+         (r-uc (sh/exec-cmd (list cli-bin "init" "--out" uc-d "--name" "INT" "--target" "node") ""))
+         (b-uc (bld/build-slice-target (sh/path-join uc-d "migrate.sexp") (sh/path-join uc-d "build") adir py nd))
+         (pr-sp (sh/path-join d "proc_node.sexp"))
+         (pr-out (sh/path-join d "proc_out"))
+         (_wpr (sh/write-atomic pr-sp (cat "(migrate-slice (name \"proc_node\") (target node) (mode alien-s) (source \"" stats-abs "\") (allow-fp-simd t) (exports (fn \"process\" (c-name \"sum_bytes\") (params (buf bytes)) (return i64))))\n") nil))
+         (b-pr (bld/build-slice-target pr-sp pr-out adir py nd))
+         (p-pr (sh/exec-cmd (list cli-bin "pack" "--spec" pr-sp "--out" pr-out "--dist" (sh/path-join d "dist_pr") "--version" "0.3.0" "--node" nd) ""))
+         ;; In-place .als edit caught by source_sha256 AND ts-sig/doc slash ambiguity caught by length-prefixed fingerprint
+         (ed-d (sh/path-join d "src_edit"))
+         (_med (sh/mkdir-p ed-d))
+         (ed-als (sh/path-join ed-d "k.als"))
+         (_wed1 (sh/write-atomic ed-als "(def am_k_inc ((x i64)) -> i64 (return (+ x 1)))\n" nil))
+         (ed-sp (sh/path-join ed-d "migrate.sexp"))
+         (_wesp (sh/write-atomic ed-sp "(migrate-slice (name \"src_ed\") (target node) (mode alien-s) (source \"k.als\") (exports (fn \"inc\" (c-name \"am_k_inc\") (params (x i64)) (return i64) (ts-sig \"(x: number): number\") (doc \"a/b\"))))\n" nil))
+         (ed-out (sh/path-join ed-d "build"))
+         (b-ed (bld/build-slice-target ed-sp ed-out adir py nd))
+         (sl-sp (sh/path-join ed-d "slash_ambig.sexp"))
+         (_wsl (sh/write-atomic sl-sp "(migrate-slice (name \"src_ed\") (target node) (mode alien-s) (source \"k.als\") (exports (fn \"inc\" (c-name \"am_k_inc\") (params (x i64)) (return i64) (ts-sig \"(x: number): number/a\") (doc \"b\"))))\n" nil))
+         (p-sl (sh/exec-cmd (list cli-bin "pack" "--spec" sl-sp "--out" ed-out "--dist" (sh/path-join ed-d "dist_sl") "--version" "0.3.0" "--node" nd) ""))
+         (_wed2 (sh/write-atomic ed-als "(def am_k_inc ((x i64)) -> i64 (return (+ x 100)))\n" nil))
+         (p-ed (sh/exec-cmd (list cli-bin "pack" "--spec" ed-sp "--out" ed-out "--dist" (sh/path-join ed-d "dist_ed") "--version" "0.3.0" "--node" nd) ""))
+         ;; 5. R7 hardening: als-extra resolved from --out builds AND packs; FIFO at source fails pack without hanging
+         (oa-d (sh/path-join d "out_aex"))
+         (oa-out (sh/path-join oa-d "build"))
+         (_moa (sh/mkdir-p oa-out))
+         (_woas (sh/write-atomic (sh/path-join oa-d "k.als") "(def am_k_base ((x i64)) -> i64 (return (+ x 1)))\n" nil))
+         (_woae (sh/write-atomic (sh/path-join oa-out "extra.als") "(def am_k_ext ((x i64)) -> i64 (return (+ x 2)))\n" nil))
+         (oa-sp (sh/path-join oa-d "migrate.sexp"))
+         (_woam (sh/write-atomic oa-sp "(migrate-slice (name \"out_aex\") (target node) (mode alien-s) (source \"k.als\") (als-extra \"extra.als\") (exports (fn \"base\" (c-name \"am_k_base\") (params (x i64)) (return i64))))\n" nil))
+         (b-oa (bld/build-slice-target oa-sp oa-out adir py nd))
+         (p-oa (sh/exec-cmd (list cli-bin "pack" "--spec" oa-sp "--out" oa-out "--dist" (sh/path-join d "dist_oa") "--version" "0.3.0" "--node" nd) ""))
+         (ff-src (sh/path-join oa-d "k_fifo.als"))
+         (_mkf (sh/exec-cmd (list "mkfifo" ff-src) ""))
+         (ff-sp (sh/path-join oa-d "fifo.sexp"))
+         (_wff (sh/write-atomic ff-sp "(migrate-slice (name \"out_aex\") (target node) (mode alien-s) (source \"k_fifo.als\") (als-extra \"extra.als\") (exports (fn \"base\" (c-name \"am_k_base\") (params (x i64)) (return i64))))\n" nil))
+         (_wrcf (sh/write-atomic (sh/path-join oa-out "build_receipt.json") (s/replace-all (read-file (sh/path-join oa-out "build_receipt.json")) "5:k.als;" "10:k_fifo.als;") nil))
+         (p-ff (sh/exec-cmd (list py "-c" "import subprocess, sys; r = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=5); sys.stderr.write(r.stderr); sys.exit(r.returncode)"
+                                  cli-bin "pack" "--spec" ff-sp "--out" oa-out "--dist" (sh/path-join d "dist_ff") "--version" "0.3.0" "--node" nd) ""))
+         (no-snap-leak (and (not (sh/exists-p (sh/path-join oa-out "_am_src_snap.als")))
+                            (not (sh/exists-p (sh/path-join oa-out "_am_aex_snap.als")))
+                            (not (sh/exists-p (sh/path-join oa-out ".am_snap"))))))
+    (and (chk (and (fx= (at r-w32 0) 0) (at b-w32 0)
+                   (not (fx= (at r-pe 0) 0)) (not (sh/exists-p (sh/path-join pe-d "migrate.sexp")))
+                   (fx= (at r-rd 0) 0) (at b-rd 0) (fx= (at r-us 0) 0) (at b-us 0)
+                   (fx= (at r-uc 0) 0) (at b-uc 0))
+              "init R4: wasm32 canonicalizes & builds, python+--esm fails without writing, round/a--b/INT build cleanly")
+         (chk (and (at b-wm 0) (not (fx= (at p-drift 0) 0)) (s/contains (at p-drift 2) "ABI fingerprint")
+                   (at b-nm 0) (not (fx= (at p-exc 0) 0)) (s/contains (at p-exc 2) "ABI fingerprint")
+                   (not (fx= (at p-nocjs 0) 0))
+                   (at b-ed 0) (not (fx= (at p-sl 0) 0)) (s/contains (at p-sl 2) "ABI fingerprint")
+                   (not (fx= (at p-ed 0) 0)) (s/contains (at p-ed 2) "kernel source bytes changed")
+                   (at b-oa 0) (fx= (at p-oa 0) 0) no-snap-leak
+                   (not (fx= (at p-ff 0) 0)) (s/contains (at p-ff 2) "not a regular file"))
+              "pack R4: ABI fingerprint + source_sha256 catch drift, --out als-extra packs, no snap leak, FIFO bounded fail")
+         (chk (and (not (at r-res1 0)) (not (at r-res2 0)) (not (at r-res3 0))
+                   (not (at r-res4 0)) (not (at r-res5 0))
+                   (at b-pr 0) (fx= (at p-pr 0) 0))
+              "spec R4: node/wasm reject reserved/thenable exports (BACKEND, memory, then, FALLBACK_ENV) while Node `process` aliases cleanly"))))
+
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
@@ -1205,8 +1643,14 @@
          (ok14 (test-shared-html-pilots adir py nd tmp))
          (ok15 (test-r2-hardening adir py nd tmp))
          (ok16 (test-node-r3-hardening adir py nd tmp))
+         (ok17 (test-v030-tracks adir py nd tmp))
+         (ok18 (test-v030-r2-wasm adir py nd tmp))
+         (ok19 (test-v030-r2-cli-and-toml adir py nd tmp))
+         (ok20 (test-v030-r3-wasm adir py nd tmp))
+         (ok21 (test-v030-r3-cli-pack-toml adir py nd tmp))
+         (ok22 (test-v030-r4-hardening adir py nd tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 

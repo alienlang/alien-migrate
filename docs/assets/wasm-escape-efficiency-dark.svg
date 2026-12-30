@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 338" width="390" height="338" role="img" aria-label="examples/wasm_escape (Wasm32)">
+  <title>examples/wasm_escape (Wasm32)</title>
+  <desc>examples/wasm_escape (Wasm32) - 8.0 KiB standalone .wasm (shared html_escape.als)</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="334.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#f0f6fc">examples/wasm_escape (Wasm32)</text>
+  <text x="16.0" y="48.0" font-size="13.0" fill="#94a3b8">8.0 KiB standalone .wasm (shared html_escape.als)</text>
+  <text x="16.0" y="65.0" font-size="13.0" fill="#94a3b8">64KiB UTF-8 buffers vs V8 JS (tick = 1.0x)</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Speedup vs V8 JS (linear-mem copy included)</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="700" fill="#f0f6fc">len clean 64KiB</text>
+  <text x="296.0" y="110.0" text-anchor="end" font-size="12.0" fill="#94a3b8">13.9 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">5.46x</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="117.0" width="297.1" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="68.5" y="115.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="69.5" y="115.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="146.0" font-size="14.0" font-weight="700" fill="#f0f6fc">len HTML 64KiB</text>
+  <text x="296.0" y="146.0" text-anchor="end" font-size="12.0" fill="#94a3b8">13.5 us</text>
+  <text x="370.0" y="146.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#38bdf8">5.57x</text>
+  <rect x="16.0" y="153.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="153.0" width="303.2" height="11.0" rx="4" fill="#38bdf8"/>
+  <rect x="68.5" y="151.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="69.5" y="151.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="182.0" font-size="14.0" font-weight="600" fill="#94a3b8">write HTML 64KiB</text>
+  <text x="296.0" y="182.0" text-anchor="end" font-size="12.0" fill="#94a3b8">234.0 us</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#f0f6fc">0.43x</text>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="189.0" width="23.5" height="11.0" rx="4" fill="#f87171"/>
+  <rect x="68.5" y="187.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="69.5" y="187.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="222.0" font-size="12.0" fill="#94a3b8">Pure-Alien linker patches .rodata &amp; reloc.CODE</text>
+  <text x="16.0" y="238.5" font-size="12.0" fill="#94a3b8">Honest cliff: write copies 64KiB in + 78KiB out</text>
+  <text x="16.0" y="255.0" font-size="12.0" fill="#94a3b8">Verified via alien-ir-verify --wasm-kind linked</text>
+  <rect x="16.0" y="275.5" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="295.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">5.46x clean scan | 5.57x HTML scan</text>
+  <text x="193.0" y="313.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">8,142 B standalone .wasm | 0 imports | 0 C</text>
+</svg>

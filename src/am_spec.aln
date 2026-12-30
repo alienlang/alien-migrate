@@ -8,9 +8,9 @@
     SliceSpec make-SliceSpec slicespec-name slicespec-target slicespec-mode slicespec-source
     slicespec-host-module slicespec-fallback-module slicespec-fallback-env
     slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-als-extra
-    slicespec-exports
-    valid-c-ident-p valid-env-ident-p valid-dotted-mod-p valid-target-p supported-target-p
-    valid-param-type-p valid-ret-type-p parse-slice-spec)
+    slicespec-esm slicespec-exports
+    valid-c-ident-p valid-target-ident-p valid-env-ident-p valid-dotted-mod-p valid-target-p supported-target-p
+    canon-target valid-param-type-p valid-ret-type-p spec-abi-fingerprint parse-slice-spec)
   (import str :as s)
 
   ;; One exported function parameter mapping a host-language argument to an Alien C-ABI parameter.
@@ -43,6 +43,7 @@
     (opt str)
     (verify-ir bool)
     (als-extra str)
+    (esm bool)
     (exports (list FnSpec)))
 
   ;; True when byte b is an ASCII letter [A-Za-z] or underscore '_'.
@@ -85,7 +86,18 @@
         (equal s0 "typedef") (equal s0 "union") (equal s0 "unsigned") (equal s0 "void")
         (equal s0 "volatile") (equal s0 "inline") (equal s0 "bool")))
 
-  ;; True when s0 is a valid non-keyword ASCII C/host identifier without leading underscore.
+  ;; True when s0 is a JS reserved word that cannot be used as an unescaped identifier.
+  (def- js-kw-p ((s0 str)) -> bool
+    (or (equal s0 "function") (equal s0 "var") (equal s0 "let") (equal s0 "new")
+        (equal s0 "this") (equal s0 "typeof") (equal s0 "instanceof") (equal s0 "delete")
+        (equal s0 "export") (equal s0 "extends") (equal s0 "super") (equal s0 "throw")
+        (equal s0 "catch") (equal s0 "debugger") (equal s0 "package") (equal s0 "private")
+        (equal s0 "protected") (equal s0 "public") (equal s0 "implements") (equal s0 "interface")
+        (equal s0 "arguments") (equal s0 "eval") (equal s0 "null") (equal s0 "true")
+        (equal s0 "false")))
+
+  ;; True when s0 is a valid non-keyword ASCII C/Alien identifier without leading underscore.
+  ;; Target-specific JS keywords are checked separately for Node/Wasm manifests.
   (def valid-c-ident-p ((s0 str)) -> bool
     (let ((n (len s0)))
       (and (fx> n 0)
@@ -94,6 +106,48 @@
            (ident-cont-loop s0 1 n)
            (not (py-kw-p s0))
            (not (c-kw-p s0)))))
+
+  ;; True when s0 is valid for the selected host target (rejects JS reserved words on node/wasm).
+  (def valid-target-ident-p ((s0 str) (tgt str)) -> bool
+    (and (valid-c-ident-p s0)
+         (if (or (equal tgt "node") (equal tgt "wasm"))
+           (not (js-kw-p s0))
+           t)))
+
+  (def- check-params-target-idents ((ps (list ParamSpec)) (tgt str)) -> str
+    (if (null ps)
+      ""
+      (let ((pn (paramspec-name (car ps))))
+        (if (valid-target-ident-p pn tgt)
+          (check-params-target-idents (cdr ps) tgt)
+          (cat "invalid " tgt " parameter identifier: " pn)))))
+
+  ;; True when s0 collides with Node CJS/ESM wrapper reserved exports (`then` breaks dynamic import thenable resolution).
+  (def- node-reserved-export-p ((s0 str)) -> bool
+    (or (equal s0 "then") (equal s0 "BACKEND") (equal s0 "ALIEN_SLICE")
+        (equal s0 "FALLBACK_ENV") (equal s0 "_impl") (equal s0 "_nativePath")
+        (equal s0 "default")))
+
+  ;; True when s0 collides with Wasm wrapper reserved export names.
+  (def- wasm-reserved-export-p ((s0 str)) -> bool
+    (or (equal s0 "then") (equal s0 "BACKEND") (equal s0 "ALIEN_SLICE")
+        (equal s0 "memory") (equal s0 "instantiate") (equal s0 "instantiateSync")
+        (equal s0 "_instance") (equal s0 "_wasmPath") (equal s0 "default")))
+
+  (def- check-exports-target-idents ((fs (list FnSpec)) (tgt str)) -> str
+    (if (null fs)
+      ""
+      (let* ((f (car fs))
+             (hn (fnspec-host-name f))
+             (pe (check-params-target-idents (fnspec-params f) tgt)))
+        (cond
+          ((not (valid-target-ident-p hn tgt)) (cat "invalid " tgt " export identifier: " hn))
+          ((and (equal tgt "node") (node-reserved-export-p hn))
+           (cat "node export name collides with reserved wrapper/ESM export: " hn))
+          ((and (equal tgt "wasm") (wasm-reserved-export-p hn))
+           (cat "wasm export name collides with reserved wrapper export: " hn))
+          ((fx> (len pe) 0) pe)
+          (t (check-exports-target-idents (cdr fs) tgt))))))
 
   ;; True when s0 is a valid POSIX/Python environment variable name [A-Za-z_][A-Za-z0-9_]*.
   (def valid-env-ident-p ((s0 str)) -> bool
@@ -152,21 +206,58 @@
     (or (equal s0 "python") (equal s0 "py")
         (equal s0 "node") (equal s0 "js") (equal s0 "javascript")
         (equal s0 "ts") (equal s0 "typescript")
+        (equal s0 "wasm") (equal s0 "wasm32")
         (equal s0 "go") (equal s0 "rust") (equal s0 "cpp")
         (equal s0 "swift") (equal s0 "kotlin")))
 
-  ;; True when s0 has an implemented end-to-end bridge/scan/verify backend today (python and node).
+  ;; True when s0 has an implemented end-to-end bridge/scan/verify backend today (python, node, wasm).
   (def supported-target-p ((s0 str)) -> bool
     (or (equal s0 "python") (equal s0 "py")
         (equal s0 "node") (equal s0 "js") (equal s0 "javascript")
-        (equal s0 "ts") (equal s0 "typescript")))
+        (equal s0 "ts") (equal s0 "typescript")
+        (equal s0 "wasm") (equal s0 "wasm32")))
 
-  ;; Canonicalizes short target aliases ("py" -> "python", "js"/"ts"/... -> "node").
-  (def- canon-target ((s0 str)) -> str
+  ;; Canonicalizes short target aliases ("py" -> "python", "js"/"ts"/... -> "node", "wasm32" -> "wasm").
+  (def canon-target ((s0 str)) -> str
     (cond
       ((equal s0 "py") "python")
       ((or (equal s0 "js") (equal s0 "javascript") (equal s0 "ts") (equal s0 "typescript")) "node")
+      ((equal s0 "wasm32") "wasm")
       (t s0)))
+
+  ;; Unambiguous length-prefixed encoding helper so distinct field strings can never collide.
+  (def- fp-seg ((x str)) -> str
+    (cat (str (len x)) ":" x ";"))
+
+  ;; Deterministic injective ABI fingerprint binding a build receipt to every manifest contract field (checked by `pack`).
+  (def- fp-params-loop ((ps (list ParamSpec)) (acc (list str))) -> str
+    (if (null ps)
+      (cat (str (len acc)) "[" (s/join-nonempty (reverse acc) "") "]")
+      (let ((p (car ps)))
+        (fp-params-loop (cdr ps) (cons (cat (fp-seg (paramspec-name p)) (fp-seg (paramspec-ty p))) acc)))))
+
+  (def- fp-exports-loop ((fs (list FnSpec)) (acc (list str))) -> str
+    (if (null fs)
+      (cat (str (len acc)) "[" (s/join-nonempty (reverse acc) "") "]")
+      (let ((f (car fs)))
+        (fp-exports-loop (cdr fs)
+          (cons (cat (fp-seg (fnspec-host-name f)) (fp-seg (fnspec-c-name f))
+                     (fp-seg (fnspec-custom-als f)) (fp-seg (fnspec-err-exc f))
+                     (fp-seg (if (fnspec-gil-release f) "nogil" "gil"))
+                     (fp-seg (fnspec-py-sig f)) (fp-seg (fnspec-doc f))
+                     (fp-seg (fnspec-ret f)) (fp-params-loop (fnspec-params f) nil))
+                acc)))))
+
+  (def spec-abi-fingerprint ((spec SliceSpec)) -> str
+    (cat "v3|"
+         (fp-seg (slicespec-target spec)) (fp-seg (slicespec-mode spec))
+         (fp-seg (slicespec-name spec)) (fp-seg (slicespec-source spec))
+         (fp-seg (slicespec-host-module spec)) (fp-seg (if (slicespec-esm spec) "esm" "dual"))
+         (fp-seg (slicespec-fallback-module spec)) (fp-seg (slicespec-fallback-env spec))
+         (fp-seg (if (slicespec-allow-fp-simd spec) "simd" "nosimd"))
+         (fp-seg (slicespec-opt spec)) (fp-seg (if (slicespec-verify-ir spec) "vir" "novir"))
+         (fp-seg (slicespec-als-extra spec))
+         (fp-exports-loop (slicespec-exports spec) nil)))
 
   ;; True when s0 is a supported parameter type name in migrate.sexp.
   (def valid-param-type-p ((s0 str)) -> bool
@@ -337,7 +428,7 @@
   ;; Parses top-level clauses of `(migrate-slice ...)` fail-closed on duplicates and bad identifiers.
   (def- parse-slice-clauses ((cs any) (seen (map str bool)) (nm str) (tgt str) (mode str) (src str)
                              (hmod str) (fbm str) (fbe str) (fpsimd bool) (opt str) (vir bool)
-                             (cex str) (exps (list FnSpec))) -> (vec any)
+                             (cex str) (esm bool) (exps (list FnSpec))) -> (vec any)
     (cond
       ((null cs)
        (let ((eff-tgt (canon-target tgt))
@@ -346,19 +437,29 @@
            ((not (valid-c-ident-p nm)) (vec nil nil (cat "invalid slice name: " nm)))
            ((not (valid-target-p eff-tgt)) (vec nil nil (cat "unknown target language: " tgt)))
            ((not (supported-target-p eff-tgt))
-            (vec nil nil (cat "target '" eff-tgt "' is planned; implemented targets are python and node")))
+            (vec nil nil (cat "target '" eff-tgt "' is planned; implemented targets are python, node, and wasm")))
            ((not (or (equal mode "alien-s") (equal mode "alien-lib")))
             (vec nil nil (cat "mode must be alien-s or alien-lib, got: " mode)))
+           ((and (equal eff-tgt "wasm") (not (equal mode "alien-s")))
+            (vec nil nil "target wasm requires (mode alien-s) for zero-C freestanding wasm32-none compilation"))
+           ((and esm (not (or (equal eff-tgt "node") (equal eff-tgt "wasm"))))
+            (vec nil nil "(esm t) is only supported for target node or wasm"))
            ((fx= (len src) 0) (vec nil nil "missing required (source \"...\") clause"))
-           ((not (valid-c-ident-p eff-hmod)) (vec nil nil (cat "invalid host-module: " eff-hmod)))
-           ((not (if (equal eff-tgt "node") (valid-node-mod-p fbm) (valid-dotted-mod-p fbm)))
+           ((not (valid-target-ident-p nm eff-tgt)) (vec nil nil (cat "invalid " eff-tgt " slice name: " nm)))
+           ((not (valid-target-ident-p eff-hmod eff-tgt)) (vec nil nil (cat "invalid host-module: " eff-hmod)))
+           ((not (if (or (equal eff-tgt "node") (equal eff-tgt "wasm")) (valid-node-mod-p fbm) (valid-dotted-mod-p fbm)))
             (vec nil nil (cat "invalid fallback-module: " fbm)))
-           ((not (valid-env-ident-p fbe)) (vec nil nil (cat "invalid fallback-env: " fbe)))
+           ((and (equal eff-tgt "wasm") (get seen "fallback-env"))
+            (vec nil nil "--target wasm does not support fallback-env"))
+           ((and (not (equal eff-tgt "wasm")) (not (valid-env-ident-p fbe)))
+            (vec nil nil (cat "invalid fallback-env: " fbe)))
            ((not (valid-opt-p opt)) (vec nil nil (cat "invalid opt level: " opt)))
            ((null exps) (vec nil nil "exports must contain at least one (fn ...)"))
+           ((fx> (len (check-exports-target-idents exps eff-tgt)) 0)
+            (vec nil nil (check-exports-target-idents exps eff-tgt)))
            ((and (exports-have-custom-als-p exps) (fx= (len cex) 0))
             (vec nil nil "custom-als export requires (als-extra \"<file>.als\")"))
-           (t (vec t (make-SliceSpec nm eff-tgt mode src eff-hmod fbm fbe fpsimd opt vir cex exps) "")))))
+           (t (vec t (make-SliceSpec nm eff-tgt mode src eff-hmod fbm (if (equal eff-tgt "wasm") "" fbe) fpsimd opt vir cex esm exps) "")))))
       ((not (pairp cs)) (vec nil nil "malformed migrate-slice body"))
       (t
        (let ((cl (car cs)))
@@ -373,60 +474,67 @@
                  (cond
                    ((eq k 'name)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 (atom->str (car v)) tgt mode src hmod fbm fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 (atom->str (car v)) tgt mode src hmod fbm fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "name expects one argument")))
                    ((eq k 'target)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm (atom->str (car v)) mode src hmod fbm fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm (atom->str (car v)) mode src hmod fbm fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "target expects one argument")))
                    ((eq k 'mode)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt (atom->str (car v)) src hmod fbm fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt (atom->str (car v)) src hmod fbm fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "mode expects one argument")))
                    ((eq k 'source)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode (car v) hmod fbm fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode (car v) hmod fbm fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "source expects one string argument")))
                    ((or (eq k 'host-module) (eq k 'python-module))
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src (atom->str (car v)) fbm fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src (atom->str (car v)) fbm fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "host-module expects one argument")))
                    ((eq k 'fallback-module)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod (car v) fbe fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod (car v) fbe fpsimd opt vir cex esm exps)
                       (vec nil nil "fallback-module expects one string argument")))
                    ((eq k 'fallback-env)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm (car v) fpsimd opt vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm (car v) fpsimd opt vir cex esm exps)
                       (vec nil nil "fallback-env expects one string argument")))
                    ((eq k 'allow-fp-simd)
                     (if (and (pairp v) (null (cdr v)))
                       (let ((br (parse-bool-atom (car v))))
                         (if (at br 0)
-                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe (at br 1) opt vir cex exps)
+                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe (at br 1) opt vir cex esm exps)
                           (vec nil nil "allow-fp-simd expects boolean t/nil")))
                       (vec nil nil "allow-fp-simd expects one argument")))
                    ((eq k 'opt)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd (atom->str (car v)) vir cex exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd (atom->str (car v)) vir cex esm exps)
                       (vec nil nil "opt expects one argument")))
                    ((eq k 'verify-ir)
                     (if (and (pairp v) (null (cdr v)))
                       (let ((br (parse-bool-atom (car v))))
                         (if (at br 0)
-                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt (at br 1) cex exps)
+                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt (at br 1) cex esm exps)
                           (vec nil nil "verify-ir expects boolean t/nil")))
                       (vec nil nil "verify-ir expects one argument")))
+                   ((eq k 'esm)
+                    (if (and (pairp v) (null (cdr v)))
+                      (let ((br (parse-bool-atom (car v))))
+                        (if (at br 0)
+                          (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir cex (at br 1) exps)
+                          (vec nil nil "esm expects boolean t/nil")))
+                      (vec nil nil "esm expects one argument")))
                    ((eq k 'als-extra)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir (car v) exps)
+                      (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir (car v) esm exps)
                       (vec nil nil "als-extra expects one string argument")))
                    ((eq k 'c-extra)
                     (vec nil nil "c-extra is removed under the Zero-C Rule (AGENTS.md#zero-c-rule); use (als-extra \"<file>.als\")"))
                    ((eq k 'exports)
                     (let ((er (parse-exports-loop v (make-map) nil)))
                       (if (at er 0)
-                        (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir cex (at er 1))
+                        (parse-slice-clauses (cdr cs) seen2 nm tgt mode src hmod fbm fbe fpsimd opt vir cex esm (at er 1))
                         er)))
                    (t (vec nil nil (cat "unknown slice clause: " ks))))))))))))
 
@@ -443,5 +551,5 @@
            (let ((form (car (at pr 1))))
              (if (and (pairp form) (eq (car form) 'migrate-slice))
                (parse-slice-clauses (cdr form) (make-map) "" "python" "alien-s" "" "" ""
-                 "ALIEN_MIGRATE_FALLBACK" nil "-O2" t "" nil)
+                 "ALIEN_MIGRATE_FALLBACK" nil "-O2" t "" nil nil)
                (vec nil nil "manifest top-level form must be (migrate-slice ...)")))))))))

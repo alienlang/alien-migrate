@@ -197,24 +197,30 @@
       "with open(out_json, 'w', encoding='utf-8') as fh:\n"
       "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend}, fh)\n"))
 
-  ;; Returns inline Node.js semantic-cliff differential fuzzer script comparing Alien .node addon vs JS ref.
+  ;; Returns inline Node.js semantic-cliff differential fuzzer script comparing Alien .node/.mjs/.wasm vs JS ref.
   (def- fuzz-node-script () -> str
     (cat
       "const fs = require('fs');\n"
       "const path = require('path');\n"
-      "const [alienDir, hostMod, refDir, refMod, mode, descJson, nRandS, fbEnv, outJson] = process.argv.slice(1);\n"
+      "const { pathToFileURL } = require('url');\n"
+      "const [alienDir, hostMod, refDir, refMod, mode, descJson, nRandS, fbEnv, outJson, tgt, isEsmS] = process.argv.slice(1);\n"
+      "const isWasm = tgt === 'wasm';\n"
+      "const isEsm = !isWasm && isEsmS === '1';\n"
       "const nRand = parseInt(nRandS, 10);\n"
       "if (fbEnv) delete process.env[fbEnv];\n"
+      "(async () => {\n"
       "const aDirAbs = path.resolve(alienDir);\n"
-      "const aJs = path.join(aDirAbs, hostMod + '.js');\n"
-      "if (!fs.existsSync(aJs)) { console.error('Alien Node module not found: ' + aJs); process.exit(1); }\n"
-      "const modAln = require(aJs);\n"
-      "if (modAln.BACKEND !== 'alien') { console.error('verify refused non-alien backend: ' + modAln.BACKEND); process.exit(1); }\n"
-      "const np = fs.realpathSync(modAln._nativePath || '');\n"
-      "if (!np.startsWith(fs.realpathSync(aDirAbs) + path.sep) || !np.endsWith('.node')) {\n"
-      "  console.error('verify refused native addon outside --out: ' + np); process.exit(1);\n"
+      "const aJs = path.join(aDirAbs, hostMod + (isWasm ? '.cjs' : (isEsm ? '.mjs' : '.js')));\n"
+      "if (!fs.existsSync(aJs)) { console.error('Alien JS/Wasm module not found: ' + aJs); process.exit(1); }\n"
+      "const modAln = isEsm ? (await import(pathToFileURL(aJs).href)) : require(aJs);\n"
+      "const expBackend = isWasm ? 'alien-wasm' : 'alien';\n"
+      "if (modAln.BACKEND !== expBackend) { console.error('verify refused non-alien backend: ' + modAln.BACKEND); process.exit(1); }\n"
+      "const np = fs.realpathSync((isWasm ? modAln._wasmPath : (modAln._nativePath || (modAln.default && modAln.default._nativePath))) || '');\n"
+      "const expExt = isWasm ? '.wasm' : '.node';\n"
+      "if (!np.startsWith(fs.realpathSync(aDirAbs) + path.sep) || !np.endsWith(expExt)) {\n"
+      "  console.error('verify refused binary outside --out: ' + np); process.exit(1);\n"
       "}\n"
-      "const refPath = refDir ? path.resolve(refDir, (refMod.endsWith('.js') || refMod.endsWith('.cjs') || refMod.endsWith('.node')) ? refMod : refMod + '.js') : refMod;\n"
+      "const refPath = refDir ? path.resolve(refDir, (refMod.endsWith('.js') || refMod.endsWith('.cjs') || refMod.endsWith('.mjs') || refMod.endsWith('.node')) ? refMod : refMod + '.js') : refMod;\n"
       "let refResolved = refPath;\n"
       "try { refResolved = require.resolve(refPath); } catch {}\n"
       "if (fs.existsSync(refResolved)) {\n"
@@ -223,8 +229,12 @@
       "    console.error('verify refused self-comparison on identical file: ' + refReal); process.exit(1);\n"
       "  }\n"
       "}\n"
-      "const modRef = require(refPath);\n"
-      "if (modRef === modAln || modRef === modAln._impl) {\n"
+      "let modRef;\n"
+      "try { modRef = require(refPath); } catch (e) {\n"
+      "  if (e && (e.code === 'ERR_REQUIRE_ESM' || refPath.endsWith('.mjs'))) modRef = await import(pathToFileURL(refPath).href);\n"
+      "  else throw e;\n"
+      "}\n"
+      "if (modRef === modAln || modRef === modAln._impl || (modAln.default && modRef === modAln.default)) {\n"
       "  console.error('verify refused self-comparison on identical module object'); process.exit(1);\n"
       "}\n"
       "const fns = JSON.parse(descJson);\n"
@@ -322,23 +332,25 @@
       "    if (mismatches.length < 10) mismatches.push({ fn: fd.name, ea: null, er: '0 cases compared (all domain_rejected)', oa: '', or: '' });\n"
       "  }\n"
       "}\n"
-      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND }), 'utf8');\n"))
+      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND }), 'utf8');\n"
+      "})().catch((err) => { console.error(String(err && err.stack || err)); process.exit(1); });\n"))
 
-  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python or node).
+  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python, node, or wasm).
   (def run-diff-fuzz ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
                       (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((bin (bld/resolve-host-bin host-bin))
            (desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
            (tgt (sp/slicespec-target spec))
+           (is-esm (if (and (equal tgt "node") (sp/slicespec-esm spec)) "1" "0"))
            (host-mod (sp/slicespec-host-module spec))
            (mode (sp/slicespec-mode spec))
            (fb-env (sp/slicespec-fallback-env spec))
            (tmp (sh/mktemp-dir "am-verify-"))
            (out-j (sh/path-join tmp "verify.json"))
-           (r (if (equal tgt "node")
+           (r (if (or (equal tgt "node") (equal tgt "wasm"))
                 (sh/exec-cmd
                   (list bin "-e" (fuzz-node-script)
-                        alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
+                        alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j tgt is-esm)
                   "")
                 (sh/exec-cmd
                   (list bin "-c" (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3))
@@ -354,9 +366,10 @@
             (let* ((m (cdr dec))
                    (mm (j/jget-int m "mismatches" 1))
                    (tot (j/jget-int m "total" 0))
-                   (bk (j/jget-str m "backend" "")))
+                   (bk (j/jget-str m "backend" ""))
+                   (exp-bk (if (equal tgt "wasm") "alien-wasm" "alien")))
               (cond
-                ((not (equal bk "alien"))
+                ((not (equal bk exp-bk))
                  (vec nil (cat "verification refused non-alien backend: " bk) m))
                 ((fx<= tot 0)
                  (vec nil "differential verification executed 0 test cases" m))

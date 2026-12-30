@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 602" width="390" height="602" role="img" aria-label="Speedups Across All 9 Targets">
+  <title>Speedups Across All 9 Targets</title>
+  <desc>Speedups Across All 9 Targets - Live A/B medians (log10 scale, tick = 1.0x)</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="598.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#1f2328">Speedups Across All 9 Targets</text>
+  <text x="16.0" y="48.0" font-size="13.0" fill="#57606a">Live A/B medians (log10 scale, tick = 1.0x)</text>
+  <text x="16.0" y="65.0" font-size="13.0" fill="#57606a">Py examples vs loops; pilots/Node/Wasm vs OSS/V8</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#57606a">Python abi3 &amp; hosted .aln</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="700" fill="#1f2328">math_stats count_byte</text>
+  <text x="296.0" y="110.0" text-anchor="end" font-size="12.0" fill="#57606a">2.4x vs C</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0f766e">275.3x</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="117.0" width="346.2" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="68.5" y="115.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="115.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="146.0" font-size="14.0" font-weight="700" fill="#1f2328">math_stats sum_bytes</text>
+  <text x="296.0" y="146.0" text-anchor="end" font-size="12.0" fill="#57606a">61x vs sum()</text>
+  <text x="370.0" y="146.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0f766e">251.0x</text>
+  <rect x="16.0" y="153.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="153.0" width="341.4" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="68.5" y="151.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="151.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="182.0" font-size="14.0" font-weight="700" fill="#1f2328">text_codec FNV hash</text>
+  <text x="296.0" y="182.0" text-anchor="end" font-size="12.0" fill="#57606a">hosted .aln</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#14b8a6">16.17x</text>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="189.0" width="199.0" height="11.0" rx="4" fill="#14b8a6"/>
+  <rect x="68.5" y="187.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="187.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="218.0" font-size="14.0" font-weight="700" fill="#1f2328">tomli Slice 2 (data)</text>
+  <text x="296.0" y="218.0" text-anchor="end" font-size="12.0" fill="#57606a">100% suite</text>
+  <text x="370.0" y="218.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#14b8a6">10.51x</text>
+  <rect x="16.0" y="225.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="225.0" width="176.6" height="11.0" rx="4" fill="#14b8a6"/>
+  <rect x="68.5" y="223.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="223.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="254.0" font-size="14.0" font-weight="700" fill="#1f2328">markupsafe clean/html</text>
+  <text x="296.0" y="254.0" text-anchor="end" font-size="12.0" fill="#57606a">vs _native</text>
+  <text x="370.0" y="254.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0284c7">3.41x</text>
+  <rect x="16.0" y="261.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="261.0" width="118.2" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="68.5" y="259.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="259.0" width="2.0" height="15.0" fill="#57606a"/>
+  <line x1="16.0" y1="280.0" x2="370.0" y2="280.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="16.0" y="297.0" font-size="13.0" font-style="italic" fill="#57606a">Node-API v8 &amp; Wasm32 SIMD128</text>
+  <text x="16.0" y="319.0" font-size="14.0" font-weight="700" fill="#1f2328">node_math count_byte</text>
+  <text x="296.0" y="319.0" text-anchor="end" font-size="12.0" fill="#57606a">vs V8 JIT</text>
+  <text x="370.0" y="319.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0284c7">19.96x</text>
+  <rect x="16.0" y="326.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="326.0" width="209.9" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="68.5" y="324.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="324.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="355.0" font-size="14.0" font-weight="700" fill="#1f2328">wasm_math count_byte</text>
+  <text x="296.0" y="355.0" text-anchor="end" font-size="12.0" fill="#57606a">2.1KiB wasm</text>
+  <text x="370.0" y="355.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#4f46e5">8.03x</text>
+  <rect x="16.0" y="362.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="362.0" width="162.7" height="11.0" rx="4" fill="#4f46e5"/>
+  <rect x="68.5" y="360.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="360.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="391.0" font-size="14.0" font-weight="700" fill="#1f2328">wasm_escape 64KiB len</text>
+  <text x="296.0" y="391.0" text-anchor="end" font-size="12.0" fill="#57606a">8.0KiB wasm</text>
+  <text x="370.0" y="391.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#4f46e5">5.57x</text>
+  <rect x="16.0" y="398.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="398.0" width="143.7" height="11.0" rx="4" fill="#4f46e5"/>
+  <rect x="68.5" y="396.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="396.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="427.0" font-size="14.0" font-weight="700" fill="#1f2328">escape-html 64KiB</text>
+  <text x="296.0" y="427.0" text-anchor="end" font-size="12.0" fill="#57606a">vs V8 JIT</text>
+  <text x="370.0" y="427.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#16a34a">2.29x</text>
+  <rect x="16.0" y="434.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="434.0" width="97.6" height="11.0" rx="4" fill="#16a34a"/>
+  <rect x="68.5" y="432.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="432.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="463.0" font-size="14.0" font-weight="700" fill="#1f2328">toml_node vs smol</text>
+  <text x="296.0" y="463.0" text-anchor="end" font-size="12.0" fill="#57606a">711 parity*</text>
+  <text x="370.0" y="463.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#16a34a">1.90x</text>
+  <rect x="16.0" y="470.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="470.0" width="87.7" height="11.0" rx="4" fill="#16a34a"/>
+  <rect x="68.5" y="468.0" width="4.0" height="15.0" fill="#f6f8fa"/>
+  <rect x="69.5" y="468.0" width="2.0" height="15.0" fill="#57606a"/>
+  <text x="16.0" y="503.0" font-size="12.0" fill="#57606a">Shared kernels: tomli_tape, html_escape, stats_s</text>
+  <text x="16.0" y="519.5" font-size="12.0" fill="#57606a">*toml_node: 206/213 valid native + 498/498 invalid</text>
+  <rect x="16.0" y="540.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="559.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">Up to 275x vs Python, 20x vs V8, 8.0x in Wasm</text>
+  <text x="193.0" y="577.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">Beats CPython C bytes.count (2.40x) | 0 C</text>
+</svg>

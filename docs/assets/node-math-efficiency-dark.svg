@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 374" width="390" height="374" role="img" aria-label="examples/node_math (Node-API v8)">
+  <title>examples/node_math (Node-API v8)</title>
+  <desc>examples/node_math (Node-API v8) - Shared v128 stats_s.als vs V8 TurboFan</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="370.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#f0f6fc">examples/node_math (Node-API v8)</text>
+  <text x="16.0" y="48.0" font-size="13.0" fill="#94a3b8">Shared v128 stats_s.als vs V8 TurboFan</text>
+  <text x="16.0" y="65.0" font-size="13.0" fill="#94a3b8">Zero-copy Buffer &amp; Float64Array (higher = faster)</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Speedup vs V8 JIT (tick = 1.0x)</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="700" fill="#f0f6fc">count_byte (64KiB)</text>
+  <text x="296.0" y="110.0" text-anchor="end" font-size="12.0" fill="#94a3b8">2.5 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">19.96x</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="117.0" width="321.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="30.1" y="115.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="31.1" y="115.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="146.0" font-size="14.0" font-weight="700" fill="#f0f6fc">sum_bytes (64KiB)</text>
+  <text x="296.0" y="146.0" text-anchor="end" font-size="12.0" fill="#94a3b8">3.5 us</text>
+  <text x="370.0" y="146.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">13.06x</text>
+  <rect x="16.0" y="153.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="153.0" width="210.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="30.1" y="151.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="31.1" y="151.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="182.0" font-size="14.0" font-weight="700" fill="#f0f6fc">dot_f64 (8K f64)</text>
+  <text x="296.0" y="182.0" text-anchor="end" font-size="12.0" fill="#94a3b8">5.8 us</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#38bdf8">1.00x</text>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="189.0" width="16.0" height="11.0" rx="4" fill="#38bdf8"/>
+  <rect x="30.1" y="187.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="31.1" y="187.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="218.0" font-size="14.0" font-weight="600" fill="#94a3b8">saxpy (8K f64)</text>
+  <text x="296.0" y="218.0" text-anchor="end" font-size="12.0" fill="#94a3b8">6.1 us</text>
+  <text x="370.0" y="218.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#f0f6fc">0.97x</text>
+  <rect x="16.0" y="225.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="225.0" width="15.6" height="11.0" rx="4" fill="#f59e0b"/>
+  <rect x="30.1" y="223.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="31.1" y="223.0" width="2.0" height="15.0" fill="#94a3b8"/>
+  <text x="16.0" y="258.0" font-size="12.0" fill="#94a3b8">64KiB byte loops beat V8 TurboFan by 13.1x-20.0x</text>
+  <text x="16.0" y="274.5" font-size="12.0" fill="#94a3b8">8K f64 loops tie V8 TurboFan (5.8 us); 19.7 KiB .node</text>
+  <text x="16.0" y="291.0" font-size="12.0" fill="#94a3b8">Dual CJS + ESM (.mjs) wrapper | --verify-ir | 0 C</text>
+  <rect x="16.0" y="311.5" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="331.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">19.96x count_byte | 13.06x sum_bytes</text>
+  <text x="193.0" y="349.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">Zero-copy TypedArray N-API v8 | 0 node-gyp</text>
+</svg>

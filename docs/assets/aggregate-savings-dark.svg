@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 510" width="390" height="510" role="img" aria-label="Alien Zero-C Aggregate Savings">
+  <title>Alien Zero-C Aggregate Savings</title>
+  <desc>Alien Zero-C Aggregate Savings - 9 targets, 27 live A/B workloads (0 C, 0 cc)</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="506.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#f0f6fc">Alien Zero-C Aggregate Savings</text>
+  <text x="16.0" y="48.0" font-size="13.0" fill="#94a3b8">9 targets, 27 live A/B workloads (0 C, 0 cc)</text>
+  <text x="16.0" y="65.0" font-size="13.0" fill="#94a3b8">Wall-time reduction % (higher is better)</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Wall-time saved vs host baselines</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Combined (9 targets)</text>
+  <text x="296.0" y="110.0" text-anchor="end" font-size="12.0" fill="#94a3b8">6.54x agg</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">-84.7%</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="117.0" width="299.9" height="11.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="146.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Python abi3 (4)</text>
+  <text x="296.0" y="146.0" text-anchor="end" font-size="12.0" fill="#94a3b8">10.66x agg</text>
+  <text x="370.0" y="146.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#5eead4">-90.6%</text>
+  <rect x="16.0" y="153.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="153.0" width="320.8" height="11.0" rx="4" fill="#5eead4"/>
+  <text x="16.0" y="182.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Node-API v8 (3)</text>
+  <text x="296.0" y="182.0" text-anchor="end" font-size="12.0" fill="#94a3b8">1.85x agg</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#38bdf8">-45.8%</text>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="189.0" width="162.2" height="11.0" rx="4" fill="#38bdf8"/>
+  <text x="16.0" y="218.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Wasm32 SIMD128 (2)</text>
+  <text x="296.0" y="218.0" text-anchor="end" font-size="12.0" fill="#94a3b8">1.22x agg</text>
+  <text x="370.0" y="218.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#818cf8">-18.3%</text>
+  <rect x="16.0" y="225.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="225.0" width="64.7" height="11.0" rx="4" fill="#818cf8"/>
+  <line x1="16.0" y1="244.0" x2="370.0" y2="244.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="16.0" y="261.0" font-size="13.0" font-style="italic" fill="#94a3b8">Overhead saved (calls &amp; JS/Py heap)</text>
+  <text x="16.0" y="283.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Py function calls</text>
+  <text x="296.0" y="283.0" text-anchor="end" font-size="12.0" fill="#94a3b8">73,593-&gt;433</text>
+  <text x="370.0" y="283.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#4ade80">-99.4%</text>
+  <rect x="16.0" y="290.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="290.0" width="351.9" height="11.0" rx="4" fill="#4ade80"/>
+  <text x="16.0" y="319.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Py peak heap</text>
+  <text x="296.0" y="319.0" text-anchor="end" font-size="12.0" fill="#94a3b8">1139-&gt;832 KiB</text>
+  <text x="370.0" y="319.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#f59e0b">-26.9%</text>
+  <rect x="16.0" y="326.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="326.0" width="95.4" height="11.0" rx="4" fill="#f59e0b"/>
+  <text x="16.0" y="355.0" font-size="14.0" font-weight="700" fill="#f0f6fc">Node JS heap delta*</text>
+  <text x="296.0" y="355.0" text-anchor="end" font-size="12.0" fill="#94a3b8">2596-&gt;275 KiB</text>
+  <text x="370.0" y="355.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#38bdf8">-89.4%</text>
+  <rect x="16.0" y="362.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="362.0" width="316.4" height="11.0" rx="4" fill="#38bdf8"/>
+  <text x="16.0" y="395.0" font-size="12.0" fill="#94a3b8">Geomean: all 5.02x, Py 17.7x, Node 2.03x, Wasm 2.23x</text>
+  <text x="16.0" y="411.5" font-size="12.0" fill="#94a3b8">Total wall: 18.78 -&gt; 2.87 ms (Linux x86-64, -O2)</text>
+  <text x="16.0" y="428.0" font-size="12.0" fill="#94a3b8">*Node: sum of 9 single-call V8 heapUsed deltas</text>
+  <rect x="16.0" y="448.5" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="468.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">6.54x aggregate speedup (-84.7% wall time)</text>
+  <text x="193.0" y="486.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">Python abi3 + Node-API v8 + Wasm32 | 100% zero-C</text>
+</svg>

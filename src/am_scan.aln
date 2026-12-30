@@ -134,7 +134,7 @@
       "const inspector = require('inspector');\n"
       "const path = require('path');\n"
       "const { fileURLToPath } = require('url');\n"
-      "const [repoArg, workload, nodePath, outJson] = process.argv.slice(1);\n"
+      "const [repoArg, workload, nodePath, outJson, tgtLabel] = process.argv.slice(1);\n"
       "const repoAbs = path.resolve(repoArg);\n"
       "if (!fs.existsSync(repoAbs) || !fs.statSync(repoAbs).isDirectory()) {\n"
       "  console.error('scan repo directory not found: ' + repoAbs); process.exit(1);\n"
@@ -197,7 +197,7 @@
       "  }\n"
       "  rows.sort((a, b) => b.self_ms - a.self_ms || a.name.localeCompare(b.name));\n"
       "  const out = {\n"
-      "    target: 'node', repo: repo, total_samples: totalHits,\n"
+      "    target: tgtLabel || 'node', repo: repo, total_samples: totalHits,\n"
       "    repo_self_ms: Math.round(repoHits * msPerSample * 1000) / 1000,\n"
       "    external_self_ms: Math.round((totalHits - repoHits) * msPerSample * 1000) / 1000,\n"
       "    candidates: rows.slice(0, 15), coalesce_seams: [],\n"
@@ -209,21 +209,23 @@
   (def run-scan ((target str) (host-bin str) (repo-dir str) (workload str) (host-path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let ((is-py (or (equal target "python") (equal target "py")))
           (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
-                       (equal target "ts") (equal target "typescript"))))
+                       (equal target "ts") (equal target "typescript")
+                       (equal target "wasm") (equal target "wasm32"))))
       (cond
         ((not (or is-py is-node))
-         (vec nil (cat "scan target '" target "' is planned; implemented targets are python and node") (map)))
+         (vec nil (cat "scan target '" target "' is planned; implemented targets are python, node, and wasm") (map)))
         ((not (sh/dir-p repo-dir))
          (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
         (t
          (let* ((bin (bld/resolve-host-bin host-bin))
+                (canon-tgt (if (or (equal target "wasm") (equal target "wasm32")) "wasm" "node"))
                 (tmp (sh/mktemp-dir "am-scan-"))
                 (out-j (sh/path-join tmp "scan.json"))
                 (r (if is-py
                      (sh/exec-cmd (list bin "-c" (cat (scan-script-p1) (scan-script-p2))
                                         repo-dir workload host-path out-j) "")
                      (sh/exec-cmd (list bin "-e" (scan-node-script)
-                                        repo-dir workload host-path out-j) "")))
+                                        repo-dir workload host-path out-j canon-tgt) "")))
                 (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
                 (_rm (sh/rm-rf tmp)))
            (if (not (fx= (at r 0) 0))
@@ -274,7 +276,7 @@
   ;; Formats decoded scan JSON map into a clean ASCII bullet report.
   (def format-scan-report ((m (map str any))) -> str
     (let* ((tgt (j/jget-str m "target" "python"))
-           (is-node (equal tgt "node"))
+           (is-node (or (equal tgt "node") (equal tgt "wasm")))
            (repo (j/jget-str m "repo" ""))
            (tc (if is-node (j/jget-int m "total_samples" 0) (j/jget-int m "total_calls" 0)))
            (rsm (j/jget-f64 m "repo_self_ms" 0.0))

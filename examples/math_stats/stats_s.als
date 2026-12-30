@@ -1,46 +1,93 @@
-;;; examples/math_stats/stats_s.als -- Zero-GC Typed Alien-S numeric and byte-buffer slice.
-;;; Compiles via `alien --alien-s --target x86-64-none -O2 --allow-fp-simd --verify-ir`.
+;;; examples/math_stats/stats_s.als -- Zero-GC Typed Alien-S SIMD numeric and byte-buffer slice.
+;;; Compiles via `alien --alien-s --target <x86-64-none|aarch64-none|aarch64-apple-none|wasm32-none> -O2 --allow-fp-simd --verify-ir`.
 
-;; Sums all unsigned byte values in a borrowed buffer slice.
+;; Sums all unsigned byte values in a borrowed buffer slice using portable 16-byte v128 SIMD.
 (def sum_bytes ((buf (slice u8))) -> i64
   (let* ((n i64 (len buf))
          (i i64 0)
-         (acc i64 0))
+         (total i64 0)
+         (vzero i16x8 (v128-splat-i16 0)))
+    (while (<= (+ i 16) n)
+      (let* ((acc i16x8 vzero)
+             (chunks i64 0))
+        ;; 64 chunks * 2 halves * 255 max = 32,640 <= 32,767 (signed i16 safe).
+        (while (and (< chunks 64) (<= (+ i 16) n))
+          (let ((v u8x16 (load-v128-u8 buf i)))
+            (set! acc (v128-i16x8-add acc (v128-widen-lo-u8->i16 v)))
+            (set! acc (v128-i16x8-add acc (v128-widen-hi-u8->i16 v))))
+          (set! i (+ i 16))
+          (set! chunks (+ chunks 1)))
+        (let* ((w0 i32x4 (v128-widen-lo-i16->i32 acc))
+               (w1 i32x4 (v128-widen-hi-i16->i32 acc))
+               (ws i32x4 (v128-i32x4-add w0 w1)))
+          (set! total (+ total (v128-reduce-add-i32 ws))))))
     (while (< i n)
-      (set! acc (+ acc (at buf i)))
+      (set! total (+ total (at buf i)))
       (set! i (+ i 1)))
-    (return acc)))
+    (return total)))
 
-;; Counts occurrences of byte value target (0..255) in buf.
+;; Counts occurrences of byte value target (0..255) in buf using portable 16-byte v128 SIMD.
 (def count_byte ((buf (slice u8)) (target i64)) -> i64
+  (if (or (< target 0) (> target 255))
+    (return 0))
   (let* ((n i64 (len buf))
          (i i64 0)
-         (acc i64 0))
+         (total i64 0)
+         (vt u8x16 (v128-splat-u8 target))
+         (vz u8x16 (v128-splat-u8 0)))
+    (while (<= (+ i 16) n)
+      (let* ((acc u8x16 vz)
+             (chunks i64 0))
+        ;; Subtracting 0xFF (-1) adds +1 per matching lane; 255 chunks fit unsigned u8.
+        (while (and (< chunks 255) (<= (+ i 16) n))
+          (let* ((v u8x16 (load-v128-u8 buf i))
+                 (m u8x16 (v128-i8x16-eq v vt)))
+            (set! acc (v128-i8x16-sub acc m)))
+          (set! i (+ i 16))
+          (set! chunks (+ chunks 1)))
+        (let* ((s16 i16x8 (v128-i16x8-add (v128-widen-lo-u8->i16 acc)
+                                          (v128-widen-hi-u8->i16 acc)))
+               (s32 i32x4 (v128-i32x4-add (v128-widen-lo-i16->i32 s16)
+                                          (v128-widen-hi-i16->i32 s16))))
+          (set! total (+ total (v128-reduce-add-i32 s32))))))
     (while (< i n)
       (if (= (at buf i) target)
-        (set! acc (+ acc 1)))
+        (set! total (+ total 1)))
       (set! i (+ i 1)))
-    (return acc)))
+    (return total)))
 
-;; Computes the IEEE-754 float64 dot product over two equal-length borrowed float64 slices.
+;; Computes the IEEE-754 bit-exact float64 dot product over two borrowed float64 slices (4x unrolled).
 (def dot_f64 ((a (slice f64)) (b (slice f64))) -> f64
   (let* ((na i64 (len a))
          (nb i64 (len b))
          (lim i64 (if (< na nb) na nb))
          (i i64 0)
          (acc f64 0.0))
+    (while (<= (+ i 4) lim)
+      (let* ((p0 f64 (f64* (load-f64 a i) (load-f64 b i)))
+             (p1 f64 (f64* (load-f64 a (+ i 1)) (load-f64 b (+ i 1))))
+             (p2 f64 (f64* (load-f64 a (+ i 2)) (load-f64 b (+ i 2))))
+             (p3 f64 (f64* (load-f64 a (+ i 3)) (load-f64 b (+ i 3)))))
+        (set! acc (f64+ (f64+ (f64+ (f64+ acc p0) p1) p2) p3)))
+      (set! i (+ i 4)))
     (while (< i lim)
       (set! acc (f64+ acc (f64* (load-f64 a i) (load-f64 b i))))
       (set! i (+ i 1)))
     (return acc)))
 
-;; Computes y[i] = alpha * x[i] + y[i] in place; returns element count or -1 on length mismatch.
+;; Computes y[i] = alpha * x[i] + y[i] in place (4x unrolled for f64x2 SLP, bit-exact IEEE-754).
 (def saxpy_inplace ((alpha f64) (x (slice f64)) (y (slice f64 mut))) -> i64
   (let* ((nx i64 (len x))
          (ny i64 (len y))
          (i i64 0))
     (if (!= nx ny)
       (return -1))
+    (while (<= (+ i 4) nx)
+      (put-f64! y i (f64+ (f64* alpha (load-f64 x i)) (load-f64 y i)))
+      (put-f64! y (+ i 1) (f64+ (f64* alpha (load-f64 x (+ i 1))) (load-f64 y (+ i 1))))
+      (put-f64! y (+ i 2) (f64+ (f64* alpha (load-f64 x (+ i 2))) (load-f64 y (+ i 2))))
+      (put-f64! y (+ i 3) (f64+ (f64* alpha (load-f64 x (+ i 3))) (load-f64 y (+ i 3))))
+      (set! i (+ i 4)))
     (while (< i nx)
       (put-f64! y i (f64+ (f64* alpha (load-f64 x i)) (load-f64 y i)))
       (set! i (+ i 1)))

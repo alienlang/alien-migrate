@@ -70,11 +70,20 @@
       (set! i (+ i 1)))
     (return i)))
 
-;; Skips a '#' comment line through newline (exclusive); returns -(err+10) on illegal char.
+;; Skips a '#' comment line through newline (exclusive) with 16-byte v128 SIMD fast skip; returns -(err+10) on illegal char.
 (def- comment-skip ((src (slice u8)) (i i64)) -> i64
-  (let* ((n i64 (len src)))
+  (let* ((n i64 (len src))
+         (v32 u8x16 (v128-splat-u8 32))
+         (v127 u8x16 (v128-splat-u8 127)))
     (if (or (>= i n) (!= (at src i) 35)) (return i))
     (set! i (+ i 1))
+    (while (<= (+ i 16) n)
+      (let* ((v u8x16 (load-v128-u8 src i))
+             (bad u8x16 (v128-u8x16-or (v128-i8x16-gt v32 v) (v128-i8x16-eq v v127))))
+        (if (= (bit-or (bit-or (v128-extract-i32 bad 0) (v128-extract-i32 bad 1))
+                       (bit-or (v128-extract-i32 bad 2) (v128-extract-i32 bad 3))) 0)
+          (set! i (+ i 16))
+          (break))))
     (while (< i n)
       (let* ((c i64 (at src i)))
         (if (= c 10) (return i))
@@ -96,12 +105,26 @@
           (t (return i)))))
     (return i)))
 
-;; Scans a single-line basic string starting after '"'; sets high bit 1<<62 if escapes present.
+;; Scans a single-line basic string starting after '"' using 16-byte v128 SIMD clean-chunk skip; sets bit 62 if escapes present.
 (def- scan-basic-str ((src (slice u8)) (pos i64)) -> i64
   (let* ((n i64 (len src))
          (i i64 pos)
-         (has-esc i64 0))
+         (has-esc i64 0)
+         (v32 u8x16 (v128-splat-u8 32))
+         (v34 u8x16 (v128-splat-u8 34))
+         (v92 u8x16 (v128-splat-u8 92))
+         (v127 u8x16 (v128-splat-u8 127)))
     (while (< i n)
+      (while (<= (+ i 16) n)
+        (let* ((v u8x16 (load-v128-u8 src i))
+               (bad u8x16 (v128-u8x16-or
+                            (v128-u8x16-or (v128-i8x16-gt v32 v) (v128-i8x16-eq v v127))
+                            (v128-u8x16-or (v128-i8x16-eq v v34) (v128-i8x16-eq v v92)))))
+          (if (= (bit-or (bit-or (v128-extract-i32 bad 0) (v128-extract-i32 bad 1))
+                         (bit-or (v128-extract-i32 bad 2) (v128-extract-i32 bad 3))) 0)
+            (set! i (+ i 16))
+            (break))))
+      (if (>= i n) (break))
       (let* ((c i64 (at src i)))
         (if (= c 34)
           (return (if (!= has-esc 0) (bit-or (+ i 1) (shl 1 62)) (+ i 1))))
@@ -115,11 +138,24 @@
             (set! i (+ i 1))))))
     (return (- 0 (+ i 10)))))
 
-;; Scans a single-line literal string starting after '\''; returns index after closing '\'' or -(err+10).
+;; Scans a single-line literal string starting after '\'' using 16-byte v128 SIMD clean-chunk skip; returns index after '\'' or -(err+10).
 (def- scan-lit-str ((src (slice u8)) (pos i64)) -> i64
   (let* ((n i64 (len src))
-         (i i64 pos))
+         (i i64 pos)
+         (v32 u8x16 (v128-splat-u8 32))
+         (v39 u8x16 (v128-splat-u8 39))
+         (v127 u8x16 (v128-splat-u8 127)))
     (while (< i n)
+      (while (<= (+ i 16) n)
+        (let* ((v u8x16 (load-v128-u8 src i))
+               (bad u8x16 (v128-u8x16-or
+                            (v128-u8x16-or (v128-i8x16-gt v32 v) (v128-i8x16-eq v v127))
+                            (v128-i8x16-eq v v39))))
+          (if (= (bit-or (bit-or (v128-extract-i32 bad 0) (v128-extract-i32 bad 1))
+                         (bit-or (v128-extract-i32 bad 2) (v128-extract-i32 bad 3))) 0)
+            (set! i (+ i 16))
+            (break))))
+      (if (>= i n) (break))
       (let* ((c i64 (at src i)))
         (if (= c 39) (return (+ i 1)))
         (if (!= (call-leaf ill-single-p c) 0) (return (- 0 (+ i 10)))))

@@ -1,0 +1,202 @@
+;;; src/am_init.aln -- Guided scaffolding generator (`alien-migrate init`).
+;;; Consumes a `scan` JSON report (or explicit --name/--target), canonicalizes the target,
+;;; validates the generated manifest before writing, and emits a ready-to-compile
+;;; migrate.sexp plus a typed zero-C Alien-S (.als) skeleton.
+(module am_init
+  (export scaffold-slice)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+
+  ;; ASCII-lowercases s0 in O(N).
+  (def- ascii-lower-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (ascii-lower-loop s0 (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  (def- ascii-lower ((s0 str)) -> str
+    (ascii-lower-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  ;; True when identifier collides with Alien, JS/Python keywords, or wrapper-reserved export names.
+  (def- reserved-scaffold-name-p ((s0 str)) -> bool
+    (let ((lo (ascii-lower s0)))
+      (or (not (sp/valid-target-ident-p s0 "node"))
+          (not (sp/valid-target-ident-p lo "node"))
+          (equal lo "main") (equal lo "t") (equal lo "nil")
+          (equal lo "memory") (equal lo "instantiate") (equal lo "instantiatesync")
+          (equal lo "backend") (equal lo "alien_slice") (equal lo "fallback_env")
+          (equal lo "default") (equal lo "then")
+          (equal lo "nan") (equal lo "infinity") (equal lo "undefined")
+          (s/starts-with lo "napi_") (s/starts-with lo "am_napifn_") (s/starts-with lo "py"))))
+
+  ;; Sanitizes arbitrary name into a clean ASCII identifier collapsing repeated underscores (no `__`).
+  (def- ident-norm-loop ((s0 str) (i i64) (n i64) (prev-us bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (let* ((raw0 (strbuf-to-str sb))
+             (raw (if (and (fx> (len raw0) 0) (fx= (at raw0 0) 95))
+                    (sub raw0 1 (len raw0))
+                    raw0))
+             (base (cond
+                     ((fx= (len raw) 0) "hot_kernel")
+                     ((and (fx>= (at raw 0) 48) (fx<= (at raw 0) 57)) (cat "k_" raw))
+                     (t raw))))
+        (if (and (sp/valid-c-ident-p base) (not (reserved-scaffold-name-p base)))
+          base
+          (cat "k_" base)))
+      (let ((b (at s0 i)))
+        (cond
+          ((or (and (fx>= b 65) (fx<= b 90))
+               (and (fx>= b 97) (fx<= b 122))
+               (and (fx>= b 48) (fx<= b 57)))
+           (ident-norm-loop s0 (fx+ i 1) n nil (strbuf-push-byte! sb b)))
+          (prev-us (ident-norm-loop s0 (fx+ i 1) n t sb))
+          (t (ident-norm-loop s0 (fx+ i 1) n t (strbuf-push-byte! sb 95)))))))
+
+  (def- norm-ident ((s0 str) (fallback str)) -> str
+    (let ((src (if (fx> (len s0) 0) s0 fallback)))
+      (ident-norm-loop src 0 (len src) nil (strbuf-new (fx+ (len src) 4)))))
+
+  ;; Normalizes a slice/module name by lowercasing first, then validating against all host targets.
+  (def- norm-slice-name ((s0 str) (fallback str)) -> str
+    (let ((lo (ascii-lower (norm-ident s0 fallback))))
+      (if (and (sp/valid-c-ident-p lo) (not (reserved-scaffold-name-p lo)))
+        lo
+        (cat "k_" lo))))
+
+  ;; Produces a lowercased C/Alien-S symbol prefixed with `am_k_` so generated kernels never collide with C stdlib/POSIX/bridge symbols.
+  (def- norm-c-ident ((host-nm str)) -> str
+    (let ((lo (ascii-lower host-nm)))
+      (if (s/starts-with lo "am_k_")
+        lo
+        (cat "am_k_" lo))))
+
+  (def- vec->list-loop ((v (vec any)) (i i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (vec->list-loop v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Converts JSON array (vec or list) to list.
+  (def- json-array->list ((v any)) -> (list any)
+    (cond
+      ((vecp v) (vec->list-loop v 0 (len v) nil))
+      ((pairp v) v)
+      (t nil)))
+
+  ;; Picks the top Grade-A/coarse (or highest-ranked) candidate function name from a scan JSON report.
+  (def- pick-candidate-loop ((xs (list any)) (fallback str)) -> str
+    (if (null xs)
+      fallback
+      (let* ((it (car xs))
+             (nm (if (mapp it)
+                   (let ((n1 (get it "name")) (n2 (get it "function")))
+                     (cond ((stringp n1) n1) ((stringp n2) n2) (t "")))
+                   ""))
+             (grade (if (mapp it)
+                      (let ((g1 (get it "grade")) (g2 (get it "verdict")))
+                        (cond ((stringp g1) g1) ((stringp g2) g2) (t "")))
+                      "")))
+        (cond
+          ((and (fx> (len nm) 0) (or (equal grade "A") (equal grade "good"))) nm)
+          ((and (fx> (len nm) 0) (fx= (len fallback) 0)) (pick-candidate-loop (cdr xs) nm))
+          (t (pick-candidate-loop (cdr xs) fallback))))))
+
+  ;; Extracts suggested (slice-name, host-fn-name, c-fn-name, target) from an optional scan JSON file.
+  (def- read-scan-hints ((scan-json str) (def-name str) (def-tgt str)) -> (vec any) (!fs-ro !try)
+    (cond
+      ((fx= (len scan-json) 0)
+       (let* ((sl-nm (norm-slice-name def-name "my_slice"))
+              (fn-host (norm-ident (cat sl-nm "_kernel") "hot_kernel"))
+              (fn-c (norm-c-ident fn-host)))
+         (vec t sl-nm fn-host fn-c def-tgt "")))
+      ((not (sh/file-p scan-json))
+       (vec nil "" "" "" "" (cat "scan JSON file not found: " scan-json)))
+      (t
+       (let ((pr (xa-try (lambda () (j/decode (read-file scan-json))))))
+         (if (or (not (eq (at pr 0) 'ok))
+                 (not (pairp (at pr 1)))
+                 (not (car (at pr 1)))
+                 (not (mapp (cdr (at pr 1)))))
+           (vec nil "" "" "" "" (cat "invalid scan JSON: " scan-json))
+           (let* ((doc (cdr (at pr 1)))
+                  (stgt (if (stringp (get doc "target")) (get doc "target") def-tgt))
+                  (cands (json-array->list (get doc "candidates")))
+                  (raw-fn (pick-candidate-loop cands ""))
+                  (fn-host (norm-ident raw-fn "hot_kernel"))
+                  (fn-c (norm-c-ident fn-host))
+                  (sl-nm (if (fx> (len def-name) 0)
+                           (norm-slice-name def-name "my_slice")
+                           (norm-slice-name (cat (ascii-lower fn-host) "_slice") "my_slice"))))
+             (vec t sl-nm fn-host fn-c (if (fx> (len def-tgt) 0) def-tgt stgt) "")))))))
+
+  ;; Emits a starter Typed Alien-S (.als) file with a portable v128-ready byte-slice kernel.
+  (def- emit-starter-als ((slice-nm str) (fn-c str) (tgt str)) -> str
+    (cat
+      ";;; " slice-nm ".als -- Zero-GC Typed Alien-S slice scaffolded by `alien-migrate init`.\n"
+      ";;; Target: " tgt " | Compiles with --alien-s -O2 --verify-ir (100% zero-C).\n\n"
+      ";; Replace this starter loop with your coalesced hot slice over borrowed byte slices.\n"
+      "(def " fn-c " ((buf (slice u8))) -> i64\n"
+      "  (let* ((n i64 (len buf))\n"
+      "         (i i64 0)\n"
+      "         (acc i64 0))\n"
+      "    (while (< i n)\n"
+      "      (set! acc (+ acc (at buf i)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return acc)))\n"))
+
+  ;; Emits a starter migrate.sexp manifest for canonical target python|node|wasm.
+  (def- emit-starter-manifest ((slice-nm str) (fn-host str) (fn-c str) (tgt str) (esm bool)) -> str
+    (cat
+      "(migrate-slice\n"
+      "  (name \"" slice-nm "\")\n"
+      "  (target " tgt ")\n"
+      "  (mode alien-s)\n"
+      "  (source \"" slice-nm ".als\")\n"
+      "  (host-module \"" slice-nm "\")\n"
+      (if (equal tgt "wasm") "" "  (fallback-env \"ALIEN_MIGRATE_FALLBACK\")\n")
+      "  (opt \"-O2\")\n"
+      "  (verify-ir t)\n"
+      (if esm "  (esm t)\n" "")
+      "  (exports\n"
+      "    (fn \"" fn-host "\"\n"
+      "      (c-name \"" fn-c "\")\n"
+      "      (params (buf bytes))\n"
+      "      (return i64)\n"
+      (if (equal tgt "python") "      (gil-release t)\n" "")
+      "      (doc \"Scaffolded hot slice; customize signature and kernel in " slice-nm ".als.\"))))\n"))
+
+  ;; Scaffolds migrate.sexp and <slice>.als into out-dir after canonicalizing target & validating the manifest.
+  (def scaffold-slice ((out-dir str) (scan-json str) (req-name str) (req-tgt str) (esm bool) (force bool)) -> (vec any) (!fs-ro !fs !try)
+    (let ((hr (read-scan-hints scan-json req-name req-tgt)))
+      (if (not (at hr 0))
+        (vec nil "" (at hr 5))
+        (let* ((slice-nm (at hr 1))
+               (fn-host (at hr 2))
+               (fn-c (at hr 3))
+               (raw-tgt (let ((t0 (at hr 4))) (if (fx> (len t0) 0) t0 "python")))
+               (tgt (sp/canon-target raw-tgt))
+               (man-path (sh/path-join out-dir "migrate.sexp"))
+               (als-path (sh/path-join out-dir (cat slice-nm ".als"))))
+          (cond
+            ((not (sp/supported-target-p raw-tgt))
+             (vec nil "" (cat "init unsupported target (expected python, node, or wasm): " raw-tgt)))
+            ((and (not force) (or (sh/exists-p man-path) (sh/exists-p als-path)))
+             (vec nil "" (cat "refusing to overwrite existing scaffold files in " out-dir " (pass --force to overwrite)")))
+            ((or (sh/dir-p man-path) (sh/dir-p als-path))
+             (vec nil "" (cat "destination path is a directory in " out-dir)))
+            (t
+             (let* ((man-txt (emit-starter-manifest slice-nm fn-host fn-c tgt esm))
+                    (chk (sp/parse-slice-spec man-txt)))
+               (if (not (at chk 0))
+                 (vec nil "" (cat "init manifest validation failed: " (at chk 2)))
+                 (let* ((_mk (sh/mkdir-p out-dir))
+                        (w1 (sh/write-atomic man-path man-txt nil))
+                        (w2 (sh/write-atomic als-path (emit-starter-als slice-nm fn-c tgt) nil)))
+                   (if (and w1 w2)
+                     (vec t
+                       (cat "[OK] Scaffolded zero-C migration slice '" slice-nm "' (target=" tgt ")\n"
+                            "  manifest: " man-path "\n"
+                            "  kernel:   " als-path "\n"
+                            "  next:     alien-migrate build --spec " man-path " --out " (sh/path-join out-dir "build") "\n")
+                       "")
+                     (vec nil "" (cat "failed to write scaffold files in " out-dir)))))))))))))

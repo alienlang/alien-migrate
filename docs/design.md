@@ -9,9 +9,10 @@ the mandatory
 
 Core design goals:
 
-- **Multi-target architecture (Python `abi3` and Node.js Node-API v8 implemented):**
+- **Multi-target architecture (Python `abi3`, Node.js Node-API v8, and WebAssembly `wasm32-none` implemented):**
   Every CLI command and manifest carries an explicit host target (`(target python)` /
-  `--target python`, `(target node)` / `--target node` with aliases `js` and `ts`).
+  `--target python`, `(target node)` / `--target node` with aliases `js` and `ts`,
+  or `(target wasm)` / `--target wasm` with alias `wasm32`).
   Additional targets (Go, Rust, Swift, Kotlin) plug into the exact same manifest
   and CLI pipeline.
 - **100% zero-C native bridges:** Every native extension (`_<slice>_alien.abi3.so`
@@ -43,10 +44,12 @@ Core design goals:
     (zero npm dependencies) to rank hot JS functions by self CPU share.
 - **Stage 2: Declarative Slice Manifest (`src/am_spec.aln`):**
   - Each migrated slice is described by a `migrate.sexp` file naming `target`
-    (`python` or `node`), `mode` (`alien-s` zero-GC `.als` or `alien-lib` hosted
-    `.aln`), Alien source path, optional `(als-extra "<file>.als")`, optimization
-    level, `--verify-ir` setting, rollback env var, and typed `exports` (including
-    optional `(custom-als "<sym>")` and `(py-sig ...)` / `(ts-sig ...)`).
+    (`python`, `node`, or `wasm`), `mode` (`alien-s` zero-GC `.als` for all targets,
+    or `alien-lib` hosted `.aln` for `python`/`node`; `wasm` requires `alien-s`),
+    Alien source path, optional `(als-extra "<file>.als")` (`python`/`node`),
+    optional `(esm t)` (`node`), optimization level, `--verify-ir` setting,
+    rollback env var, and typed `exports` (including optional `(custom-als "<sym>")`
+    and `(py-sig ...)` / `(ts-sig ...)`).
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /
     `(custom-c ...)` under the Zero-C Rule.
 - **Stage 3: Zero-C Native Bridge Generation and Build (`src/am_py_als_bridge.aln`, `src/am_node_als_bridge.aln`, `src/am_abi_check.aln`, `src/am_build.aln`):**
@@ -94,15 +97,38 @@ Core design goals:
       out-of-range values), lossless `i64` returns (`number` within
       `+/-Number.MAX_SAFE_INTEGER`, `bigint` outside), and `(als-extra ...)` /
       `(custom-als ...)` custom N-API entrypoints.
-    - Preflights ESM (`"type": "module"`) package boundaries before touching `out-dir`,
-      uses exclusive randomized temp files with rollback on failure, emits `<mod>.js`,
-      `<mod>.d.ts`, `<mod>.render.js`, and `build_receipt.json`, and validates syntax
-      with `node --check` and live `require()` smoke imports.
-- **Stage 4: Target-Language Readability Views (`src/am_render.aln`):**
+    - Preflights ESM (`"type": "module"`) package boundaries before touching `out-dir`
+      for default CommonJS builds; when `(esm t)` is declared in `migrate.sexp`, builds
+      directly inside ESM packages emitting `<mod>.mjs` via `createRequire(import.meta.url)`
+      and live ESM `import()` smoke checks. Default CJS builds also emit a companion
+      `<mod>.mjs` for dual-package compatibility alongside `<mod>.js`, `<mod>.d.ts`,
+      `<mod>.render.js`, and `build_receipt.json`.
+  - **WebAssembly target (`src/am_wasm_link.aln`, `src/am_wasm_bridge.aln`):**
+    - Compiles freestanding Typed Alien-S `.als` modules with `--target wasm32-none`
+      and `--verify-ir` (`--allow-fp-simd` enables portable Wasm32 SIMD128).
+    - Links the relocatable `.o` directly in Pure Alien (`src/am_wasm_link.aln`, zero
+      `wasm-ld`, zero C) into a standalone zero-import `<slice>.wasm` exporting
+      `memory`, `__heap_base`, and all public functions with `.rodata` and `reloc.CODE`
+      relocations resolved (linear memory reserves a fixed `64 KiB` downward-growing
+      stack with `__stack_pointer = 65536`, places `.rodata` from `65536` upward, and
+      resolves linker-defined `__heap_base` to the 16-byte-aligned end of data for the
+      host bridge arena; kernels needing more than `64 KiB` of live stack frames should
+      pass buffers through linear memory slices rather than large nested `local-buf`
+      allocations), then post-verifies the linked module with
+      `alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs --wasm-kind linked`.
+    - Emits `<mod>.mjs` (Node.js ESM and fetch-capable runtimes, supporting lazy
+      `instantiate(WebAssembly.Module)` even without a co-located `.wasm` file),
+      synchronous Node.js `<mod>.cjs`, `<mod>.d.ts`, `<mod>.render.js`, and
+      `build_receipt.json`.
+- **Stage 4: Target-Language Readability Views, Scaffolding, Packaging, and Mobile SVGs (`src/am_render.aln`, `src/am_init.aln`, `src/am_pack.aln`, `src/am_svg.aln`):**
   - Renders `.aln` and `.als` files to Python (`compile()`-verified) or JavaScript
     (`alien-render --lang js`, `node --check`-verified) as read-only review views.
+  - `init` consumes optional `scan` JSON reports to scaffold starter `migrate.sexp`
+    and `.als` slices; `pack` produces zero-C PEP 427 `cp311-abi3` Python wheels (`.whl`),
+    dual CJS+ESM Node.js npm packages, and universal Wasm npm packages; `scorecard --svg-dir`
+    emits paired dark+light mobile-friendly `390px` SVG cards directly from benchmark receipts.
 - **Stage 5: Differential Verification and Gains Scorecards (`src/am_verify.aln`, `src/am_bench.aln`):**
-  - Differential fuzzers for both Python and Node.js check edge cases, NaN bit
+  - Differential fuzzers for Python, Node.js, and WebAssembly check edge cases, NaN bit
     parity, mutable buffer mutations, and exact exception parity.
   - Interleaved `A,B / B,A` benchmarks emit unified receipt JSON combined by `scorecard`.
 
@@ -110,15 +136,16 @@ Core design goals:
 
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
-- **Chatty per-item FFI does not win:** Crossing Python or V8 N-API thousands
-  of times for short strings or tiny helpers yields modest gains (`1.10x` on
-  `tomli` Slice 1, `0.68x-0.96x` on short V8 strings where N-API copies UTF-16).
+- **Chatty per-item FFI and tiny linear-memory copies do not win:** Crossing Python
+  or V8 N-API thousands of times for short strings (`1.10x` on `tomli` Slice 1,
+  `0.44x-0.68x` on 200x short V8 strings), or copying 64 KiB into Wasm linear memory
+  for a 5.8 us loop (`0.60x-0.63x` on 8K `Float64Array`), does not beat inline host code.
   Coalescing whole loops or operating on zero-copy `Py_buffer`/`TypedArray` views
-  or coarse documents (`2.21x-109.78x` across migrated Python targets vs
-  pure-Python baselines -- `10.24x-10.90x` on `tomli` Slice 2 and up to
-  `109.78x` on `math_stats` -- and `1.79x-1.99x` on 64 KB HTML and `Buffer`
-  workloads in Node.js) is where large wins materialize.
-- **CI coverage:** GitHub Actions CI is configured to run the full test suite with
-  `CC=/nonexistent/cc` across Linux `x86-64`, Linux `aarch64`, and macOS Apple
-  Silicon (`aarch64-apple-darwin`). Windows COFF `abi3`/N-API linking and
-  `pyproject.toml`/npm wheel packaging remain future extensions.
+  or coarse documents (`2.13x-275.26x` across migrated Python targets vs pure-Python
+  loops, `2.40x` vs CPython C `bytes.count` and `60.57x` vs `sum(buf)`, `1.82x-1.90x`
+  on Node TOML vs `smol-toml`, `13.06x-19.96x` on Node 64 KiB byte buffers, and
+  `5.46x-8.03x` on Wasm32 SIMD128 64 KiB byte scans) is where large wins materialize.
+- **CI coverage:** GitHub Actions CI runs `CC=/nonexistent/cc` across Linux `x86-64`,
+  Linux `aarch64`, and macOS Apple Silicon (`aarch64-apple-darwin`) for code changes,
+  with a fast docs/SVG check path for documentation-only commits. Windows COFF
+  `abi3`/N-API linking remains a future extension.

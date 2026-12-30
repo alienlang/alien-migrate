@@ -1,0 +1,610 @@
+;;; src/am_wasm_link.aln -- Pure-Alien zero-C Wasm32 static linker for freestanding wasm32-none .o objects.
+;;; Turns an alien-ir-verify certified wasm32-none relocatable object (.o) directly into a standalone,
+;;; zero-import runnable .wasm module with exported memory, __heap_base, and public functions (zero wasm-ld, zero C).
+(module am_wasm_link
+  (export link-wasm32-obj)
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Bounded u32 LEB128 reader from bs[pos..end); returns #(ok val next-pos err).
+  (def- read-uleb ((bs str) (pos i64) (end i64) (acc i64) (shft i64)) -> (vec any)
+    (cond
+      ((or (fx>= pos end) (fx> shft 28))
+       (vec nil 0 pos "truncated or overflowing u32 LEB128"))
+      (t
+       (let* ((b (at bs pos))
+              (more (not (fx= (fxand b 128) 0))))
+         (cond
+           ((and (fx= shft 28) (or more (fx>= b 16)))
+            (vec nil 0 pos "u32 LEB128 exceeds 32-bit unsigned range"))
+           (t
+            (let ((v (fxor acc (fxshl (fxand b 127) shft))))
+              (if (not more)
+                (vec t v (fx+ pos 1) "")
+                (read-uleb bs (fx+ pos 1) end v (fx+ shft 7))))))))))
+
+  ;; Bounded s32 LEB128 reader from bs[pos..end); returns #(ok val next-pos err).
+  (def- read-sleb ((bs str) (pos i64) (end i64) (acc i64) (shft i64)) -> (vec any)
+    (cond
+      ((or (fx>= pos end) (fx> shft 28))
+       (vec nil 0 pos "truncated or overflowing s32 LEB128"))
+      (t
+       (let* ((b (at bs pos))
+              (more (not (fx= (fxand b 128) 0)))
+              (low (fxand b 127)))
+         (cond
+           ((and (fx= shft 28) (or more (and (fx> low 7) (fx< low 120))))
+            (vec nil 0 pos "s32 LEB128 exceeds 32-bit signed range"))
+           (t
+            (let ((v (fxor acc (fxshl low shft)))
+                  (nsh (fx+ shft 7)))
+              (if (not more)
+                (let ((sv (if (and (fx< nsh 63) (not (fx= (fxand b 64) 0)))
+                            (fxor v (fxshl -1 nsh))
+                            v)))
+                  (vec t sv (fx+ pos 1) ""))
+                (read-sleb bs (fx+ pos 1) end v nsh)))))))))
+
+  ;; Encodes minimal unsigned LEB128 of v into str.
+  (def- enc-uleb-loop ((v i64) (sb !strbuf)) -> str
+    (let ((b (fxand v 127))
+          (rest (fxshr v 7)))
+      (if (fx= rest 0)
+        (strbuf-to-str (strbuf-push-byte! sb b))
+        (enc-uleb-loop rest (strbuf-push-byte! sb (fxor b 128))))))
+
+  (def- enc-uleb ((v i64)) -> str (enc-uleb-loop v (strbuf-new 10)))
+
+  ;; Encodes minimal signed LEB128 of v into str.
+  (def- enc-sleb-loop ((v i64) (sb !strbuf)) -> str
+    (let* ((b (fxand v 127))
+           (rest (fxshr v 7))
+           (sign-bit (fxand b 64))
+           (done (or (and (fx= rest 0) (fx= sign-bit 0))
+                     (and (fx= rest -1) (not (fx= sign-bit 0))))))
+      (if done
+        (strbuf-to-str (strbuf-push-byte! sb b))
+        (enc-sleb-loop rest (strbuf-push-byte! sb (fxor b 128))))))
+
+  (def- enc-sleb ((v i64)) -> str (enc-sleb-loop v (strbuf-new 10)))
+
+  ;; Encodes a 5-byte fixed-width padded unsigned LEB128 (range-checked 0..0xFFFFFFFF).
+  (def- enc-uleb5 ((v i64)) -> str
+    (if (or (fx< v 0) (fx> v 4294967295))
+      ""
+      (let* ((sb (strbuf-new 5))
+             (sb (strbuf-push-byte! sb (fxor (fxand v 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 7) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 14) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 21) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxand (fxshr v 28) 15))))
+        (strbuf-to-str sb))))
+
+  ;; Encodes a 5-byte fixed-width padded signed LEB128 (range-checked -2^31..2^31-1).
+  (def- enc-sleb5 ((v i64)) -> str
+    (if (or (fx< v -2147483648) (fx> v 2147483647))
+      ""
+      (let* ((sb (strbuf-new 5))
+             (sb (strbuf-push-byte! sb (fxor (fxand v 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 7) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 14) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxor (fxand (fxshr v 21) 127) 128)))
+             (sb (strbuf-push-byte! sb (fxand (fxshr v 28) 127))))
+        (strbuf-to-str sb))))
+
+  ;; Encodes a 4-byte little-endian unsigned 32-bit integer (for R_WASM_MEMORY_ADDR_I32).
+  (def- enc-u32-le ((v i64)) -> str
+    (if (or (fx< v 0) (fx> v 4294967295))
+      ""
+      (let* ((sb (strbuf-new 4))
+             (sb (strbuf-push-byte! sb (fxand v 255)))
+             (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+             (sb (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+             (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+        (strbuf-to-str sb))))
+
+  (def- bslice ((bs str) (lo i64) (hi i64)) -> str
+    (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- hi lo)) bs lo hi)))
+
+  (def- bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  (def- bstr ((xs (list i64))) -> str (bytes-loop xs (strbuf-new (len xs))))
+
+  (def- enc-name ((nm str)) -> str (cat (enc-uleb (len nm)) nm))
+
+  (def- enc-sec ((sid i64) (payload str)) -> str
+    (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) sid)) (enc-uleb (len payload)) payload))
+
+  ;; Parses top-level Wasm sections fail-closed into #(ok secs err), each sec = #(sid start end cname sec-idx).
+  (def- parse-secs-loop ((bs str) (pos i64) (n i64) (idx i64) (acc (list (vec any)))) -> (vec any)
+    (cond
+      ((fx= pos n) (vec t (reverse acc) ""))
+      ((fx> pos n) (vec nil nil "wasm section overran file boundary"))
+      (t
+       (let* ((sid (at bs pos))
+              (sr (read-uleb bs (fx+ pos 1) n 0 0)))
+         (if (not (at sr 0))
+           (vec nil nil (cat "malformed wasm section size: " (at sr 3)))
+           (let* ((sz (at sr 1))
+                  (p0 (at sr 2))
+                  (end (fx+ p0 sz)))
+             (cond
+               ((or (fx< sz 0) (fx> end n))
+                (vec nil nil "wasm section length exceeds object file size"))
+               ((or (fx= sid 4) (fx= sid 5) (fx= sid 6) (fx= sid 7) (fx= sid 8) (fx= sid 9))
+                (vec nil nil (cat "unsupported wasm object section id " (str sid) " for standalone link")))
+               ((fx= sid 0)
+                (let ((nr (read-uleb bs p0 end 0 0)))
+                  (if (not (at nr 0))
+                    (vec nil nil "malformed custom section name length")
+                    (let* ((nl (at nr 1))
+                           (np (at nr 2))
+                           (ne (fx+ np nl)))
+                      (if (fx> ne end)
+                        (vec nil nil "custom section name exceeds section bounds")
+                        (parse-secs-loop bs end n (fx+ idx 1)
+                          (cons (vec sid ne end (bslice bs np ne) idx) acc)))))))
+               (t
+                (parse-secs-loop bs end n (fx+ idx 1)
+                  (cons (vec sid p0 end "" idx) acc))))))))))
+
+  ;; Parses IMPORT section verifying only env.__linear_memory / env.__stack_pointer appear; returns #(ok has-sp err).
+  (def- parse-imports-loop ((bs str) (pos i64) (end i64) (rem i64) (has-sp bool)) -> (vec any)
+    (if (fx<= rem 0)
+      (if (fx= pos end) (vec t has-sp "") (vec nil nil "trailing bytes in wasm IMPORT section"))
+      (let ((mr (read-uleb bs pos end 0 0)))
+        (if (not (at mr 0))
+          (vec nil nil "malformed wasm import module name")
+          (let* ((mp (at mr 2))
+                 (me (fx+ mp (at mr 1))))
+            (if (fx> me end)
+              (vec nil nil "wasm import module name out of bounds")
+              (let ((nr (read-uleb bs me end 0 0)))
+                (if (not (at nr 0))
+                  (vec nil nil "malformed wasm import field name")
+                  (let* ((np (at nr 2))
+                         (q (fx+ np (at nr 1))))
+                    (if (fx>= q end)
+                      (vec nil nil "truncated wasm import descriptor")
+                      (let* ((modnm (bslice bs mp me))
+                             (nm (bslice bs np q))
+                             (kind (at bs q))
+                             (q1 (fx+ q 1)))
+                        (cond
+                          ((and (equal modnm "env") (equal nm "__linear_memory") (fx= kind 2))
+                           (if (fx>= q1 end)
+                             (vec nil nil "truncated memory import limits")
+                             (let* ((fl (at bs q1))
+                                    (r1 (read-uleb bs (fx+ q1 1) end 0 0)))
+                               (cond
+                                 ((not (at r1 0))
+                                  (vec nil nil "malformed memory import min pages"))
+                                 ((fx= (fxand fl 1) 1)
+                                  (let ((r2 (read-uleb bs (at r1 2) end 0 0)))
+                                    (if (not (at r2 0))
+                                      (vec nil nil "malformed memory import max pages")
+                                      (parse-imports-loop bs (at r2 2) end (fx- rem 1) has-sp))))
+                                 (t
+                                  (parse-imports-loop bs (at r1 2) end (fx- rem 1) has-sp))))))
+                          ((and (equal modnm "env") (equal nm "__stack_pointer") (fx= kind 3))
+                           (if (fx> (fx+ q1 2) end)
+                             (vec nil nil "truncated global import descriptor")
+                             (parse-imports-loop bs (fx+ q1 2) end (fx- rem 1) t)))
+                          (t (vec nil nil (cat "unsupported wasm32-none import for standalone link: " modnm "." nm)))))))))))))))
+
+  ;; Parses SYMTAB entries from linking subsection 8; returns #(ok syms-list err).
+  ;; Handles all Wasm Tool Conventions symbol kinds: 0=FUNC, 1=DATA, 2=GLOBAL, 3=SECTION, 4=EVENT, 5=TABLE.
+  (def- parse-symtab-loop ((bs str) (pos i64) (end i64) (rem i64) (acc (list (vec any)))) -> (vec any)
+    (cond
+      ((fx<= rem 0) (vec t (reverse acc) ""))
+      ((fx>= pos end) (vec nil nil "truncated wasm SYMTAB entry"))
+      (t
+       (let* ((k (at bs pos))
+              (fr (read-uleb bs (fx+ pos 1) end 0 0)))
+         (if (not (at fr 0))
+           (vec nil nil "malformed wasm SYMTAB flags")
+           (let* ((fl (at fr 1))
+                  (q (at fr 2))
+                  (undef (not (fx= (fxand fl 16) 0)))
+                  (expl (not (fx= (fxand fl 64) 0))))
+             (cond
+               ((or (fx= k 0) (fx= k 2) (fx= k 4) (fx= k 5))
+                (let ((ir (read-uleb bs q end 0 0)))
+                  (if (not (at ir 0))
+                    (vec nil nil "malformed wasm SYMTAB index")
+                    (let ((idx (at ir 1)) (q1 (at ir 2)))
+                      (if (or (not undef) expl)
+                        (let ((nr (read-uleb bs q1 end 0 0)))
+                          (if (not (at nr 0))
+                            (vec nil nil "malformed wasm SYMTAB name")
+                            (let* ((np (at nr 2)) (ne (fx+ np (at nr 1))))
+                              (if (fx> ne end)
+                                (vec nil nil "wasm SYMTAB name out of bounds")
+                                (parse-symtab-loop bs ne end (fx- rem 1)
+                                  (cons (vec k fl idx 0 0 (bslice bs np ne)) acc))))))
+                        (parse-symtab-loop bs q1 end (fx- rem 1) (cons (vec k fl idx 0 0 "") acc)))))))
+               ((fx= k 3)
+                (let ((ir (read-uleb bs q end 0 0)))
+                  (if (not (at ir 0))
+                    (vec nil nil "malformed wasm SECTION symbol index")
+                    (parse-symtab-loop bs (at ir 2) end (fx- rem 1)
+                      (cons (vec k fl (at ir 1) 0 0 "") acc)))))
+               ((fx= k 1)
+                (let ((nr (read-uleb bs q end 0 0)))
+                  (if (not (at nr 0))
+                    (vec nil nil "malformed wasm DATA symbol name")
+                    (let* ((np (at nr 2)) (q1 (fx+ np (at nr 1))))
+                      (if (fx> q1 end)
+                        (vec nil nil "wasm DATA symbol name out of bounds")
+                        (let ((sn (bslice bs np q1)))
+                          (if (not undef)
+                            (let* ((sr (read-uleb bs q1 end 0 0))
+                                   (or1 (if (at sr 0) (read-uleb bs (at sr 2) end 0 0) (vec nil 0 0 "")))
+                                   (szr (if (at or1 0) (read-uleb bs (at or1 2) end 0 0) (vec nil 0 0 ""))))
+                              (if (not (at szr 0))
+                                (vec nil nil "malformed wasm DATA symbol payload")
+                                (parse-symtab-loop bs (at szr 2) end (fx- rem 1)
+                                  (cons (vec k fl (at sr 1) (at or1 1) (at szr 1) sn) acc))))
+                            (parse-symtab-loop bs q1 end (fx- rem 1)
+                              (cons (vec k fl 0 0 0 sn) acc)))))))))
+               (t (vec nil nil (cat "unsupported wasm SYMTAB symbol kind: " (str k)))))))))))
+
+  ;; Parses SEGMENT_INFO entries from linking subsection 5; returns #(ok segs err).
+  (def- parse-seginfo-loop ((bs str) (pos i64) (end i64) (rem i64) (acc (list (vec any)))) -> (vec any)
+    (if (fx<= rem 0)
+      (vec t (reverse acc) "")
+      (let ((nr (read-uleb bs pos end 0 0)))
+        (if (not (at nr 0))
+          (vec nil nil "malformed SEGMENT_INFO name")
+          (let* ((np (at nr 2)) (ne (fx+ np (at nr 1))))
+            (if (fx> ne end)
+              (vec nil nil "SEGMENT_INFO name out of bounds")
+              (let* ((ar (read-uleb bs ne end 0 0))
+                     (fr (if (at ar 0) (read-uleb bs (at ar 2) end 0 0) (vec nil 0 0 ""))))
+                (if (not (at fr 0))
+                  (vec nil nil "malformed SEGMENT_INFO align/flags")
+                  (parse-seginfo-loop bs (at fr 2) end (fx- rem 1)
+                    (cons (vec (at ar 1) (bslice bs np ne)) acc))))))))))
+
+  ;; Parses linking custom section subsections (5=SEGMENT_INFO, 8=SYMTAB); returns #(ok syms segs err).
+  (def- parse-linking-loop ((bs str) (pos i64) (end i64) (syms (list (vec any))) (segs (list (vec any)))) -> (vec any)
+    (cond
+      ((fx= pos end) (vec t syms segs ""))
+      ((fx> pos end)
+       (vec nil nil nil "wasm linking subsection overran section boundary"))
+      (t
+       (let* ((sub (at bs pos))
+              (sr (read-uleb bs (fx+ pos 1) end 0 0)))
+         (if (not (at sr 0))
+           (vec nil nil nil "malformed wasm linking subsection size")
+           (let* ((p0 (at sr 2))
+                  (send (fx+ p0 (at sr 1))))
+             (cond
+               ((fx> send end)
+                (vec nil nil nil "wasm linking subsection exceeds section bounds"))
+               ((fx= sub 8)
+                (let ((cr (read-uleb bs p0 send 0 0)))
+                  (if (not (at cr 0))
+                    (vec nil nil nil "malformed SYMTAB count")
+                    (let ((st (parse-symtab-loop bs (at cr 2) send (at cr 1) nil)))
+                      (if (not (at st 0))
+                        (vec nil nil nil (at st 2))
+                        (parse-linking-loop bs send end (at st 1) segs))))))
+               ((fx= sub 5)
+                (let ((cr (read-uleb bs p0 send 0 0)))
+                  (if (not (at cr 0))
+                    (vec nil nil nil "malformed SEGMENT_INFO count")
+                    (let ((sg (parse-seginfo-loop bs (at cr 2) send (at cr 1) nil)))
+                      (if (not (at sg 0))
+                        (vec nil nil nil (at sg 2))
+                        (parse-linking-loop bs send end syms (at sg 1)))))))
+               (t (parse-linking-loop bs send end syms segs)))))))))
+
+  ;; Parses reloc.CODE entries; returns #(ok relocs err).
+  ;; Types 3 (MEMORY_ADDR_LEB), 4 (MEMORY_ADDR_SLEB), 5 (MEMORY_ADDR_I32) carry signed LEB128 addends.
+  (def- parse-relocs-loop ((bs str) (pos i64) (end i64) (rem i64) (acc (list (vec i64)))) -> (vec any)
+    (cond
+      ((fx<= rem 0) (vec t (reverse acc) ""))
+      ((fx>= pos end) (vec nil nil "truncated wasm relocation entry"))
+      (t
+       (let* ((rt (at bs pos))
+              (orr (read-uleb bs (fx+ pos 1) end 0 0))
+              (ir (if (at orr 0) (read-uleb bs (at orr 2) end 0 0) (vec nil 0 0 ""))))
+         (cond
+           ((not (at ir 0))
+            (vec nil nil "malformed wasm relocation offset/sym"))
+           ((or (fx= rt 3) (fx= rt 4) (fx= rt 5))
+            (let ((ar (read-sleb bs (at ir 2) end 0 0)))
+              (if (not (at ar 0))
+                (vec nil nil "malformed wasm relocation addend")
+                (parse-relocs-loop bs (at ar 2) end (fx- rem 1)
+                  (cons (vec rt (at orr 1) (at ir 1) (at ar 1)) acc)))))
+           (t
+            (parse-relocs-loop bs (at ir 2) end (fx- rem 1)
+              (cons (vec rt (at orr 1) (at ir 1) 0) acc))))))))
+
+  ;; Parses active mode-0 DATA section segments fail-closed; returns #(ok datas err).
+  (def- parse-data-loop ((bs str) (pos i64) (end i64) (rem i64) (acc (list str))) -> (vec any)
+    (cond
+      ((fx<= rem 0) (vec t (reverse acc) ""))
+      ((fx>= pos end) (vec nil nil "truncated wasm DATA segment"))
+      (t
+       (let ((mode (at bs pos)))
+         (cond
+           ((not (fx= mode 0))
+            (vec nil nil (cat "unsupported wasm DATA segment mode: " (str mode))))
+           ((or (fx>= (fx+ pos 1) end) (not (fx= (at bs (fx+ pos 1)) 65)))
+            (vec nil nil "expected i32.const offset expression in wasm DATA segment"))
+           (t
+            (let ((sr (read-sleb bs (fx+ pos 2) end 0 0)))
+              (if (not (at sr 0))
+                (vec nil nil "malformed wasm DATA offset expression")
+                (let ((ep (at sr 2)))
+                  (if (or (fx>= ep end) (not (fx= (at bs ep) 11)))
+                    (vec nil nil "missing end opcode in wasm DATA offset expression")
+                    (let ((lr (read-uleb bs (fx+ ep 1) end 0 0)))
+                      (if (not (at lr 0))
+                        (vec nil nil "malformed wasm DATA payload length")
+                        (let* ((dp (at lr 2)) (de (fx+ dp (at lr 1))))
+                          (if (fx> de end)
+                            (vec nil nil "wasm DATA payload exceeds section bounds")
+                            (parse-data-loop bs de end (fx- rem 1)
+                              (cons (bslice bs dp de) acc))))))))))))))))
+
+  ;; Validates power-of-2 alignment p2 in [0..16] and aligns addr up to (1 << p2).
+  (def- align-up-p2 ((addr i64) (p2 i64)) -> i64
+    (let* ((al (fxshl 1 p2))
+           (mask (fx- al 1)))
+      (fxand (fx+ addr mask) (fxxor -1 mask))))
+
+  ;; Assigns contiguous virtual addresses starting at cur for each data segment; returns #(ok addrs-list end-addr err).
+  ;; Fails closed if a DATA segment lacks a matching SEGMENT_INFO entry or declares alignment p2 outside [0..16].
+  (def- layout-data-loop ((datas (list str)) (segs (list (vec any))) (cur i64) (acc (list i64))) -> (vec any)
+    (cond
+      ((null datas) (vec t (reverse acc) (align-up-p2 cur 4) ""))
+      ((not (pairp segs)) (vec nil nil 0 "wasm DATA segment missing SEGMENT_INFO metadata entry"))
+      (t
+       (let ((al (at (car segs) 0)))
+         (if (or (fx< al 0) (fx> al 16))
+           (vec nil nil 0 (cat "unsupported wasm segment alignment log2: " (str al)))
+           (let* ((a (align-up-p2 cur al))
+                  (nxt (fx+ a (len (car datas)))))
+             (layout-data-loop (cdr datas) (cdr segs) nxt (cons a acc))))))))
+
+  ;; Applies sorted relocs onto code payload bytes in O(N + R) using O(1) indexed symbol & segment vectors.
+  ;; Resolves linker-defined undefined DATA symbol `__heap_base` to heap-base and fails closed on any other undefined target.
+  (def- patch-code-loop ((code str) (pos i64) (relocs (list (vec i64))) (sym-vec (vec (vec any)))
+                         (seg-vec (vec i64)) (heap-base i64) (sb !strbuf)) -> (vec any)
+    (if (null relocs)
+      (vec t (strbuf-to-str (strbuf-push-slice! sb code pos (len code))) "")
+      (let* ((r (car relocs))
+             (rt (at r 0))
+             (off (at r 1))
+             (si (at r 2))
+             (addend (at r 3))
+             (plen (if (fx= rt 5) 4 5)))
+        (cond
+          ((or (fx< off pos) (fx> (fx+ off plen) (len code)))
+           (vec nil "" (cat "invalid wasm relocation offset: " (str off))))
+          ((or (fx< si 0) (fx>= si (len sym-vec)))
+           (vec nil "" (cat "wasm relocation references out-of-range symbol index: " (str si))))
+          (t
+           (let* ((sym (at sym-vec si))
+                  (sk (at sym 0))
+                  (sfl (at sym 1))
+                  (sidx (at sym 2))
+                  (soff (at sym 3))
+                  (snm (at sym 5))
+                  (sundef (not (fx= (fxand sfl 16) 0))))
+             (cond
+               ((and (fx= sk 0) sundef)
+                (vec nil "" (cat "undefined wasm function symbol in relocation: " snm)))
+               ((and (fx= sk 2) sundef (not (or (equal snm "__stack_pointer") (and (fx= (len snm) 0) (fx= sidx 0)))))
+                (vec nil "" (cat "undefined wasm global symbol in relocation: " snm)))
+               ((and (fx= sk 1) sundef (not (equal snm "__heap_base")))
+                (vec nil "" (cat "undefined wasm data symbol in relocation: " snm)))
+               ((and (fx= sk 1) (not sundef) (or (fx< sidx 0) (fx>= sidx (len seg-vec))))
+                (vec nil "" (cat "wasm data symbol references out-of-range segment: " (str sidx))))
+               (t
+                (let* ((daddr (if (fx= sk 1)
+                                (if sundef
+                                  (fx+ heap-base addend)
+                                  (fx+ (fx+ (at seg-vec sidx) soff) addend))
+                                0))
+                       (patch (cond
+                                ((and (fx= rt 0) (fx= sk 0)) (enc-uleb5 sidx))
+                                ((and (fx= rt 7) (fx= sk 2)) (enc-uleb5 sidx))
+                                ((and (fx= rt 3) (fx= sk 1)) (enc-uleb5 daddr))
+                                ((and (fx= rt 4) (fx= sk 1)) (enc-sleb5 daddr))
+                                ((and (fx= rt 5) (fx= sk 1)) (enc-u32-le daddr))
+                                (t ""))))
+                  (if (fx= (len patch) 0)
+                    (vec nil "" (cat "unsupported or out-of-range wasm relocation type " (str rt)
+                                     " for sym kind " (str sk)))
+                    (patch-code-loop code (fx+ off plen) (cdr relocs) sym-vec seg-vec heap-base
+                      (strbuf-push-str! (strbuf-push-slice! sb code pos off) patch))))))))))))
+
+  ;; Emits DATA section payload placing each active segment at its laid-out vaddr.
+  (def- emit-data-loop ((datas (list str)) (addrs (list i64)) (sb !strbuf)) -> str
+    (if (null datas)
+      (strbuf-to-str sb)
+      (let* ((d (car datas))
+             (a (car addrs))
+             (hdr (cat (bstr (list 0 65)) (enc-sleb a) (bstr (list 11)) (enc-uleb (len d)) d)))
+        (emit-data-loop (cdr datas) (cdr addrs) (strbuf-push-str! sb hdr)))))
+
+  ;; Collects public defined function symbols (kind=0, not local 0x02, not hidden 0x04, not undef 0x10).
+  (def- collect-pub-fns ((syms (list (vec any))) (acc (list (vec any)))) -> (list (vec any))
+    (if (null syms)
+      (reverse acc)
+      (let* ((sy (car syms))
+             (k (at sy 0))
+             (fl (at sy 1))
+             (nm (at sy 5)))
+        (if (and (fx= k 0) (fx= (fxand fl 22) 0) (fx> (len nm) 0))
+          (collect-pub-fns (cdr syms) (cons sy acc))
+          (collect-pub-fns (cdr syms) acc)))))
+
+  (def- emit-fn-exports ((fns (list (vec any))) (sb !strbuf)) -> str
+    (if (null fns)
+      (strbuf-to-str sb)
+      (let* ((sy (car fns))
+             (ent (cat (enc-name (at sy 5)) (bstr (list 0)) (enc-uleb (at sy 2)))))
+        (emit-fn-exports (cdr fns) (strbuf-push-str! sb ent)))))
+
+  (def- find-sec ((secs (list (vec any))) (sid i64) (cname str)) -> (vec any)
+    (cond
+      ((null secs) (vec -1 0 0 "" -1))
+      ((and (fx= (at (car secs) 0) sid)
+            (or (not (fx= sid 0)) (equal (at (car secs) 3) cname)))
+       (car secs))
+      (t (find-sec (cdr secs) sid cname))))
+
+  ;; Assembles and writes the final standalone .wasm binary from validated sections and patched code.
+  (def- write-linked-wasm ((bs str) (s-type (vec any)) (s-func (vec any)) (s-dcnt (vec any))
+                           (s-feat (vec any)) (patched-code str) (datas (list str))
+                           (seg-addrs (list i64)) (heap-base i64) (has-sp bool)
+                           (pub-fns (list (vec any))) (out-wasm str)) -> (vec any) (!fs !try)
+    (let* ((min-pages (let ((p (fx+ (fx/ heap-base 65536) 4))) (if (fx< p 4) 4 p)))
+           (mem-pay (cat (bstr (list 1 0)) (enc-uleb min-pages)))
+           (nglb (if has-sp 2 1))
+           (hb-idx (if has-sp 1 0))
+           (sp-g (if has-sp (cat (bstr (list 127 1 65)) (enc-sleb 65536) (bstr (list 11))) ""))
+           (hb-g (cat (bstr (list 127 0 65)) (enc-sleb heap-base) (bstr (list 11))))
+           (glb-pay (cat (enc-uleb nglb) sp-g hb-g))
+           (exp-hdr (cat (enc-uleb (fx+ (len pub-fns) 2))
+                         (enc-name "memory") (bstr (list 2 0))
+                         (enc-name "__heap_base") (bstr (list 3)) (enc-uleb hb-idx)))
+           (exp-pay (emit-fn-exports pub-fns (strbuf-push-str! (strbuf-new 128) exp-hdr)))
+           (data-sec (if (pairp datas)
+                       (enc-sec 11 (emit-data-loop datas seg-addrs
+                                     (strbuf-push-str! (strbuf-new 256) (enc-uleb (len datas)))))
+                       ""))
+           (dcnt-sec (if (fx>= (at s-dcnt 0) 0)
+                       (enc-sec 12 (bslice bs (at s-dcnt 1) (at s-dcnt 2)))
+                       ""))
+           (feat-sec (if (fx>= (at s-feat 0) 0)
+                       (enc-sec 0 (cat (enc-name "target_features")
+                                       (bslice bs (at s-feat 1) (at s-feat 2))))
+                       ""))
+           (final-bytes (cat (bstr (list 0 97 115 109 1 0 0 0))
+                             (enc-sec 1 (bslice bs (at s-type 1) (at s-type 2)))
+                             (enc-sec 3 (bslice bs (at s-func 1) (at s-func 2)))
+                             (enc-sec 5 mem-pay)
+                             (enc-sec 6 glb-pay)
+                             (enc-sec 7 exp-pay)
+                             dcnt-sec
+                             (enc-sec 10 patched-code)
+                             data-sec
+                             feat-sec))
+           (wok (sh/write-atomic out-wasm final-bytes nil)))
+      (if (not wok)
+        (vec nil nil (cat "failed to write linked wasm module: " out-wasm))
+        (vec t pub-fns ""))))
+
+  ;; Converts a list to an O(1)-indexed vector in linear time.
+  (def- list->vec-loop ((xs (list any)) (v (vec any))) -> (vec any)
+    (if (null xs) v (list->vec-loop (cdr xs) (vec-push v (car xs)))))
+
+  (def- list->i64vec-loop ((xs (list i64)) (v (vec i64))) -> (vec i64)
+    (if (null xs) v (list->i64vec-loop (cdr xs) (vec-push v (car xs)))))
+
+  ;; Rejects unsupported relocation sections (e.g. reloc.DATA) and duplicate standard/linking sections.
+  (def- check-sections-strict ((secs (list (vec any))) (seen (map str bool))) -> str
+    (if (null secs)
+      ""
+      (let* ((sc (car secs))
+             (id (at sc 0))
+             (nm (at sc 3)))
+        (cond
+          ((and (fx= id 0) (s/starts-with nm "reloc.") (not (equal nm "reloc.CODE")))
+           (cat "unsupported wasm relocation section: " nm))
+          ((and (fx= id 0) (or (equal nm "linking") (equal nm "reloc.CODE") (equal nm "target_features"))
+                (has seen (cat "c:" nm)))
+           (cat "duplicate wasm custom section: " nm))
+          ((and (fx> id 0) (has seen (cat "s:" (str id))))
+           (cat "duplicate wasm standard section id: " (str id)))
+          (t
+           (let ((k (if (fx= id 0) (cat "c:" nm) (cat "s:" (str id)))))
+             (check-sections-strict (cdr secs) (put seen k t))))))))
+
+  ;; Links a freestanding wasm32-none .o file at obj-path into a standalone runnable .wasm at out-wasm.
+  ;; Returns #(ok exported-fn-syms err-msg).
+  (def link-wasm32-obj ((obj-path str) (out-wasm str)) -> (vec any) (!fs-ro !fs !try)
+    (let ((bs (read-file obj-path)))
+      (if (or (fx< (len bs) 8)
+              (not (and (fx= (at bs 0) 0) (fx= (at bs 1) 97) (fx= (at bs 2) 115) (fx= (at bs 3) 109)
+                        (fx= (at bs 4) 1) (fx= (at bs 5) 0) (fx= (at bs 6) 0) (fx= (at bs 7) 0))))
+        (vec nil nil (cat "not a valid Wasm32 v1 object file: " obj-path))
+        (let ((ps (parse-secs-loop bs 8 (len bs) 0 nil)))
+          (if (not (at ps 0))
+            (vec nil nil (at ps 2))
+            (let* ((secs (at ps 1))
+                   (sec-err (check-sections-strict secs (map)))
+                   (s-type (find-sec secs 1 ""))
+                   (s-imp (find-sec secs 2 ""))
+                   (s-func (find-sec secs 3 ""))
+                   (s-dcnt (find-sec secs 12 ""))
+                   (s-code (find-sec secs 10 ""))
+                   (s-data (find-sec secs 11 ""))
+                   (s-link (find-sec secs 0 "linking"))
+                   (s-relc (find-sec secs 0 "reloc.CODE"))
+                   (s-feat (find-sec secs 0 "target_features"))
+                   (imp-r (if (fx>= (at s-imp 0) 0)
+                            (let ((cr (read-uleb bs (at s-imp 1) (at s-imp 2) 0 0)))
+                              (if (not (at cr 0))
+                                (vec nil nil "malformed wasm IMPORT count")
+                                (parse-imports-loop bs (at cr 2) (at s-imp 2) (at cr 1) nil)))
+                            (vec t nil ""))))
+              (cond
+                ((fx> (len sec-err) 0) (vec nil nil sec-err))
+                ((not (at imp-r 0)) (vec nil nil (at imp-r 2)))
+                ((or (fx< (at s-type 0) 0) (fx< (at s-func 0) 0) (fx< (at s-code 0) 0) (fx< (at s-link 0) 0))
+                 (vec nil nil "wasm32-none .o missing required type/func/code/linking section"))
+                (t
+                 (let ((lr0 (read-uleb bs (at s-link 1) (at s-link 2) 0 0)))
+                   (cond
+                     ((not (at lr0 0)) (vec nil nil "malformed wasm linking metadata version"))
+                     ((not (fx= (at lr0 1) 2))
+                      (vec nil nil (cat "unsupported wasm linking metadata version: " (str (at lr0 1)))))
+                     (t
+                      (let ((lp (parse-linking-loop bs (at lr0 2) (at s-link 2) nil nil)))
+                        (if (not (at lp 0))
+                          (vec nil nil (at lp 3))
+                          (let* ((syms (at lp 1))
+                                 (segs (at lp 2))
+                                 (dr (if (fx>= (at s-data 0) 0)
+                                       (let ((cr (read-uleb bs (at s-data 1) (at s-data 2) 0 0)))
+                                         (if (not (at cr 0))
+                                           (vec nil nil "malformed wasm DATA count")
+                                           (parse-data-loop bs (at cr 2) (at s-data 2) (at cr 1) nil)))
+                                       (vec t nil ""))))
+                            (if (not (at dr 0))
+                              (vec nil nil (at dr 2))
+                              (let* ((datas (at dr 1))
+                                     (lay (layout-data-loop datas segs 65536 nil)))
+                                (if (not (at lay 0))
+                                  (vec nil nil (at lay 3))
+                                  (let* ((seg-addrs (at lay 1))
+                                         (heap-base (at lay 2))
+                                         (rr (if (fx>= (at s-relc 0) 0)
+                                               (let* ((r0 (read-uleb bs (at s-relc 1) (at s-relc 2) 0 0))
+                                                      (r1 (if (at r0 0) (read-uleb bs (at r0 2) (at s-relc 2) 0 0) (vec nil 0 0 ""))))
+                                                 (cond
+                                                   ((not (at r1 0)) (vec nil nil "malformed reloc.CODE header"))
+                                                   ((not (fx= (at r0 1) (at s-code 4)))
+                                                    (vec nil nil "reloc.CODE target section index does not match CODE section"))
+                                                   (t (parse-relocs-loop bs (at r1 2) (at s-relc 2) (at r1 1) nil))))
+                                               (vec t nil ""))))
+                                    (if (not (at rr 0))
+                                      (vec nil nil (at rr 2))
+                                      (let* ((raw-code (bslice bs (at s-code 1) (at s-code 2)))
+                                             (patched (patch-code-loop raw-code 0 (at rr 1) (list->vec-loop syms (vec))
+                                                        (list->i64vec-loop seg-addrs (vec)) heap-base
+                                                        (strbuf-new (len raw-code)))))
+                                        (if (not (at patched 0))
+                                          (vec nil nil (at patched 2))
+                                          (write-linked-wasm bs s-type s-func s-dcnt s-feat (at patched 1)
+                                            datas seg-addrs heap-base (at imp-r 1)
+                                            (collect-pub-fns syms nil) out-wasm)))))))))))))))))))))))

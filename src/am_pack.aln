@@ -1,0 +1,357 @@
+;;; src/am_pack.aln -- Zero-C distribution packager for alien-migrate (`alien-migrate pack`).
+;;; Produces PEP 427 cp311-abi3 Python wheels (.whl), dual CJS+ESM Node.js prebuild packages,
+;;; and WebAssembly npm packages with zero setuptools/wheel/node-gyp/C, target-aware strict
+;;; version validation, export-complete smoke checks, 0755 permissions, and immutable npm dirs.
+(module am_pack
+  (export pack-slice valid-pack-ver-p valid-semver-p)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+
+  ;; Scans dot-separated numeric version segments forbidding leading zeros (e.g. "01") and path chars.
+  (def- ver-scan-loop ((s0 str) (i i64) (n i64) (dots i64) (seg-len i64) (seg-lead-zero bool)
+                       (min-dots i64) (max-dots i64)) -> bool
+    (if (fx>= i n)
+      (and (fx>= dots min-dots) (fx<= dots max-dots) (fx> seg-len 0))
+      (let ((b (at s0 i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (if (and seg-lead-zero (fx> seg-len 0))
+             nil
+             (ver-scan-loop s0 (fx+ i 1) n dots (fx+ seg-len 1) (and (fx= seg-len 0) (fx= b 48)) min-dots max-dots)))
+          ((and (fx= b 46) (fx> seg-len 0))
+           (ver-scan-loop s0 (fx+ i 1) n (fx+ dots 1) 0 nil min-dots max-dots))
+          (t nil)))))
+
+  ;; Strict SemVer MAJOR.MINOR.PATCH (no leading zeros) for Node and Wasm npm packages.
+  (def valid-semver-p ((ver str)) -> bool
+    (and (fx> (len ver) 0) (fx<= (len ver) 32) (ver-scan-loop ver 0 (len ver) 0 0 nil 2 2)))
+
+  ;; Strict numeric PEP 440 MAJOR.MINOR[.PATCH[.MICRO]] (no leading zeros) for Python wheels.
+  (def valid-pack-ver-p ((ver str)) -> bool
+    (and (fx> (len ver) 0) (fx<= (len ver) 32) (ver-scan-loop ver 0 (len ver) 0 0 nil 1 3)))
+
+  (def- py-dist-norm-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (cond
+          ((and (fx>= b 65) (fx<= b 90)) (py-dist-norm-loop s0 (fx+ i 1) n (strbuf-push-byte! sb (fx+ b 32))))
+          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
+           (py-dist-norm-loop s0 (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t (py-dist-norm-loop s0 (fx+ i 1) n (strbuf-push-byte! sb 95)))))))
+
+  (def- py-dist-name ((nm str)) -> str
+    (py-dist-norm-loop nm 0 (len nm) (strbuf-new (len nm))))
+
+  (def- npm-name-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (cond
+          ((and (fx>= b 65) (fx<= b 90)) (npm-name-loop s0 (fx+ i 1) n (strbuf-push-byte! sb (fx+ b 32))))
+          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
+           (npm-name-loop s0 (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t (npm-name-loop s0 (fx+ i 1) n (strbuf-push-byte! sb 45)))))))
+
+  ;; Encodes manifest [host-name, c-name] export pairs as JSON for pack-time stale-build detection.
+  (def- export-pairs-json ((fs (list sp/FnSpec)) (acc (vec any))) -> str
+    (if (null fs)
+      (j/encode acc)
+      (let ((f (car fs)))
+        (export-pairs-json (cdr fs) (vec-push acc (vec (sp/fnspec-host-name f) (sp/fnspec-c-name f)))))))
+
+  ;; Resolves relative path p against spec-dir unless p is absolute or empty.
+  (def- resolve-spec-rel ((spec-dir str) (p str)) -> str
+    (cond
+      ((fx= (len p) 0) "")
+      ((s/starts-with p "/") p)
+      (t (sh/path-join spec-dir p))))
+
+  ;; Resolves optional als-extra matching build's exact search order (spec-dir first, then out-dir fallback).
+  (def- resolve-pack-als-extra ((spec-dir str) (out-dir str) (aex-rel str)) -> str (!fs-ro !try)
+    (if (fx= (len aex-rel) 0)
+      ""
+      (let ((p1 (resolve-spec-rel spec-dir aex-rel))
+            (p2 (sh/path-join out-dir aex-rel)))
+        (cond
+          ((sh/exists-p p1) p1)
+          ((sh/exists-p p2) p2)
+          (t p1)))))
+
+  ;; Packages a built Python abi3 slice into a PEP 427 cp311-abi3 wheel (.whl) staged privately and verified before publish.
+  (def- pack-python-wheel ((spec sp/SliceSpec) (src-path str) (aex-path str) (out-dir str) (dist-dir str) (ver str) (py-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((nm (sp/slicespec-name spec))
+           (hmod (sp/slicespec-host-module spec))
+           (dist-nm (py-dist-name nm))
+           (so-name (cat "_" nm "_alien.abi3.so"))
+           (py-name (cat hmod ".py"))
+           (pyi-name (cat hmod ".pyi"))
+           (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
+           (exp-fp (sp/spec-abi-fingerprint spec))
+           (code (cat
+                   "import base64, hashlib, json, os, platform, stat, sys, tempfile, zipfile, importlib.util\n"
+                   "out_dir, dist_dir, dist_nm, ver, so_name, py_name, pyi_name, hmod, exp_json, exp_fp, src_p, aex_p = sys.argv[1:13]\n"
+                   "pairs = json.loads(exp_json)\n"
+                   "out_dir = os.path.abspath(out_dir)\n"
+                   "dist_dir = os.path.abspath(dist_dir)\n"
+                   "rcpt_p = os.path.join(out_dir, 'build_receipt.json')\n"
+                   "if not os.path.isfile(rcpt_p): raise SystemExit(f'missing build_receipt.json in {out_dir}; rebuild before pack')\n"
+                   "rcpt = json.load(open(rcpt_p, 'r', encoding='utf-8'))\n"
+                   "if rcpt.get('abi_fingerprint') != exp_fp: raise SystemExit('stale build receipt: ABI fingerprint does not match manifest (rebuild first)')\n"
+                   "def read_reg(p, lbl):\n"
+                   "    try: st = os.stat(p)\n"
+                   "    except OSError: raise SystemExit(f'{lbl} not found: {p}')\n"
+                   "    if not stat.S_ISREG(st.st_mode): raise SystemExit(f'{lbl} is not a regular file: {p}')\n"
+                   "    return open(p, 'rb').read()\n"
+                   "sh = hashlib.sha256()\n"
+                   "sb = read_reg(src_p, 'manifest kernel source')\n"
+                   "sh.update(f'src:{len(sb)}:'.encode('ascii') + sb + b'\\n')\n"
+                   "if aex_p:\n"
+                   "    eb = read_reg(aex_p, 'manifest als-extra source')\n"
+                   "    sh.update(f'extra:{len(eb)}:'.encode('ascii') + eb + b'\\n')\n"
+                   "else:\n"
+                   "    sh.update(b'extra:none\\n')\n"
+                   "if rcpt.get('source_sha256') != sh.hexdigest(): raise SystemExit('stale build receipt: kernel source bytes changed since build (rebuild first)')\n"
+                   "so_p = os.path.join(out_dir, so_name)\n"
+                   "py_p = os.path.join(out_dir, py_name)\n"
+                   "pyi_p = os.path.join(out_dir, pyi_name)\n"
+                   "if not os.path.isfile(so_p): raise SystemExit(f'missing built abi3 extension: {so_p}')\n"
+                   "if not os.path.isfile(py_p): raise SystemExit(f'missing built Python wrapper: {py_p}')\n"
+                   "sys_name = platform.system().lower()\n"
+                   "mach = platform.machine().lower()\n"
+                   "if sys_name == 'darwin' and mach in ('arm64', 'aarch64'): plat = 'macosx_14_0_arm64'\n"
+                   "elif sys_name == 'darwin' and mach in ('x86_64', 'amd64'): plat = 'macosx_14_0_x86_64'\n"
+                   "elif sys_name == 'linux' and mach in ('aarch64', 'arm64'): plat = 'linux_aarch64'\n"
+                   "elif sys_name == 'linux' and mach in ('x86_64', 'amd64'): plat = 'linux_x86_64'\n"
+                   "else: plat = f'{sys_name}_{mach}'\n"
+                   "if os.path.islink(dist_dir): raise SystemExit(f'refusing symlink dist-dir: {dist_dir}')\n"
+                   "os.makedirs(dist_dir, exist_ok=True)\n"
+                   "whl_name = f'{dist_nm}-{ver}-cp311-abi3-{plat}.whl'\n"
+                   "whl_path = os.path.join(dist_dir, whl_name)\n"
+                   "if os.path.islink(whl_path) or os.path.isdir(whl_path): raise SystemExit(f'refusing non-file destination: {whl_path}')\n"
+                   "di = f'{dist_nm}-{ver}.dist-info'\n"
+                   "meta = f'Metadata-Version: 2.1\\nName: {dist_nm}\\nVersion: {ver}\\nSummary: Zero-C Alien abi3 extension ({hmod})\\nRequires-Python: >=3.11\\n'\n"
+                   "wheel_txt = f'Wheel-Version: 1.0\\nGenerator: alien-migrate\\nRoot-Is-Purelib: false\\nTag: cp311-abi3-{plat}\\n'\n"
+                   "entries = [(py_name, open(py_p, 'rb').read(), 0o644), (so_name, open(so_p, 'rb').read(), 0o755)]\n"
+                   "if os.path.isfile(pyi_p): entries.append((pyi_name, open(pyi_p, 'rb').read(), 0o644))\n"
+                   "entries.append((f'{di}/METADATA', meta.encode('utf-8'), 0o644))\n"
+                   "entries.append((f'{di}/WHEEL', wheel_txt.encode('utf-8'), 0o644))\n"
+                   "rec_lines = []\n"
+                   "for arc, data, _ in entries:\n"
+                   "    h = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')\n"
+                   "    rec_lines.append(f'{arc},sha256={h},{len(data)}')\n"
+                   "rec_lines.append(f'{di}/RECORD,,')\n"
+                   "entries.append((f'{di}/RECORD', ('\\n'.join(rec_lines) + '\\n').encode('utf-8'), 0o644))\n"
+                   "with tempfile.TemporaryDirectory(prefix='.am-whl-stg-', dir=dist_dir) as stg:\n"
+                   "    stg_whl = os.path.join(stg, whl_name)\n"
+                   "    with zipfile.ZipFile(stg_whl, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
+                   "        for arc, data, mode in entries:\n"
+                   "            zi = zipfile.ZipInfo(arc, date_time=(2026, 1, 1, 0, 0, 0))\n"
+                   "            zi.external_attr = (mode & 0xFFFF) << 16\n"
+                   "            zf.writestr(zi, data)\n"
+                   "    with zipfile.ZipFile(stg_whl, 'r') as zf:\n"
+                   "        if zf.testzip() is not None: raise SystemExit('wheel CRC verification failed')\n"
+                   "        chk_dir = os.path.join(stg, 'chk')\n"
+                   "        os.mkdir(chk_dir)\n"
+                   "        zf.extractall(chk_dir)\n"
+                   "        sys.path.insert(0, chk_dir)\n"
+                   "        sp = importlib.util.spec_from_file_location(hmod, os.path.join(chk_dir, py_name))\n"
+                   "        mod = importlib.util.module_from_spec(sp)\n"
+                   "        sp.loader.exec_module(mod)\n"
+                   "        if getattr(mod, 'BACKEND', None) != 'alien': raise SystemExit('wheel smoke import failed')\n"
+                   "        for hn, _ in pairs:\n"
+                   "            if not callable(getattr(mod, hn, None)): raise SystemExit(f'stale build missing spec export: {hn}')\n"
+                   "    os.replace(stg_whl, whl_path)\n"
+                   "print(json.dumps({'artifact': whl_path, 'format': 'wheel', 'tag': f'cp311-abi3-{plat}', 'bytes': os.path.getsize(whl_path)}))\n"))
+           (r (sh/exec-cmd (list py-bin "-c" code out-dir dist-dir dist-nm ver so-name py-name pyi-name hmod exp-json exp-fp src-path aex-path) "")))
+      (if (fx= (at r 0) 0)
+        (vec t (s/trim (at r 1)) "")
+        (vec nil "" (cat "python wheel pack failed: " (s/trim (at r 2)))))))
+
+  ;; Atomic single-rename publish into an immutable version directory with 0755 permissions.
+  (def- npm-atomic-publish-js () -> str
+    (cat
+      "function publishDir(stgDir, pkgDir) {\n"
+      "  try {\n"
+      "    fs.lstatSync(pkgDir);\n"
+      "    throw new Error('refusing to overwrite existing version package directory (bump --version or remove it first): ' + pkgDir);\n"
+      "  } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+      "  fs.chmodSync(stgDir, 0o755);\n"
+      "  fs.renameSync(stgDir, pkgDir);\n"
+      "}\n"))
+
+  ;; Shared JS helper computing source_sha256 identically to Python/build over regular files and validating build_receipt.json.
+  (def- npm-check-receipt-js () -> str
+    (cat
+      "function readRegFile(p, label) {\n"
+      "  let st;\n"
+      "  try { st = fs.statSync(p); } catch { console.error(label + ' not found: ' + p); process.exit(1); }\n"
+      "  if (!st.isFile()) { console.error(label + ' is not a regular file: ' + p); process.exit(1); }\n"
+      "  return fs.readFileSync(p);\n"
+      "}\n"
+      "function checkReceipt(outDir, expFp, srcP, aexP) {\n"
+      "  const crypto = require('crypto');\n"
+      "  const rcpt = path.join(outDir, 'build_receipt.json');\n"
+      "  const rcptObj = JSON.parse(readRegFile(rcpt, 'build_receipt.json').toString('utf8'));\n"
+      "  if (rcptObj.abi_fingerprint !== expFp) { console.error('stale build receipt: ABI fingerprint does not match manifest (rebuild first)'); process.exit(1); }\n"
+      "  const h = crypto.createHash('sha256');\n"
+      "  const sb = readRegFile(srcP, 'manifest kernel source');\n"
+      "  h.update('src:' + sb.length + ':'); h.update(sb); h.update('\\n');\n"
+      "  if (aexP) {\n"
+      "    const eb = readRegFile(aexP, 'manifest als-extra source');\n"
+      "    h.update('extra:' + eb.length + ':'); h.update(eb); h.update('\\n');\n"
+      "  } else { h.update('extra:none\\n'); }\n"
+      "  if (rcptObj.source_sha256 !== h.digest('hex')) { console.error('stale build receipt: kernel source bytes changed since build (rebuild first)'); process.exit(1); }\n"
+      "  return rcpt;\n"
+      "}\n"))
+
+  ;; Packages a built Node.js N-API v8 slice into a dual CJS+ESM npm prebuild package staged privately and verified before publish.
+  (def- pack-node-pkg ((spec sp/SliceSpec) (src-path str) (aex-path str) (out-dir str) (dist-dir str) (ver str) (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((nm (sp/slicespec-name spec))
+           (hmod (sp/slicespec-host-module spec))
+           (pkg-nm (npm-name-loop nm 0 (len nm) (strbuf-new (len nm))))
+           (so-name (cat "_" nm "_alien.node"))
+           (esm-only (if (sp/slicespec-esm spec) "1" "0"))
+           (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
+           (exp-fp (sp/spec-abi-fingerprint spec))
+           (code (cat
+                   "const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
+                   (npm-atomic-publish-js)
+                   (npm-check-receipt-js)
+                   "const [outRaw, distRaw, pkgNm, ver, soName, hmod, esmOnly, expJson, expFp, srcP, aexP] = process.argv.slice(1);\n"
+                   "const pairs = JSON.parse(expJson);\n"
+                   "const outDir = path.resolve(outRaw), distAbs = path.resolve(distRaw);\n"
+                   "const rcpt = checkReceipt(outDir, expFp, srcP, aexP);\n"
+                   "const soP = path.join(outDir, soName), mjsP = path.join(outDir, hmod + '.mjs'), jsP = path.join(outDir, hmod + '.js'), dtsP = path.join(outDir, hmod + '.d.ts');\n"
+                   "if (!fs.existsSync(soP)) { console.error('missing built addon: ' + soP); process.exit(1); }\n"
+                   "if (!fs.existsSync(mjsP)) { console.error('missing built ESM wrapper: ' + mjsP); process.exit(1); }\n"
+                   "const hasCjs = esmOnly !== '1';\n"
+                   "if (hasCjs && !fs.existsSync(jsP)) { console.error('missing required CJS wrapper for dual-mode manifest: ' + jsP); process.exit(1); }\n"
+                   "const hasDts = fs.existsSync(dtsP);\n"
+                   "try { if (fs.lstatSync(distAbs).isSymbolicLink()) { console.error('refusing symlink dist-dir: ' + distAbs); process.exit(1); } } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+                   "fs.mkdirSync(distAbs, { recursive: true });\n"
+                   "const pkgDir = path.join(distAbs, pkgNm + '-' + ver);\n"
+                   "const stgDir = fs.mkdtempSync(path.join(distAbs, '.am-pack-stg-'));\n"
+                   "(async () => {\n"
+                   "  try {\n"
+                   "    fs.copyFileSync(soP, path.join(stgDir, soName));\n"
+                   "    fs.copyFileSync(mjsP, path.join(stgDir, hmod + '.mjs'));\n"
+                   "    if (hasCjs) fs.copyFileSync(jsP, path.join(stgDir, hmod + '.js'));\n"
+                   "    if (hasDts) fs.copyFileSync(dtsP, path.join(stgDir, hmod + '.d.ts'));\n"
+                   "    fs.copyFileSync(rcpt, path.join(stgDir, 'build_receipt.json'));\n"
+                   "    const expDot = Object.assign(hasDts ? { types: './' + hmod + '.d.ts' } : {}, { import: './' + hmod + '.mjs' }, hasCjs ? { require: './' + hmod + '.js' } : {});\n"
+                   "    const files = [soName, hmod + '.mjs', 'build_receipt.json'].concat(hasCjs ? [hmod + '.js'] : [], hasDts ? [hmod + '.d.ts'] : []);\n"
+                   "    const pkg = Object.assign({\n"
+                   "      name: pkgNm, version: ver, description: 'Zero-C Alien Node-API v8 prebuilt addon (' + hmod + ')',\n"
+                   "      type: hasCjs ? 'commonjs' : 'module',\n"
+                   "      main: hasCjs ? './' + hmod + '.js' : './' + hmod + '.mjs',\n"
+                   "      module: './' + hmod + '.mjs',\n"
+                   "      exports: { '.': expDot },\n"
+                   "      os: [process.platform], cpu: [process.arch], files,\n"
+                   "      alienMigrate: { zeroC: true, abi: 'napi-v8' }\n"
+                   "    }, hasDts ? { types: './' + hmod + '.d.ts' } : {});\n"
+                   "    fs.writeFileSync(path.join(stgDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\\n');\n"
+                   "    if (hasCjs) {\n"
+                   "      const c = require(path.join(stgDir, hmod + '.js'));\n"
+                   "      if (c.BACKEND !== 'alien') throw new Error('CJS smoke failed');\n"
+                   "      for (const [hn] of pairs) { if (typeof c[hn] !== 'function') throw new Error('stale build missing CJS export: ' + hn); }\n"
+                   "    }\n"
+                   "    const e = await import(pathToFileURL(path.join(stgDir, hmod + '.mjs')).href);\n"
+                   "    if (e.BACKEND !== 'alien') throw new Error('ESM smoke failed');\n"
+                   "    for (const [hn] of pairs) { if (typeof e[hn] !== 'function') throw new Error('stale build missing ESM export: ' + hn); }\n"
+                   "    publishDir(stgDir, pkgDir);\n"
+                   "    console.log(JSON.stringify({ artifact: pkgDir, format: 'npm-node', dual_esm_cjs: hasCjs, os: process.platform, cpu: process.arch }));\n"
+                   "  } catch (err) {\n"
+                   "    try { fs.rmSync(stgDir, { recursive: true, force: true }); } catch {}\n"
+                   "    console.error(err.message || err); process.exit(1);\n"
+                   "  }\n"
+                   "})();\n"))
+           (r (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver so-name hmod esm-only exp-json exp-fp src-path aex-path) "")))
+      (if (fx= (at r 0) 0)
+        (vec t (s/trim (at r 1)) "")
+        (vec nil "" (cat "node npm pack failed: " (s/trim (at r 2)))))))
+
+  ;; Packages a built wasm32-none slice into a WebAssembly npm package staged privately and verified before publish.
+  (def- pack-wasm-pkg ((spec sp/SliceSpec) (src-path str) (out-dir str) (dist-dir str) (ver str) (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((nm (sp/slicespec-name spec))
+           (hmod (sp/slicespec-host-module spec))
+           (pkg-nm (npm-name-loop nm 0 (len nm) (strbuf-new (len nm))))
+           (wasm-name (cat nm ".wasm"))
+           (exp-json (export-pairs-json (sp/slicespec-exports spec) (vec)))
+           (exp-fp (sp/spec-abi-fingerprint spec))
+           (code (cat
+                   "const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
+                   (npm-atomic-publish-js)
+                   (npm-check-receipt-js)
+                   "const [outRaw, distRaw, pkgNm, ver, wasmName, hmod, expJson, expFp, srcP] = process.argv.slice(1);\n"
+                   "const pairs = JSON.parse(expJson);\n"
+                   "const outDir = path.resolve(outRaw), distAbs = path.resolve(distRaw);\n"
+                   "const rcpt = checkReceipt(outDir, expFp, srcP, '');\n"
+                   "const wp = path.join(outDir, wasmName), mjsP = path.join(outDir, hmod + '.mjs'), cjsP = path.join(outDir, hmod + '.cjs'), dtsP = path.join(outDir, hmod + '.d.ts');\n"
+                   "if (!fs.existsSync(wp)) { console.error('missing built wasm: ' + wp); process.exit(1); }\n"
+                   "if (!fs.existsSync(mjsP) || !fs.existsSync(cjsP)) { console.error('missing built wasm wrappers in ' + outDir); process.exit(1); }\n"
+                   "const hasDts = fs.existsSync(dtsP);\n"
+                   "try { if (fs.lstatSync(distAbs).isSymbolicLink()) { console.error('refusing symlink dist-dir: ' + distAbs); process.exit(1); } } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+                   "fs.mkdirSync(distAbs, { recursive: true });\n"
+                   "const pkgDir = path.join(distAbs, pkgNm + '-' + ver);\n"
+                   "const stgDir = fs.mkdtempSync(path.join(distAbs, '.am-pack-stg-'));\n"
+                   "(async () => {\n"
+                   "  try {\n"
+                   "    fs.copyFileSync(wp, path.join(stgDir, wasmName));\n"
+                   "    fs.copyFileSync(mjsP, path.join(stgDir, hmod + '.mjs'));\n"
+                   "    fs.copyFileSync(cjsP, path.join(stgDir, hmod + '.cjs'));\n"
+                   "    if (hasDts) fs.copyFileSync(dtsP, path.join(stgDir, hmod + '.d.ts'));\n"
+                   "    fs.copyFileSync(rcpt, path.join(stgDir, 'build_receipt.json'));\n"
+                   "    const expDot = Object.assign(hasDts ? { types: './' + hmod + '.d.ts' } : {}, { import: './' + hmod + '.mjs', require: './' + hmod + '.cjs' });\n"
+                   "    const files = [wasmName, hmod + '.mjs', hmod + '.cjs', 'build_receipt.json'].concat(hasDts ? [hmod + '.d.ts'] : []);\n"
+                   "    const pkg = Object.assign({\n"
+                   "      name: pkgNm, version: ver, description: 'Zero-C Alien WebAssembly module (' + hmod + ')',\n"
+                   "      type: 'module', main: './' + hmod + '.cjs', module: './' + hmod + '.mjs',\n"
+                   "      exports: { '.': expDot }, files,\n"
+                   "      alienMigrate: { zeroC: true, target: 'wasm32-none' }\n"
+                   "    }, hasDts ? { types: './' + hmod + '.d.ts' } : {});\n"
+                   "    fs.writeFileSync(path.join(stgDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\\n');\n"
+                   "    const c = require(path.join(stgDir, hmod + '.cjs'));\n"
+                   "    if (c.BACKEND !== 'alien-wasm') throw new Error('Wasm CJS smoke failed');\n"
+                   "    const e = await import(pathToFileURL(path.join(stgDir, hmod + '.mjs')).href);\n"
+                   "    if (e.BACKEND !== 'alien-wasm') throw new Error('Wasm ESM smoke failed');\n"
+                   "    for (const [hn, cn] of pairs) {\n"
+                   "      if (typeof c[hn] !== 'function') throw new Error('stale build missing CJS export: ' + hn);\n"
+                   "      if (typeof e[hn] !== 'function') throw new Error('stale build missing ESM export: ' + hn);\n"
+                   "      if (!c._instance || typeof c._instance.exports[cn] !== 'function') throw new Error('stale build missing wasm export: ' + cn);\n"
+                   "    }\n"
+                   "    publishDir(stgDir, pkgDir);\n"
+                   "    console.log(JSON.stringify({ artifact: pkgDir, format: 'npm-wasm', wasm_bytes: fs.statSync(path.join(pkgDir, wasmName)).size }));\n"
+                   "  } catch (err) {\n"
+                   "    try { fs.rmSync(stgDir, { recursive: true, force: true }); } catch {}\n"
+                   "    console.error(err.message || err); process.exit(1);\n"
+                   "  }\n"
+                   "})();\n"))
+           (r (sh/exec-cmd (list node-bin "-e" code out-dir dist-dir pkg-nm ver wasm-name hmod exp-json exp-fp src-path) "")))
+      (if (fx= (at r 0) 0)
+        (vec t (s/trim (at r 1)) "")
+        (vec nil "" (cat "wasm npm pack failed: " (s/trim (at r 2)))))))
+
+  ;; Packs a built migration slice in out-dir into dist-dir for target python|node|wasm (verifying ABI fingerprint and source_sha256).
+  (def pack-slice ((spec sp/SliceSpec) (spec-path str) (out-dir str) (dist-dir str) (ver str)
+                   (py-bin str) (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((tgt (sp/slicespec-target spec))
+           (spec-dir (sh/dirname spec-path))
+           (src-path (resolve-spec-rel spec-dir (sp/slicespec-source spec)))
+           (aex-path (resolve-pack-als-extra spec-dir out-dir (sp/slicespec-als-extra spec))))
+      (cond
+        ((equal tgt "python")
+         (if (not (valid-pack-ver-p ver))
+           (vec nil "" (cat "invalid PEP 440 --version (expected numeric MAJOR.MINOR[.PATCH[.MICRO]] without leading zeros): " ver))
+           (pack-python-wheel spec src-path aex-path out-dir dist-dir ver py-bin)))
+        ((or (equal tgt "node") (equal tgt "wasm"))
+         (cond
+           ((not (valid-semver-p ver))
+            (vec nil "" (cat "invalid SemVer --version for npm package (expected MAJOR.MINOR.PATCH without leading zeros): " ver)))
+           ((equal tgt "node")
+            (pack-node-pkg spec src-path aex-path out-dir dist-dir ver node-bin))
+           (t (pack-wasm-pkg spec src-path out-dir dist-dir ver node-bin))))
+        (t (vec nil "" (cat "pack unsupported for target: " tgt))))))
+)

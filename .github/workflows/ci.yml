@@ -10,17 +10,167 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  detect-changes:
+    name: Detect code vs docs-only changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+      base_sha: ${{ steps.filter.outputs.base_sha }}
+      head_sha: ${{ steps.filter.outputs.head_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          EFF_HEAD="$HEAD_SHA"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
+            EFF_HEAD="$PR_HEAD_SHA"
+          fi
+          echo "head_sha=$EFF_HEAD" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "base_sha=" >> "$GITHUB_OUTPUT"
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="$PUSH_BEFORE"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            BASE="$PR_BASE_SHA"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "base_sha=" >> "$GITHUB_OUTPUT"
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "base_sha=$BASE" >> "$GITHUB_OUTPUT"
+          if ! CHANGED="$(git diff --no-renames --name-only "$BASE" "$EFF_HEAD")"; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$CHANGED" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NON_DOC="$(printf '%s\n' "$CHANGED" | grep -Ev '^(README\.md|docs/.*\.md|docs/assets/.*\.svg)$' || true)"
+          if [ -n "$NON_DOC" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs-check:
+    name: Docs, SVG, and Commit Range Hygiene Check
+    needs: [detect-changes]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate docs, SVGs, and commit range (ASCII, IP/UUID/secret hygiene, XML, relative links, no scripts or tables)
+        env:
+          CHECK_BASE: ${{ needs.detect-changes.outputs.base_sha }}
+          CHECK_HEAD: ${{ needs.detect-changes.outputs.head_sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, xml.etree.ElementTree as ET
+          ip_subs = ("." + "internal.", "." + "corp.", "corp" + ".local", "intra" + "net.")
+          uuid_re = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])")
+          hp_alt = "|".join(("/" + "home/", "/" + "Users/", "/" + "data/" + "repos/", "/" + "data/" + "u" + "sers/"))
+          home_re = re.compile(r"(?:^|[^A-Za-z0-9._~%/-])(?:" + hp_alt + r")([A-Za-z0-9._-]+)")
+          sp_alt = "|".join(("gh" + "p_", "gh" + "o_", "gh" + "u_", "gh" + "s_", "gh" + "r_", "A" + "KIA", "A" + "SIA"))
+          secret_re = re.compile(r"-----BEGIN (?:ENCRYPTED |RSA |DSA |OPENSSH |EC |PGP )?" + "PRIVATE KEY" + r"|\b(?:" + sp_alt + r")[A-Za-z0-9_]{16,}")
+          def check_hygiene(label, txt):
+              lo = txt.lower()
+              for sub in ip_subs:
+                  if sub in lo:
+                      raise SystemExit(f"IP hygiene violation ({sub}) in {label}")
+              if uuid_re.search(txt):
+                  raise SystemExit(f"UUID hygiene violation in {label}")
+              for m in home_re.finditer(txt):
+                  if m.group(1).lower() not in ("user", "username", "runner"):
+                      raise SystemExit(f"Local workstation path leak in {label}")
+              if secret_re.search(txt):
+                  raise SystemExit(f"Secret token/key leak in {label}")
+          for root, _, files in os.walk("."):
+              if "/.git" in root or root == "./.git":
+                  continue
+              for fn in files:
+                  if not (fn.endswith(".md") or fn.endswith(".svg")):
+                      continue
+                  p = os.path.join(root, fn)
+                  raw = open(p, "rb").read()
+                  if not all(b < 128 for b in raw):
+                      raise SystemExit(f"Non-ASCII byte in {p}")
+                  txt = raw.decode("ascii")
+                  check_hygiene(p, txt)
+                  if fn.endswith(".svg"):
+                      doc = ET.fromstring(raw)
+                      for el in doc.iter():
+                          tag = el.tag.split("}")[-1].lower()
+                          if tag == "script":
+                              raise SystemExit(f"Forbidden <script> tag in {p}")
+                          for k in el.attrib:
+                              if k.lower().startswith("on"):
+                                  raise SystemExit(f"Forbidden event attribute {k} in {p}")
+                  else:
+                      if re.search(r"^\s*\|[-:| ]+\|\s*$", txt, re.M):
+                          raise SystemExit(f"Markdown table separator in {p}")
+                      base = os.path.dirname(p) or "."
+                      refs = re.findall(r'(?:srcset|src)="([^"]+)"', txt) + re.findall(r'\]\(([^)]+)\)', txt)
+                      for ref in refs:
+                          ref = ref.strip()
+                          if not ref or ref.startswith(("http://", "https://", "mailto:", "#")):
+                              continue
+                          path_part = ref.split("#", 1)[0].split("?", 1)[0]
+                          if not path_part:
+                              continue
+                          target = os.path.normpath(os.path.join(base, path_part))
+                          if not os.path.exists(target):
+                              raise SystemExit(f"Broken relative link in {p}: {ref} -> {target}")
+          base_sha = os.environ.get("CHECK_BASE", "").strip()
+          head_sha = os.environ.get("CHECK_HEAD", "").strip() or "HEAD"
+          rev_args = [f"{base_sha}..{head_sha}"] if base_sha else [head_sha]
+          shas = [s for s in subprocess.check_output(["git", "rev-list"] + rev_args, text=True).splitlines() if s.strip()]
+          if not shas:
+              shas = [subprocess.check_output(["git", "rev-parse", head_sha], text=True).strip()]
+          for sha in shas:
+              meta = subprocess.check_output(["git", "show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%B", sha], text=True)
+              if not all(ord(c) < 128 for c in meta):
+                  raise SystemExit(f"Non-ASCII character in commit {sha[:12]} metadata/message")
+              check_hygiene(f"commit {sha[:12]}", meta)
+          print(f"Docs, SVG, and commit-range hygiene check: PASS ({len(shas)} commit(s) scanned)")
+          PY
+
   bootstrap-alien:
     name: Bootstrap pinned Alien and cross-seeds
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.code_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:

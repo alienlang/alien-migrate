@@ -252,7 +252,7 @@ check:
 	  xargs -0 sh -c 'fmt="$$1"; shift; if [ "$$#" -gt 0 ]; then "$$fmt" --check -- "$$@"; fi' _ "$(ALIEN_FMT)"
 
 # Run repository Pure-Alien unit, bridge, verification, renderer, and pilot tests.
-test: check
+test: build check
 	@set -eu; \
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
 	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src --lib-dir examples/tomli_pilot \

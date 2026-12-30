@@ -150,7 +150,7 @@
       "const fs = require('fs');\n"
       "const path = require('path');\n"
       "const { isDeepStrictEqual } = require('util');\n"
-      "const [nodePath, setupCode, baseStmt, alienStmt, roundsS, innerS, label, outJson] = process.argv.slice(1);\n"
+      "const [nodePath, setupCode, baseStmt, alienStmt, roundsS, innerS, label, outJson, tgtLabel] = process.argv.slice(1);\n"
       "const rounds = parseInt(roundsS, 10), inner = parseInt(innerS, 10);\n"
       "if (nodePath) {\n"
       "  process.env.NODE_PATH = nodePath + (process.env.NODE_PATH ? path.delimiter + process.env.NODE_PATH : '');\n"
@@ -177,7 +177,7 @@
       "const h1 = process.memoryUsage().heapUsed; fnAlien(); const ha = process.memoryUsage().heapUsed - h1;\n"
       "const memRed = (hb > 0 && ha >= 0) ? Math.round((((hb - ha) / hb) * 100.0) * 100) / 100 : null;\n"
       "fs.writeFileSync(outJson, JSON.stringify({\n"
-      "  target: 'node', label, rounds, inner,\n"
+      "  target: tgtLabel || 'node', label, rounds, inner,\n"
       "  baseline_median_ms: medB, alien_median_ms: medA,\n"
       "  speedup_x: Math.round(speedup * 1e6) / 1e6,\n"
       "  wall_reduction_pct: Math.round(pctFaster * 1e4) / 1e4,\n"
@@ -187,15 +187,17 @@
       "  calls_measured: false,\n"
       "}), 'utf8');\n"))
 
-  ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark (python or node) and returns #(ok msg json-map).
+  ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark (python, node, or wasm) and returns #(ok msg json-map).
   (def run-ab-bench ((target str) (host-bin str) (host-path str) (setup-code str)
                      (base-stmt str) (alien-stmt str) (rounds i64) (inner i64) (label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let ((is-py (or (equal target "python") (equal target "py")))
           (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
-                       (equal target "ts") (equal target "typescript"))))
+                       (equal target "ts") (equal target "typescript")
+                       (equal target "wasm") (equal target "wasm32"))))
       (if (not (or is-py is-node))
-        (vec nil (cat "bench target '" target "' is planned; implemented targets are python and node") (map))
+        (vec nil (cat "bench target '" target "' is planned; implemented targets are python, node, and wasm") (map))
         (let* ((bin (bld/resolve-host-bin host-bin))
+               (canon-tgt (if (or (equal target "wasm") (equal target "wasm32")) "wasm" "node"))
                (tmp (sh/mktemp-dir "am-bench-"))
                (out-j (sh/path-join tmp "bench.json"))
                (r (if is-py
@@ -205,7 +207,7 @@
                       "")
                     (sh/exec-cmd
                       (list bin "-e" (bench-node-script)
-                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
+                            host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j canon-tgt)
                       "")))
                (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
                (_rm (sh/rm-rf tmp)))
@@ -244,7 +246,7 @@
            (rds (j/jget-int m "rounds" 0))
            (inn (j/jget-int m "inner" 0))
            (tgt (j/jget-str m "target" "python"))
-           (is-node (equal tgt "node"))
+           (is-node (or (equal tgt "node") (equal tgt "wasm")))
            (nb (if is-node (j/jget-int m "baseline_net_heap_bytes" pb) pb))
            (na (if is-node (j/jget-int m "alien_net_heap_bytes" ab) ab))
            (call-line (if is-node
@@ -273,14 +275,20 @@
              (lbl (j/jget-str m "label" (cat "slice-" (str idx))))
              (tgt (j/jget-str m "target" "python"))
              (sx (j/jget-f64 m "speedup_x" 0.0))
-             (wp (j/jget-f64 m "wall_reduction_pct" 0.0))
              (pm (j/jget-f64 m "baseline_median_ms" 0.0))
              (am (j/jget-f64 m "alien_median_ms" 0.0))
+             (wp
+               (cond
+                 ((and (has m "wall_reduction_pct")
+                       (or (f64p (get m "wall_reduction_pct")) (numberp (get m "wall_reduction_pct"))))
+                  (j/jget-f64 m "wall_reduction_pct" 0.0))
+                 ((f64> pm 0.0) (f64* (f64- 1.0 (f64/ am pm)) 100.0))
+                 (t 0.0)))
              (pc (j/jget-int m "baseline_calls" 0))
              (ac (j/jget-int m "alien_calls" 0))
              (cp (j/jget-f64 m "call_reduction_pct" 0.0))
              (sp-dir (if (f64< sx 1.0) "x (slower; " "x faster ("))
-             (call-tail (if (equal tgt "node")
+             (call-tail (if (or (equal tgt "node") (equal tgt "wasm"))
                           ")"
                           (cat "; " (fmt-dir-pct cp "host calls") ": " (str pc) " -> " (str ac) ")")))
              (ln (cat "- Slice " (str idx) " (" lbl "): " (s/fmt-f64-2 sx) sp-dir

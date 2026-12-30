@@ -1,0 +1,406 @@
+;;; src/am_wasm_bridge.aln -- WebAssembly ESM (.mjs), Node CJS (.cjs), and TypeScript (.d.ts) wrapper generator.
+;;; Binds zero-C freestanding wasm32-none standalone .wasm binaries with unsigned 32-bit aligned arena,
+;;; automatic memory growth, overlapping-view aliasing protection, cross-realm TypedArray checks, and lossless i64.
+(module am_wasm_bridge
+  (export emit-wasm-mjs emit-wasm-cjs emit-wasm-dts)
+  (import str :as s)
+  (import am_spec :as sp)
+
+  (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  (def- concat-rev ((acc (list str))) -> str
+    (push-parts-loop (reverse acc) (strbuf-new 256)))
+
+  ;; Generates positional non-shadowing JS parameter names (__a0, __a1, ...).
+  (def- arg-names-loop ((n i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (s/join-nonempty (reverse acc) ", ")
+      (arg-names-loop n (fx+ i 1) (cons (cat "__a" (str i)) acc))))
+
+  (def- slice-ty-p ((ty str)) -> bool
+    (or (equal ty "bytes") (equal ty "mut-bytes")
+        (equal ty "f64-slice") (equal ty "mut-f64-slice")
+        (equal ty "i64-slice") (equal ty "mut-i64-slice")))
+
+  (def- mut-slice-ty-p ((ty str)) -> bool
+    (or (equal ty "mut-bytes") (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
+
+  (def- count-slices ((ps (list sp/ParamSpec)) (n i64) (has-mut bool)) -> (vec any)
+    (if (null ps)
+      (vec n has-mut)
+      (let ((ty (sp/paramspec-ty (car ps))))
+        (count-slices (cdr ps)
+          (if (slice-ty-p ty) (fx+ n 1) n)
+          (or has-mut (mut-slice-ty-p ty))))))
+
+  (def- emit-overlap-items ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let ((ty (sp/paramspec-ty (car ps))))
+        (if (slice-ty-p ty)
+          (emit-overlap-items (cdr ps) (fx+ idx 1)
+            (cons (cat "[__a" (str idx) ", " (if (mut-slice-ty-p ty) "true" "false") "]") acc))
+          (emit-overlap-items (cdr ps) (fx+ idx 1) acc)))))
+
+  ;; Emits JS marshalling lines for parameter p (bound to __a<idx>) into reversed acc.
+  (def- emit-param-marshal ((p sp/ParamSpec) (idx i64) (acc (list str))) -> (list str)
+    (let ((nm (sp/paramspec-name p))
+          (ty (sp/paramspec-ty p))
+          (an (cat "__a" (str idx)))
+          (pn (cat "__p" (str idx))))
+      (cond
+        ((or (equal ty "i64") (equal ty "int"))
+         (cons (cat "    const " pn " = __am_toI64(" an ", \"" nm "\");\n") acc))
+        ((equal ty "u64")
+         (cons (cat "    const " pn " = __am_toU64(" an ", \"" nm "\");\n") acc))
+        ((equal ty "f64")
+         (cons (cat "    const " pn " = __am_toF64(" an ", \"" nm "\");\n") acc))
+        ((equal ty "bool")
+         (cons (cat "    const " pn " = " an " ? 1n : 0n;\n") acc))
+        ((or (equal ty "bytes") (equal ty "mut-bytes"))
+         (cons (cat "    const " pn " = __am_pushBytes(" an ", \"" nm "\");\n") acc))
+        ((or (equal ty "f64-slice") (equal ty "mut-f64-slice"))
+         (cons (cat "    const " pn " = __am_pushF64(" an ", \"" nm "\");\n") acc))
+        ((or (equal ty "i64-slice") (equal ty "mut-i64-slice"))
+         (cons (cat "    const " pn " = __am_pushI64(" an ", \"" nm "\");\n") acc))
+        ((equal ty "str")
+         (cons (cat "    const " pn " = __am_pushStr(" an ", \"" nm "\");\n") acc))
+        (t acc))))
+
+  (def- emit-params-marshal ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (emit-params-marshal (cdr ps) (fx+ idx 1) (emit-param-marshal (car ps) idx acc))))
+
+  (def- wasm-call-args ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let ((ty (sp/paramspec-ty (car ps)))
+            (pn (cat "__p" (str idx))))
+        (if (or (slice-ty-p ty) (equal ty "str"))
+          (wasm-call-args (cdr ps) (fx+ idx 1) (cons (cat pn ".ptr, BigInt(" pn ".len)") acc))
+          (wasm-call-args (cdr ps) (fx+ idx 1) (cons pn acc))))))
+
+  ;; Emits copy-back statements for any mutable slice parameter.
+  (def- emit-mut-writebacks ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (let ((ty (sp/paramspec-ty (car ps)))
+            (an (cat "__a" (str idx)))
+            (pn (cat "__p" (str idx))))
+        (cond
+          ((equal ty "mut-bytes")
+           (emit-mut-writebacks (cdr ps) (fx+ idx 1)
+             (cons (cat "    new Uint8Array(" an ".buffer, " an ".byteOffset, " an ".byteLength).set(new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+          ((equal ty "mut-f64-slice")
+           (emit-mut-writebacks (cdr ps) (fx+ idx 1)
+             (cons (cat "    " an ".set(new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+          ((equal ty "mut-i64-slice")
+           (emit-mut-writebacks (cdr ps) (fx+ idx 1)
+             (cons (cat "    " an ".set(new BigInt64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+          (t (emit-mut-writebacks (cdr ps) (fx+ idx 1) acc))))))
+
+  (def- emit-ret-expr ((ty str)) -> str
+    (cond
+      ((equal ty "void") "    return undefined;\n")
+      ((equal ty "f64") "    return __am_res;\n")
+      ((equal ty "bool") "    return __am_res !== 0n;\n")
+      ((equal ty "u64") "    return BigInt.asUintN(64, __am_res);\n")
+      (t "    return __am_fromI64(__am_res);\n")))
+
+  ;; Emits one bound function inside __am_bind(instance) under internal __am_fn_<name> to prevent global shadowing.
+  ;; Checks err-i64 failure BEFORE mut-slice writeback and rejects overlapping or SharedArrayBuffer mutable views.
+  (def- emit-bound-fn ((f sp/FnSpec)) -> str
+    (let* ((nm (sp/fnspec-host-name f))
+           (cnm (sp/fnspec-c-name f))
+           (ps (sp/fnspec-params f))
+           (ret (sp/fnspec-ret f))
+           (np (len ps))
+           (sc (count-slices ps 0 nil))
+           (ov-line (if (at sc 1)
+                      (cat "    __am_checkOverlap([" (emit-overlap-items ps 0 nil) "]);\n")
+                      ""))
+           (a1 (cons (cat "  function __am_fn_" nm "(" (arg-names-loop np 0 nil) ") {\n"
+                          "    if (arguments.length !== " (str np) ") throw new TypeError(\"" nm " expects " (str np) " argument(s), got \" + arguments.length);\n"
+                          "    const __am_mark = __am_bump;\n"
+                          "    try {\n") nil))
+           (a2 (emit-params-marshal ps 0 a1))
+           (a2b (if (fx> (len ov-line) 0) (cons ov-line a2) a2))
+           (a3 (cons (cat "    const __am_res = __am_exp." cnm "(" (wasm-call-args ps 0 nil) ");\n") a2b))
+           (a3b (if (equal ret "err-i64")
+                  (cons (cat "    if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n") a3)
+                  a3))
+           (a4 (emit-mut-writebacks ps 0 a3b))
+           (a5 (cons (emit-ret-expr ret) a4)))
+      (concat-rev (cons "    } finally { __am_bump = __am_mark; }\n  }\n" a5))))
+
+  (def- emit-bound-fns ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs) acc (emit-bound-fns (cdr fs) (cons (emit-bound-fn (car fs)) acc))))
+
+  (def- fn-export-props ((fs (list sp/FnSpec)) (acc (list str))) -> str
+    (if (null fs)
+      (s/join-nonempty (reverse acc) ", ")
+      (let ((nm (sp/fnspec-host-name (car fs))))
+        (fn-export-props (cdr fs) (cons (cat "\"" nm "\": __am_fn_" nm) acc)))))
+
+  ;; Shared linear-memory arena, aliasing guard, and cross-realm conversion runtime.
+  (def- wasm-runtime-core ((spec sp/SliceSpec)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (fs (sp/slicespec-exports spec))
+           (fn-body (concat-rev (emit-bound-fns fs nil)))
+           (fn-props (fn-export-props fs nil)))
+      (cat
+        "const __am_enc = new TextEncoder();\n"
+        "const __am_toTag = Object.prototype.toString;\n"
+        "const __am_MIN_SAFE = -9007199254740991n;\n"
+        "const __am_MAX_SAFE = 9007199254740991n;\n"
+        "const __am_MIN_I64 = -(1n << 63n);\n"
+        "const __am_MAX_I64 = (1n << 63n) - 1n;\n"
+        "const __am_MAX_U64 = (1n << 64n) - 1n;\n"
+        "const __am_MAX_MEM = 4294967296;\n"
+        "function __am_toI64(v, name) {\n"
+        "  if (typeof v === \"bigint\") {\n"
+        "    if (v < __am_MIN_I64 || v > __am_MAX_I64) throw new RangeError(name + \" out of i64 range\");\n"
+        "    return v;\n"
+        "  }\n"
+        "  if (typeof v === \"number\") {\n"
+        "    if (!Number.isSafeInteger(v)) throw new RangeError(name + \" must be a safe integer or bigint\");\n"
+        "    return BigInt(v);\n"
+        "  }\n"
+        "  throw new TypeError(name + \" must be an integer or bigint\");\n"
+        "}\n"
+        "function __am_toU64(v, name) {\n"
+        "  if (typeof v === \"bigint\") {\n"
+        "    if (v < 0n || v > __am_MAX_U64) throw new RangeError(name + \" out of u64 range\");\n"
+        "    return BigInt.asIntN(64, v);\n"
+        "  }\n"
+        "  if (typeof v === \"number\") {\n"
+        "    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(name + \" must be a non-negative safe integer or bigint\");\n"
+        "    return BigInt.asIntN(64, BigInt(v));\n"
+        "  }\n"
+        "  throw new TypeError(name + \" must be a non-negative integer or bigint\");\n"
+        "}\n"
+        "function __am_toF64(v, name) {\n"
+        "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
+        "  return v;\n"
+        "}\n"
+        "function __am_fromI64(v) {\n"
+        "  return (v >= __am_MIN_SAFE && v <= __am_MAX_SAFE) ? Number(v) : v;\n"
+        "}\n"
+        "function __am_isByteView(v) {\n"
+        "  if (!ArrayBuffer.isView(v)) return false;\n"
+        "  const tag = __am_toTag.call(v);\n"
+        "  return tag === \"[object Uint8Array]\" || tag === \"[object Int8Array]\";\n"
+        "}\n"
+        "function __am_isF64View(v) {\n"
+        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float64Array]\";\n"
+        "}\n"
+        "function __am_isI64View(v) {\n"
+        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object BigInt64Array]\";\n"
+        "}\n"
+        "function __am_checkOverlap(items) {\n"
+        "  for (let i = 0; i < items.length; i++) {\n"
+        "    const a = items[i][0], am = items[i][1];\n"
+        "    if (__am_toTag.call(a.buffer) === \"[object SharedArrayBuffer]\") {\n"
+        "      throw new RangeError(\"SharedArrayBuffer views are not permitted when calling a Wasm function with mutable slices\");\n"
+        "    }\n"
+        "    for (let j = i + 1; j < items.length; j++) {\n"
+        "      const b = items[j][0], bm = items[j][1];\n"
+        "      if ((am || bm) && a.buffer === b.buffer && a.byteLength > 0 && b.byteLength > 0) {\n"
+        "        const a0 = a.byteOffset, a1 = a0 + a.byteLength;\n"
+        "        const b0 = b.byteOffset, b1 = b0 + b.byteLength;\n"
+        "        if (a0 < b1 && b0 < a1) {\n"
+        "          throw new RangeError(\"overlapping TypedArray views are not supported across Wasm linear memory\");\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "function __am_bind(instance) {\n"
+        "  const __am_exp = instance.exports;\n"
+        "  const __am_mem = __am_exp.memory;\n"
+        "  const __am_hb = (Number(__am_exp.__heap_base ? __am_exp.__heap_base.value : 65536) >>> 0);\n"
+        "  let __am_bump = Math.ceil(__am_hb / 16) * 16;\n"
+        "  function __am_alloc(nbytes, align) {\n"
+        "    const a = align || 8;\n"
+        "    const ptr = Math.ceil(__am_bump / a) * a;\n"
+        "    const end = ptr + nbytes;\n"
+        "    if (end > __am_MAX_MEM) throw new RangeError(\"Wasm32 4 GiB linear memory limit exceeded\");\n"
+        "    if (end > __am_mem.buffer.byteLength) {\n"
+        "      const need = Math.ceil((end - __am_mem.buffer.byteLength) / 65536);\n"
+        "      __am_mem.grow(need);\n"
+        "    }\n"
+        "    __am_bump = end;\n"
+        "    return ptr;\n"
+        "  }\n"
+        "  function __am_pushBytes(v, name) {\n"
+        "    if (!__am_isByteView(v)) throw new TypeError(name + \" must be Buffer, Uint8Array, or Int8Array\");\n"
+        "    const src = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);\n"
+        "    const ptr = __am_alloc(src.byteLength, 16);\n"
+        "    new Uint8Array(__am_mem.buffer, ptr, src.byteLength).set(src);\n"
+        "    return { ptr, len: src.byteLength };\n"
+        "  }\n"
+        "  function __am_pushF64(v, name) {\n"
+        "    if (!__am_isF64View(v)) throw new TypeError(name + \" must be Float64Array\");\n"
+        "    const ptr = __am_alloc(v.byteLength, 16);\n"
+        "    new Float64Array(__am_mem.buffer, ptr, v.length).set(v);\n"
+        "    return { ptr, len: v.length };\n"
+        "  }\n"
+        "  function __am_pushI64(v, name) {\n"
+        "    if (!__am_isI64View(v)) throw new TypeError(name + \" must be BigInt64Array\");\n"
+        "    const ptr = __am_alloc(v.byteLength, 16);\n"
+        "    new BigInt64Array(__am_mem.buffer, ptr, v.length).set(v);\n"
+        "    return { ptr, len: v.length };\n"
+        "  }\n"
+        "  function __am_pushStr(v, name) {\n"
+        "    if (typeof v !== \"string\") throw new TypeError(name + \" must be string\");\n"
+        "    const bs = __am_enc.encode(v);\n"
+        "    const ptr = __am_alloc(bs.byteLength, 16);\n"
+        "    new Uint8Array(__am_mem.buffer, ptr, bs.byteLength).set(bs);\n"
+        "    return { ptr, len: bs.byteLength };\n"
+        "  }\n"
+        fn-body
+        "  return { ALIEN_SLICE: \"" nm "\", BACKEND: \"alien-wasm\", memory: __am_mem, _instance: instance, " fn-props " };\n"
+        "}\n")))
+
+  ;; Emits aliased ESM exports using __am_ex_<name> so host names never shadow JS globals.
+  (def- emit-esm-reexports ((fs (list sp/FnSpec)) (wasm-file str) (acc (list str))) -> (list str)
+    (if (null fs) acc
+      (let ((nm (sp/fnspec-host-name (car fs))))
+        (emit-esm-reexports (cdr fs) wasm-file
+          (cons (cat "const __am_ex_" nm " = (...__a) => { if (!__am_mod) throw new Error(\"" wasm-file
+                     " is not loaded\" + (__am_load_err ? (\": \" + (__am_load_err.message || __am_load_err)) : \"\") + \"; call instantiate(moduleOrBytes) and use the returned instance\"); return __am_mod[\"" nm "\"](...__a); };\n"
+                     "export { __am_ex_" nm " as " nm " };\n") acc)))))
+
+  ;; Emits ES module wrapper (.mjs) supporting WebAssembly.Module, bytes, URL/path, and optional co-located default load.
+  (def emit-wasm-mjs ((spec sp/SliceSpec)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (wasm-file (cat nm ".wasm"))
+           (fs (sp/slicespec-exports spec)))
+      (cat
+        "// Generated by alien-migrate (target=wasm, zero-C wasm32-none). Do not edit by hand.\n"
+        (wasm-runtime-core spec)
+        "\nexport async function instantiate(source) {\n"
+        "  if (source instanceof WebAssembly.Module) {\n"
+        "    const inst = await WebAssembly.instantiate(source, {});\n"
+        "    return __am_bind(inst);\n"
+        "  }\n"
+        "  let bytes;\n"
+        "  if (ArrayBuffer.isView(source) || source instanceof ArrayBuffer) {\n"
+        "    bytes = source;\n"
+        "  } else if (typeof source === \"string\" || source instanceof URL) {\n"
+        "    if (typeof process !== \"undefined\" && process.versions && process.versions.node) {\n"
+        "      const fs = await import(\"node:fs\");\n"
+        "      bytes = fs.readFileSync(source);\n"
+        "    } else {\n"
+        "      const res = await fetch(source);\n"
+        "      if (!res.ok) throw new Error(\"failed to fetch wasm: HTTP \" + res.status);\n"
+        "      bytes = await res.arrayBuffer();\n"
+        "    }\n"
+        "  } else {\n"
+        "    const url = new URL(\"./" wasm-file "\", import.meta.url);\n"
+        "    if (typeof process !== \"undefined\" && process.versions && process.versions.node) {\n"
+        "      const fs = await import(\"node:fs\");\n"
+        "      bytes = fs.readFileSync(url);\n"
+        "    } else {\n"
+        "      const res = await fetch(url);\n"
+        "      if (!res.ok) throw new Error(\"failed to fetch wasm: HTTP \" + res.status);\n"
+        "      bytes = await res.arrayBuffer();\n"
+        "    }\n"
+        "  }\n"
+        "  const out = await WebAssembly.instantiate(bytes, {});\n"
+        "  return __am_bind(out.instance || out);\n"
+        "}\n"
+        "export function instantiateSync(source) {\n"
+        "  const mod = (source instanceof WebAssembly.Module) ? source : new WebAssembly.Module(source);\n"
+        "  return __am_bind(new WebAssembly.Instance(mod, {}));\n"
+        "}\n"
+        "let __am_mod = null;\n"
+        "let __am_load_err = null;\n"
+        "if (typeof process !== \"undefined\" && process.versions && process.versions.node) {\n"
+        "  const __am_fs = await import(\"node:fs\");\n"
+        "  const __am_url = new URL(\"./" wasm-file "\", import.meta.url);\n"
+        "  if (__am_fs.existsSync(__am_url)) __am_mod = instantiateSync(__am_fs.readFileSync(__am_url));\n"
+        "} else if (typeof fetch === \"function\") {\n"
+        "  try { __am_mod = await instantiate(); } catch (err) { __am_load_err = err; __am_mod = null; }\n"
+        "}\n"
+        "export const ALIEN_SLICE = \"" nm "\";\n"
+        "export const BACKEND = \"alien-wasm\";\n"
+        "export const memory = __am_mod ? __am_mod.memory : null;\n"
+        (concat-rev (emit-esm-reexports fs wasm-file nil))
+        "export default __am_mod;\n")))
+
+  ;; Emits synchronous Node.js CommonJS wrapper (.cjs) exporting both instantiate and instantiateSync.
+  (def emit-wasm-cjs ((spec sp/SliceSpec)) -> str
+    (let* ((nm (sp/slicespec-name spec))
+           (wasm-file (cat nm ".wasm")))
+      (cat
+        "// Generated by alien-migrate (target=wasm, format=cjs). Do not edit by hand.\n"
+        "\"use strict\";\n"
+        "const fs = require(\"fs\");\n"
+        "const path = require(\"path\");\n"
+        (wasm-runtime-core spec)
+        "function instantiateSync(source) {\n"
+        "  const mod = (source instanceof WebAssembly.Module) ? source : new WebAssembly.Module(source);\n"
+        "  return __am_bind(new WebAssembly.Instance(mod, {}));\n"
+        "}\n"
+        "async function instantiate(source) {\n"
+        "  if (source instanceof WebAssembly.Module) {\n"
+        "    const inst = await WebAssembly.instantiate(source, {});\n"
+        "    return __am_bind(inst);\n"
+        "  }\n"
+        "  const bytes = (ArrayBuffer.isView(source) || source instanceof ArrayBuffer)\n"
+        "    ? source\n"
+        "    : fs.readFileSync(source || _wasmPath);\n"
+        "  const out = await WebAssembly.instantiate(bytes, {});\n"
+        "  return __am_bind(out.instance || out);\n"
+        "}\n"
+        "const _wasmPath = path.join(__dirname, \"" wasm-file "\");\n"
+        "const __am_mod = fs.existsSync(_wasmPath) ? instantiateSync(fs.readFileSync(_wasmPath)) : { ALIEN_SLICE: \"" nm "\", BACKEND: \"alien-wasm\", memory: null };\n"
+        "module.exports = Object.assign({ instantiate, instantiateSync, _wasmPath }, __am_mod);\n")))
+
+  (def- ts-param-type ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int")) "number | bigint")
+      ((equal ty "u64") "bigint | number")
+      ((equal ty "f64") "number")
+      ((equal ty "bool") "boolean")
+      ((equal ty "str") "string")
+      ((or (equal ty "bytes") (equal ty "mut-bytes")) "Uint8Array | Int8Array")
+      ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "Float64Array")
+      ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "BigInt64Array")
+      (t "unknown")))
+
+  (def- ts-ret-type ((ty str)) -> str
+    (cond
+      ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "number | bigint")
+      ((equal ty "f64") "number")
+      ((equal ty "u64") "bigint")
+      ((equal ty "bool") "boolean")
+      ((equal ty "void") "void")
+      (t "unknown")))
+
+  (def- fmt-ts-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let ((p (car ps)))
+        (fmt-ts-params (cdr ps)
+          (cons (cat (sp/paramspec-name p) ": " (ts-param-type (sp/paramspec-ty p))) acc)))))
+
+  (def- emit-dts-fns ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs) acc
+      (let* ((f (car fs))
+             (nm (sp/fnspec-host-name f)))
+        (emit-dts-fns (cdr fs)
+          (cons (cat "export function " nm "(" (fmt-ts-params (sp/fnspec-params f) nil) "): "
+                     (ts-ret-type (sp/fnspec-ret f)) ";\n") acc)))))
+
+  (def emit-wasm-dts ((spec sp/SliceSpec)) -> str
+    (let ((a1 (list (cat "// Generated by alien-migrate (target=wasm). Do not edit by hand.\n"
+                         "export const ALIEN_SLICE: string;\n"
+                         "export const BACKEND: \"alien-wasm\";\n"
+                         "export const memory: WebAssembly.Memory | null;\n"
+                         "export function instantiate(source?: WebAssembly.Module | Uint8Array | ArrayBuffer | string | URL): Promise<Record<string, unknown>>;\n"
+                         "export function instantiateSync(source: WebAssembly.Module | Uint8Array | ArrayBuffer): Record<string, unknown>;\n\n"))))
+      (concat-rev (emit-dts-fns (sp/slicespec-exports spec) a1)))))

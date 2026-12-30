@@ -10,6 +10,9 @@
 (import am_scan :as scn)
 (import am_verify :as vrf)
 (import am_bench :as bnc)
+(import am_pack :as pck)
+(import am_init :as ini)
+(import am_svg :as svg)
 
 ;; True when string x appears in allowed flag list xs.
 (def- str-in-list-p ((x str) (xs (list str))) -> bool
@@ -48,6 +51,9 @@
              (vec nil m (cat "unknown flag: " tok)))
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
+            ((and (equal tok "--force")
+                  (or (null (cdr args)) (s/starts-with (car (cdr args)) "--")))
+             (parse-flags-strict (cdr args) allowed (put m tok "true")))
             ((null (cdr args))
              (vec nil m (cat "missing value for flag: " tok)))
             (t (parse-flags-strict (cdr (cdr args)) allowed (put m tok (car (cdr args)))))))))))
@@ -68,24 +74,27 @@
 (def- resolve-node ((m (map str str))) -> str (!fs-ro !exec !try)
   (bld/resolve-host-bin (flag-or m "--node" (sh/getenv-or "NODE" "node"))))
 
-;; True when target name refers to Node.js / JS / TS.
+;; True when target name refers to Node.js / JS / TS / Wasm (uses Node runtime for scan/bench/verify).
 (def- node-target-p ((tgt str)) -> bool
   (or (equal tgt "node") (equal tgt "js") (equal tgt "javascript")
-      (equal tgt "ts") (equal tgt "typescript")))
+      (equal tgt "ts") (equal tgt "typescript")
+      (equal tgt "wasm") (equal tgt "wasm32")))
 
 ;; Prints concise CLI usage help and returns exit code 0.
 (def- print-usage () -> i64 !io
   (progn
     (write-stdout
       (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool (100% zero-C)\n"
-           "Implemented targets: python (default), node (aliases: js, ts)\n\n"
+           "Implemented targets: python (default), node (aliases: js, ts), wasm (alias: wasm32)\n\n"
            "Commands:\n"
-           "  scan       --repo <dir> --workload <code> [--target python|node] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  scan       --repo <dir> --workload <code> [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--force]\n"
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  render     --file <src.aln|src.als> [--target python|node] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
+           "  pack       --spec <migrate.sexp> --out <build-dir> --dist <dist-dir> [--version <ver>] [--python <py>] [--node <node>]\n"
+           "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
-           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
-           "  scorecard  --inputs <a.json,b.json,...>\n"))
+           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  scorecard  --inputs <a.json,b.json,...> [--svg-dir <dir>]\n"))
     0))
 
 ;; Validates Python syntax and bytecode compilation of rendered source text via compile().
@@ -210,7 +219,7 @@
          (if (not (at pr 0))
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
            (let* ((spec (at pr 1))
-                  (hbin (if (equal (sp/slicespec-target spec) "node") nd py))
+                  (hbin (if (node-target-p (sp/slicespec-target spec)) nd py))
                   (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-rand 0) n-rand 200))))
              (if (not (at vr 0))
                (progn
@@ -319,17 +328,75 @@
               (vec nil (cat "invalid benchmark receipt schema in " p) nil))
              (t (load-json-files (cdr ps) (cons (cdr dec) acc))))))))))
 
-;; Executes the `scorecard` subcommand.
-(def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !try)
-  (let ((ins (flag-or m "--inputs" "")))
+;; Parses a strict boolean flag value; returns #(ok val).
+(def- parse-bool-flag ((raw str)) -> (vec bool)
+  (cond
+    ((or (equal raw "true") (equal raw "1") (equal raw "t") (equal raw "yes")) (vec t t))
+    ((or (equal raw "false") (equal raw "0") (equal raw "nil") (equal raw "no")) (vec t nil))
+    (t (vec nil nil))))
+
+;; Executes the `init` scaffolding subcommand.
+(def- cmd-init ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
+  (let ((out-d (flag-or m "--out" ""))
+        (scan-j (flag-or m "--scan" ""))
+        (nm (flag-or m "--name" ""))
+        (tgt (flag-or m "--target" ""))
+        (esm-r (parse-bool-flag (flag-or m "--esm" "false")))
+        (frc-r (parse-bool-flag (flag-or m "--force" "false"))))
+    (cond
+      ((fx= (len out-d) 0)
+       (progn (print-err "init requires --out <dir>") 1))
+      ((not (at esm-r 0))
+       (progn (print-err (cat "invalid --esm value (expected true|false|yes|no|1|0): " (flag-or m "--esm" ""))) 2))
+      ((not (at frc-r 0))
+       (progn (print-err (cat "invalid --force value (expected true|false|yes|no|1|0): " (flag-or m "--force" ""))) 2))
+      (t
+       (let ((res (ini/scaffold-slice out-d scan-j nm tgt (at esm-r 1) (at frc-r 1))))
+         (if (not (at res 0))
+           (progn (print-err (at res 2)) 1)
+           (progn (write-stdout (at res 1)) 0)))))))
+
+;; Executes the `pack` zero-C wheel/npm packager subcommand.
+(def- cmd-pack ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((spec-p (flag-or m "--spec" ""))
+        (out-d (flag-or m "--out" ""))
+        (dist-d (flag-or m "--dist" ""))
+        (ver (flag-or m "--version" "0.1.0"))
+        (py (resolve-python m))
+        (nd (resolve-node m)))
+    (cond
+      ((or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len dist-d) 0))
+       (progn (print-err "pack requires --spec <manifest> --out <build-dir> --dist <dist-dir>") 1))
+      ((not (sh/file-p spec-p))
+       (progn (print-err (cat "manifest not found: " spec-p)) 1))
+      (t
+       (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
+         (if (not (at pr 0))
+           (progn (print-err (cat "manifest error: " (at pr 2))) 1)
+           (let ((res (pck/pack-slice (at pr 1) spec-p out-d dist-d ver py nd)))
+             (if (not (at res 0))
+               (progn (print-err (at res 2)) 1)
+               (progn (write-stdout (cat "[OK] Packed: " (at res 1) "\n")) 0)))))))))
+
+;; Executes the `scorecard` subcommand (with optional mobile-friendly dark+light SVG output).
+(def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
+  (let ((ins (flag-or m "--inputs" ""))
+        (svg-dir (flag-or m "--svg-dir" "")))
     (if (fx= (len ins) 0)
       (progn (print-err "scorecard requires --inputs <a.json,b.json,...>") 1)
       (let ((lr (load-json-files (s/split-char ins 44) nil)))
         (if (not (at lr 0))
           (progn (print-err (at lr 1)) 1)
-          (progn
-            (write-stdout (bnc/format-cumulative-scorecard (at lr 2)))
-            0))))))
+          (let ((rs (at lr 2)))
+            (write-stdout (bnc/format-cumulative-scorecard rs))
+            (if (fx= (len svg-dir) 0)
+              0
+              (let ((sr (svg/emit-scorecard-svgs svg-dir rs)))
+                (if (at sr 0)
+                  (progn
+                    (write-stdout (cat "[OK] Wrote mobile-friendly dark+light SVGs into " svg-dir "\n"))
+                    0)
+                  (progn (print-err (at sr 1)) 1))))))))))
 
 ;; Prints strict flag parse error and returns exit code 2.
 (def- flag-err ((msg str)) -> i64 !io
@@ -344,13 +411,19 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.2.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.3.0\n") 0))
           ((equal cmd "scan")
            (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "init")
+           (let ((pr (parse-flags-strict rest (list "--out" "--scan" "--name" "--target" "--esm" "--force") (make-map))))
+             (if (at pr 0) (cmd-init (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "build")
            (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "pack")
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--dist" "--version" "--python" "--node") (make-map))))
+             (if (at pr 0) (cmd-pack (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "render")
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-render (at pr 1)) (flag-err (at pr 2)))))
@@ -361,7 +434,7 @@
            (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-bench (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "scorecard")
-           (let ((pr (parse-flags-strict rest (list "--inputs") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--inputs" "--svg-dir") (make-map))))
              (if (at pr 0) (cmd-scorecard (at pr 1)) (flag-err (at pr 2)))))
           (t (progn (print-err (cat "unknown command: " cmd)) (print-usage) 1)))))))
 

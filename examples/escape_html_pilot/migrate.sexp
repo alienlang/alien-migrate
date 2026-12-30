@@ -7,6 +7,7 @@
   (fallback-env "ALIEN_MIGRATE_FALLBACK")
   (opt "-O2")
   (verify-ir t)
+  (allow-fp-simd t)
   (als-extra "escape_html_node.als")
   (exports
     (fn "html_escape_len"

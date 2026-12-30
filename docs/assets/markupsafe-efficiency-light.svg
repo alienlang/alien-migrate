@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 429" width="390" height="429" role="img" aria-label="pallets/markupsafe (Python abi3)">
+  <title>pallets/markupsafe (Python abi3)</title>
+  <desc>pallets/markupsafe (Python abi3) - Zero-C v128 SIMD vs _native._escape_inner</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="425.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#1f2328">pallets/markupsafe (Python abi3)</text>
+  <text x="16.0" y="48.0" font-size="13.0" fill="#57606a">Zero-C v128 SIMD vs _native._escape_inner</text>
+  <text x="16.0" y="65.0" font-size="13.0" fill="#57606a">Lower latency is better (exact surrogate parity)</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#57606a">200x clean &amp; HTML strings + 64KiB page</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="600" fill="#57606a">200x clean _native</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#1f2328">27.7 us</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#94a3b8"/>
+  <text x="16.0" y="146.0" font-size="14.0" font-weight="700" fill="#1f2328">200x clean Alien</text>
+  <text x="296.0" y="146.0" text-anchor="end" font-size="12.0" fill="#57606a">3.41x</text>
+  <text x="370.0" y="146.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0f766e">8.1 us</text>
+  <rect x="16.0" y="153.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="153.0" width="103.8" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="182.0" font-size="14.0" font-weight="600" fill="#57606a">200x HTML _native</text>
+  <text x="370.0" y="182.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#1f2328">68.6 us</text>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="189.0" width="354.0" height="11.0" rx="4" fill="#94a3b8"/>
+  <text x="16.0" y="218.0" font-size="14.0" font-weight="700" fill="#1f2328">200x HTML Alien</text>
+  <text x="296.0" y="218.0" text-anchor="end" font-size="12.0" fill="#57606a">3.11x</text>
+  <text x="370.0" y="218.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0f766e">22.1 us</text>
+  <rect x="16.0" y="225.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="225.0" width="113.8" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="254.0" font-size="14.0" font-weight="600" fill="#57606a">64KiB HTML _native</text>
+  <text x="370.0" y="254.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#1f2328">165.8 us</text>
+  <rect x="16.0" y="261.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="261.0" width="354.0" height="11.0" rx="4" fill="#94a3b8"/>
+  <text x="16.0" y="290.0" font-size="14.0" font-weight="700" fill="#1f2328">64KiB HTML Alien</text>
+  <text x="296.0" y="290.0" text-anchor="end" font-size="12.0" fill="#57606a">2.98x</text>
+  <text x="370.0" y="290.0" text-anchor="end" font-size="14.0" font-weight="700" fill="#0284c7">55.7 us</text>
+  <rect x="16.0" y="297.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="297.0" width="119.0" height="11.0" rx="4" fill="#0284c7"/>
+  <text x="16.0" y="330.0" font-size="12.0" fill="#57606a">Calls (200x batch): 1,202 -&gt; 202 (-83.2%)</text>
+  <text x="16.0" y="346.5" font-size="12.0" fill="#57606a">Shared html_escape.als | 7.9 KiB .o / 24.8 KiB .so</text>
+  <rect x="16.0" y="367.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="386.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">2.98x-3.41x faster vs _native._escape_inner</text>
+  <text x="193.0" y="404.5" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">Zero-copy clean identity | --verify-ir | 0 C</text>
+</svg>

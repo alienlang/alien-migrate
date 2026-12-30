@@ -1,0 +1,139 @@
+#!/usr/bin/env alien-run
+;;; examples/toml_node_pilot/run_pilot.aln -- Zero-C Node-API v8 pilot sharing tomli_tape.als against smol-toml.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+
+(def- env-or ((k str) (defv str)) -> str (!exec)
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v defv)))
+
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (at r 1)) (err (at r 2)))
+    (if (not (fx= rc 0))
+      (error (cat label " failed (rc=" (str rc) "):\n" out err)))
+    out))
+
+(def- build-runner-js ((out-dir str) (smol-dir str) (tomli-dir str) (receipt-out str)) -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const path = require('path');\n"
+    "const assert = require('assert');\n"
+    "const smol = require(" (j/encode smol-dir) ");\n"
+    "const aln = require(" (j/encode (sh/path-join out-dir "toml_node_alien.js")) ");\n"
+    "const tomliDir = " (j/encode tomli-dir) ";\n"
+    "function revive(v) {\n"
+    "  if (v === null || typeof v !== 'object') return v;\n"
+    "  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = revive(v[i]); return v; }\n"
+    "  const ks = Object.keys(v);\n"
+    "  if (ks.length === 1) {\n"
+    "    if (ks[0] === '__am_d') { const d = new smol.TomlDate(v.__am_d); if (!d.isValid()) throw new Error('bad date'); return d; }\n"
+    "    if (ks[0] === '__am_f') return v.__am_f === 1 ? Infinity : (v.__am_f === 2 ? -Infinity : NaN);\n"
+    "  }\n"
+    "  for (let i = 0; i < ks.length; i++) v[ks[i]] = revive(v[ks[i]]);\n"
+    "  return v;\n"
+    "}\n"
+    "const _utf8Dec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });\n"
+    "const _loneSurrRe = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n"
+    "function decodeStrict(src) {\n"
+    "  if (typeof src === 'string') {\n"
+    "    if (_loneSurrRe.test(src)) throw new Error('invalid UTF-16 lone surrogate in TOML string');\n"
+    "    return src;\n"
+    "  }\n"
+    "  return _utf8Dec.decode(src);\n"
+    "}\n"
+    "function parseAln(src) {\n"
+    "  const j = aln.tomlToJson(src);\n"
+    "  if (j === null) return smol.parse(decodeStrict(src));\n"
+    "  if (j.charCodeAt(0) === 1) {\n"
+    "    try { return revive(JSON.parse(j.slice(1))); }\n"
+    "    catch { return smol.parse(decodeStrict(src)); }\n"
+    "  }\n"
+    "  return JSON.parse(j);\n"
+    "}\n"
+    "const dataPath = path.join(tomliDir, 'benchmark', 'data.toml');\n"
+    "const dataLF = fs.readFileSync(dataPath, 'utf8').replace(/\\r\\n/g, '\\n');\n"
+    "const dataBuf = Buffer.from(dataLF, 'utf8');\n"
+    "let sec400 = '';\n"
+    "for (let i = 0; i < 400; i++) sec400 += `[service_${i}]\\nname = \"worker-${i}\"\\nport = ${8000+i}\\nenabled = true\\nratio = 0.75\\ntags = [\"prod\", \"edge\", \"v${i}\"]\\n\\n`;\n"
+    "const sec400Buf = Buffer.from(sec400, 'utf8');\n"
+    "assert.deepStrictEqual(parseAln(dataLF), smol.parse(dataLF));\n"
+    "assert.deepStrictEqual(parseAln(dataBuf), smol.parse(dataLF));\n"
+    "assert.deepStrictEqual(parseAln(sec400), smol.parse(sec400));\n"
+    "assert.deepStrictEqual(parseAln(sec400Buf), smol.parse(sec400));\n"
+    "function walk(d) {\n"
+    "  let o = [];\n"
+    "  if (!fs.existsSync(d)) return o;\n"
+    "  for (const e of fs.readdirSync(d, { withFileTypes: true })) {\n"
+    "    const p = path.join(d, e.name);\n"
+    "    if (e.isDirectory()) o = o.concat(walk(p)); else if (e.name.endsWith('.toml')) o.push(p);\n"
+    "  }\n"
+    "  return o;\n"
+    "}\n"
+    "let vOk = 0, vNative = 0, vFallback = 0, iOk = 0, iNativeRej = 0, skippedRef = 0;\n"
+    "for (const f of walk(path.join(tomliDir, 'tests', 'data', 'valid'))) {\n"
+    "  const txt = fs.readFileSync(f, 'utf8');\n"
+    "  let r; try { r = smol.parse(txt); } catch { skippedRef++; continue; }\n"
+    "  const raw = aln.tomlToJson(txt);\n"
+    "  if (raw !== null) vNative++; else vFallback++;\n"
+    "  assert.deepStrictEqual(parseAln(txt), r, 'valid mismatch: ' + f); vOk++;\n"
+    "}\n"
+    "for (const f of walk(path.join(tomliDir, 'tests', 'data', 'invalid'))) {\n"
+    "  const txt = fs.readFileSync(f, 'utf8');\n"
+    "  let rt = false, at = false; try { smol.parse(txt); } catch { rt = true; }\n"
+    "  if (!rt) { skippedRef++; continue; }\n"
+    "  if (aln.tomlToJson(txt) === null) iNativeRej++;\n"
+    "  try { parseAln(txt); } catch { at = true; }\n"
+    "  assert.strictEqual(at, true, 'invalid accepted: ' + f); iOk++;\n"
+    "}\n"
+    "function heapOnce(fn) { const h0 = process.memoryUsage().heapUsed; const r = fn(); const d = process.memoryUsage().heapUsed - h0; globalThis.__sink = r; return d; }\n"
+    "function benchAB(name, fnRef, fnAln, iters) {\n"
+    "  for (let i = 0; i < 30; i++) { fnRef(); fnAln(); }\n"
+    "  const tr = [], ta = [];\n"
+    "  for (let r = 0; r < 9; r++) {\n"
+    "    if (r % 2 === 0) {\n"
+    "      let t0 = performance.now(); for (let i = 0; i < iters; i++) fnRef(); tr.push((performance.now() - t0) / iters);\n"
+    "      t0 = performance.now(); for (let i = 0; i < iters; i++) fnAln(); ta.push((performance.now() - t0) / iters);\n"
+    "    } else {\n"
+    "      let t0 = performance.now(); for (let i = 0; i < iters; i++) fnAln(); ta.push((performance.now() - t0) / iters);\n"
+    "      t0 = performance.now(); for (let i = 0; i < iters; i++) fnRef(); tr.push((performance.now() - t0) / iters);\n"
+    "    }\n"
+    "  }\n"
+    "  tr.sort((a,b)=>a-b); ta.sort((a,b)=>a-b);\n"
+    "  const mr = tr[4], ma = ta[4];\n"
+    "  return { name, ref_ms: mr, alien_ms: ma, speedup: mr / ma, wall_reduction_pct: (1 - ma / mr) * 100,\n"
+    "           ref_heap_delta_bytes: heapOnce(fnRef), alien_heap_delta_bytes: heapOnce(fnAln) };\n"
+    "}\n"
+    "const results = [\n"
+    "  benchAB('data_toml_buf', () => smol.parse(dataBuf.toString('utf8')), () => parseAln(dataBuf), 300),\n"
+    "  benchAB('sec400_buf', () => smol.parse(sec400Buf.toString('utf8')), () => parseAln(sec400Buf), 150),\n"
+    "];\n"
+    "const payload = { pilot: 'toml_node_alien', target: 'node', valid_parity: vOk, valid_native: vNative, valid_fallback: vFallback, invalid_parity: iOk, invalid_native_rejected: iNativeRej, ref_excluded: skippedRef, results };\n"
+    "if (" (j/encode receipt-out) ") fs.writeFileSync(" (j/encode receipt-out) ", JSON.stringify(payload, null, 2));\n"
+    "console.log(JSON.stringify(payload, null, 2));\n"))
+
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((repo-root (sh/realpath "."))
+         (alien-dir (env-or "ALIEN_DIR" (sh/path-join repo-root "../alien")))
+         (smol-dir (env-or "SMOL_TOML_DIR" ""))
+         (tomli-dir (env-or "TOMLI_DIR" ""))
+         (out-dir (env-or "TOML_NODE_OUT" "/tmp/am-toml-node-out"))
+         (receipt (env-or "TOML_NODE_RECEIPT" ""))
+         (am-bin (sh/path-join repo-root "build/alien-migrate"))
+         (node-bin (bld/resolve-host-bin "node")))
+    (if (or (fx= (len smol-dir) 0) (not (sh/dir-p smol-dir)))
+      (error "SMOL_TOML_DIR must point to a local smol-toml checkout (e.g. npm pack/extract smol-toml)"))
+    (if (or (fx= (len tomli-dir) 0) (not (sh/dir-p tomli-dir)))
+      (error "TOMLI_DIR must point to a local hukkin/tomli checkout (for benchmark/data.toml and BurntSushi corpus)"))
+    (sh/mkdir-p out-dir)
+    (must-exec "build toml_node_alien"
+      (list am-bin "build" "--spec" (sh/path-join repo-root "examples/toml_node_pilot/migrate.sexp")
+            "--out" out-dir "--alien-dir" alien-dir))
+    (let* ((js-path (sh/path-join out-dir "_pilot_run.js")))
+      (write-file js-path (build-runner-js out-dir smol-dir tomli-dir receipt))
+      (let ((out (must-exec "run toml_node_pilot" (list node-bin js-path))))
+        (print out)
+        0))))
+
+(main)

@@ -1,0 +1,216 @@
+;;; src/am_svg.aln -- Pure-Alien mobile-friendly SVG chart generator (`alien-migrate scorecard --svg-dir`).
+;;; Follows alienlang/alien README card conventions: viewBox="0 0 386 H", width="390",
+;;; paired -dark.svg and -light.svg themes for <picture> prefers-color-scheme, crisp 14-16px text,
+;;; tiling 2-up on desktop and 1-up native 1:1 legibility on mobile screens. Strictly 7-bit printable ASCII.
+(module am_svg
+  (export emit-card-pair emit-scorecard-svgs)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Sanitizes text to printable 7-bit ASCII (replacing control/non-ASCII bytes with space) and escapes XML.
+  (def- xml-esc-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (xml-esc-loop s0 (fx+ i 1) n
+          (cond
+            ((or (fx< b 32) (fx>= b 127)) (strbuf-push-byte! sb 32))
+            ((fx= b 38) (strbuf-push-str! sb "&amp;"))
+            ((fx= b 60) (strbuf-push-str! sb "&lt;"))
+            ((fx= b 62) (strbuf-push-str! sb "&gt;"))
+            ((fx= b 34) (strbuf-push-str! sb "&quot;"))
+            ((fx= b 39) (strbuf-push-str! sb "&#39;"))
+            (t (strbuf-push-byte! sb b)))))))
+
+  (def- clip-str ((s0 str) (max-len i64)) -> str
+    (if (fx<= (len s0) max-len)
+      s0
+      (cat (sub s0 0 (fx- max-len 2)) "..")))
+
+  (def- xml-esc ((s0 str)) -> str
+    (xml-esc-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  (def- xml-esc-clip ((s0 str) (max-len i64)) -> str
+    (xml-esc (clip-str s0 max-len)))
+
+  ;; Maps a color token ("teal" "teal2" "cyan" "indigo" "amber" "green" "red" "muted") to theme hex.
+  (def- tone-hex ((tone str) (dark bool)) -> str
+    (cond
+      ((equal tone "teal")   (if dark "#2dd4bf" "#0f766e"))
+      ((equal tone "teal2")  (if dark "#5eead4" "#14b8a6"))
+      ((equal tone "cyan")   (if dark "#38bdf8" "#0284c7"))
+      ((equal tone "indigo") (if dark "#818cf8" "#4f46e5"))
+      ((equal tone "amber")  (if dark "#f59e0b" "#b45309"))
+      ((equal tone "green")  (if dark "#4ade80" "#16a34a"))
+      ((equal tone "red")    (if dark "#f87171" "#dc2626"))
+      (t (if dark "#64748b" "#94a3b8"))))
+
+  ;; Renders one bar row (label left, optional note mid, val right, bar track + fill below).
+  (def- render-row ((row (map str any)) (y f64) (dark bool) (tick-frac f64)) -> str
+    (let* ((lbl (xml-esc-clip (j/jget-str row "label" "") 26))
+           (val (xml-esc-clip (j/jget-str row "val" "") 12))
+           (note (xml-esc-clip (j/jget-str row "note" "") 14))
+           (fr0 (j/jget-f64 row "frac" 0.0))
+           (fr
+             (cond
+               ((f64< fr0 0.0) 0.0)
+               ((f64> fr0 1.0) 1.0)
+               (t fr0)))
+           (bw0 (f64* fr 354.0))
+           (bw (if (f64< bw0 3.0) (if (f64> fr 0.0) 3.0 0.0) bw0))
+           (tone (j/jget-str row "tone" "teal"))
+           (is-bold (if (get row "bold") t nil))
+           (fg (if dark "#f0f6fc" "#1f2328"))
+           (sub (if dark "#94a3b8" "#57606a"))
+           (trk (if dark "#21262d" "#eaeef2"))
+           (bg (if dark "#161b22" "#f6f8fa"))
+           (bar-col (tone-hex tone dark))
+           (val-col (if is-bold (tone-hex tone dark) fg))
+           (tx (if (f64> tick-frac 0.0) (f64+ 16.0 (f64* tick-frac 354.0)) -1.0)))
+      (cat
+        "  <text x=\"16.0\" y=\"" (s/fmt-f64-1 y) "\" font-size=\"14.0\" font-weight=\"" (if is-bold "700" "600") "\" fill=\"" (if is-bold fg sub) "\">" lbl "</text>\n"
+        (if (fx> (len note) 0)
+          (cat "  <text x=\"296.0\" y=\"" (s/fmt-f64-1 y) "\" text-anchor=\"end\" font-size=\"12.0\" fill=\"" sub "\">" note "</text>\n")
+          "")
+        "  <text x=\"370.0\" y=\"" (s/fmt-f64-1 y) "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"700\" fill=\"" val-col "\">" val "</text>\n"
+        "  <rect x=\"16.0\" y=\"" (s/fmt-f64-1 (f64+ y 7.0)) "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\"" trk "\"/>\n"
+        (if (f64> bw 0.0)
+          (cat "  <rect x=\"16.0\" y=\"" (s/fmt-f64-1 (f64+ y 7.0)) "\" width=\"" (s/fmt-f64-1 bw) "\" height=\"11.0\" rx=\"4\" fill=\"" bar-col "\"/>\n")
+          "")
+        (if (f64> tx 0.0)
+          (cat "  <rect x=\"" (s/fmt-f64-1 (f64- tx 2.0)) "\" y=\"" (s/fmt-f64-1 (f64+ y 5.0)) "\" width=\"4.0\" height=\"15.0\" fill=\"" bg "\"/>\n"
+               "  <rect x=\"" (s/fmt-f64-1 (f64- tx 1.0)) "\" y=\"" (s/fmt-f64-1 (f64+ y 5.0)) "\" width=\"2.0\" height=\"15.0\" fill=\"" sub "\"/>\n")
+          ""))))
+
+  (def- render-items-loop ((items (list any)) (y f64) (dark bool) (tick-frac f64)
+                           (first-sec bool) (acc (list str))) -> (vec any)
+    (if (null items)
+      (vec y (s/join-nonempty (reverse acc) ""))
+      (let ((it (car items)))
+        (if (stringp it)
+          (let* ((sep (if first-sec ""
+                        (cat "  <line x1=\"16.0\" y1=\"" (s/fmt-f64-1 (f64- y 10.0)) "\" x2=\"370.0\" y2=\"" (s/fmt-f64-1 (f64- y 10.0))
+                             "\" stroke=\"" (if dark "#30363d" "#d0d7de") "\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>\n")))
+                 (sy (if first-sec y (f64+ y 7.0)))
+                 (sub (if dark "#94a3b8" "#57606a"))
+                 (line (cat sep "  <text x=\"16.0\" y=\"" (s/fmt-f64-1 sy) "\" font-size=\"13.0\" font-style=\"italic\" fill=\"" sub "\">" (xml-esc-clip it 46) "</text>\n")))
+            (render-items-loop (cdr items) (f64+ sy 22.0) dark tick-frac nil (cons line acc)))
+          (let ((frag (render-row it y dark tick-frac)))
+            (render-items-loop (cdr items) (f64+ y 36.0) dark tick-frac nil (cons frag acc)))))))
+
+  (def- render-notes-loop ((notes (list str)) (y f64) (dark bool) (acc (list str))) -> (vec any)
+    (if (null notes)
+      (vec y (s/join-nonempty (reverse acc) ""))
+      (let ((sub (if dark "#94a3b8" "#57606a")))
+        (render-notes-loop (cdr notes) (f64+ y 16.5) dark
+          (cons (cat "  <text x=\"16.0\" y=\"" (s/fmt-f64-1 y) "\" font-size=\"12.0\" fill=\"" sub "\">" (xml-esc-clip (car notes) 52) "</text>\n") acc)))))
+
+  (def- render-card-svg ((title str) (sub1 str) (sub2 str) (items (list any)) (notes (list str))
+                         (pill1 str) (pill2 str) (tick-frac f64) (dark bool)) -> str
+    (let* ((bg (if dark "#161b22" "#f6f8fa"))
+           (brd (if dark "#30363d" "#d0d7de"))
+           (fg (if dark "#f0f6fc" "#1f2328"))
+           (sub (if dark "#94a3b8" "#57606a"))
+           (pbg (if dark "#0f3d3b" "#ccfbf1"))
+           (pbrd (if dark "#14b8a6" "#5eead4"))
+           (pfg (if dark "#2dd4bf" "#0f766e"))
+           (ir (render-items-loop items 88.0 dark tick-frac t nil))
+           (y1 (f64+ (at ir 0) 4.0))
+           (nr (render-notes-loop notes y1 dark nil))
+           (pill-y (f64+ (at nr 0) (if (pairp notes) 4.0 0.0)))
+           (tot-h (f64+ pill-y 62.0))
+           (h-int (car (s/split-char (s/fmt-f64-1 (f64+ tot-h 0.5)) 46))))
+      (cat
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " h-int "\" width=\"390\" height=\"" h-int "\" role=\"img\" aria-label=\"" (xml-esc-clip title 40) "\">\n"
+        "  <title>" (xml-esc-clip title 40) "</title>\n"
+        "  <desc>" (xml-esc-clip (cat title " - " sub1) 80) "</desc>\n"
+        "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+        "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (s/fmt-f64-1 (f64- tot-h 4.0)) "\" rx=\"10\" fill=\"" bg "\" stroke=\"" brd "\" stroke-width=\"1\"/>\n"
+        "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.0\" font-weight=\"700\" fill=\"" fg "\">" (xml-esc-clip title 38) "</text>\n"
+        "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.0\" fill=\"" sub "\">" (xml-esc-clip sub1 48) "</text>\n"
+        "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.0\" fill=\"" sub "\">" (xml-esc-clip sub2 48) "</text>\n"
+        (at ir 1)
+        (at nr 1)
+        "  <rect x=\"16.0\" y=\"" (s/fmt-f64-1 pill-y) "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\"" pbg "\" stroke=\"" pbrd "\" stroke-width=\"0.9\"/>\n"
+        "  <text x=\"193.0\" y=\"" (s/fmt-f64-1 (f64+ pill-y 19.5)) "\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" pfg "\">" (xml-esc-clip pill1 48) "</text>\n"
+        "  <text x=\"193.0\" y=\"" (s/fmt-f64-1 (f64+ pill-y 37.5)) "\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" pfg "\">" (xml-esc-clip pill2 48) "</text>\n"
+        "</svg>\n")))
+
+  (def emit-card-pair ((out-dir str) (prefix str) (title str) (sub1 str) (sub2 str)
+                       (items (list any)) (notes (list str)) (pill1 str) (pill2 str) (tick-frac f64)) -> (vec any) (!fs !try)
+    (let* ((_mk (sh/mkdir-p out-dir))
+           (dp (sh/path-join out-dir (cat prefix "-dark.svg")))
+           (lp (sh/path-join out-dir (cat prefix "-light.svg")))
+           (ds (render-card-svg title sub1 sub2 items notes pill1 pill2 tick-frac t))
+           (ls (render-card-svg title sub1 sub2 items notes pill1 pill2 tick-frac nil)))
+      (if (and (sh/write-atomic dp ds nil) (sh/write-atomic lp ls nil))
+        (vec t "")
+        (vec nil (cat "failed to write SVG pair for " prefix)))))
+
+  (def- receipt-speedup ((r (map str any))) -> f64
+    (let ((b (j/jget-f64 r "baseline_median_ms" 0.0))
+          (a (j/jget-f64 r "alien_median_ms" 0.0)))
+      (if (and (f64> b 0.0) (f64> a 0.0))
+        (f64/ b a)
+        (j/jget-f64 r "speedup_x" 1.0))))
+
+  (def- receipt-wall-red ((r (map str any))) -> f64
+    (let ((b (j/jget-f64 r "baseline_median_ms" 0.0))
+          (a (j/jget-f64 r "alien_median_ms" 0.0)))
+      (if (f64> b 0.0)
+        (f64* (f64- 1.0 (f64/ a b)) 100.0)
+        (j/jget-f64 r "wall_reduction_pct" 0.0))))
+
+  (def- max-speedup-loop ((rs (list any)) (mx f64)) -> f64
+    (if (null rs) mx
+      (let* ((sp (receipt-speedup (car rs)))
+             (nmx (if (f64> sp mx) sp mx)))
+        (max-speedup-loop (cdr rs) nmx))))
+
+  (def- sum-receipts-loop ((rs (list any)) (sb f64) (sa f64)) -> (vec f64)
+    (if (null rs)
+      (vec sb sa)
+      (sum-receipts-loop (cdr rs)
+        (f64+ sb (j/jget-f64 (car rs) "baseline_median_ms" 0.0))
+        (f64+ sa (j/jget-f64 (car rs) "alien_median_ms" 0.0)))))
+
+  (def- build-receipt-rows ((rs (list any)) (mx f64) (acc (list any))) -> (list any)
+    (if (null rs)
+      (reverse acc)
+      (let* ((r (car rs))
+             (lbl (j/jget-str r "label" "workload"))
+             (sp (receipt-speedup r))
+             (wr (receipt-wall-red r))
+             (tone (cond ((not (f64< sp 10.0)) "teal") ((not (f64< sp 2.0)) "cyan") ((not (f64< sp 1.0)) "indigo") (t "red")))
+             (note (if (f64< wr 0.0) (cat "+" (s/fmt-f64-1 (f64- 0.0 wr)) "%") (cat "-" (s/fmt-f64-1 wr) "%")))
+             (row (put (put (put (put (put (put (make-map)
+                    "label" lbl)
+                    "val" (cat (s/fmt-f64-2 sp) "x"))
+                    "note" note)
+                    "frac" (f64/ sp mx))
+                    "tone" tone)
+                    "bold" (not (f64< sp 1.0)))))
+        (build-receipt-rows (cdr rs) mx (cons row acc)))))
+
+  ;; Emits mobile-friendly dark+light scorecard summary SVGs directly from validated benchmark receipts.
+  (def emit-scorecard-svgs ((out-dir str) (rs (list any))) -> (vec any) (!fs !try)
+    (let* ((mx0 (max-speedup-loop rs 1.0))
+           (mx (if (f64< mx0 1.2) 1.2 mx0))
+           (sums (sum-receipts-loop rs 0.0 0.0))
+           (tot-b (at sums 0))
+           (tot-a (at sums 1))
+           (agg-sp (if (f64> tot-a 0.0) (f64/ tot-b tot-a) 0.0))
+           (agg-red (if (f64> tot-b 0.0) (f64* (f64- 1.0 (f64/ tot-a tot-b)) 100.0) 0.0))
+           (rows (build-receipt-rows rs mx nil))
+           (pill1 (if (f64< agg-sp 1.0)
+                    (cat "Aggregate: " (s/fmt-f64-2 agg-sp) "x slower (+" (s/fmt-f64-1 (f64- 0.0 agg-red)) "% wall)")
+                    (cat "Aggregate: " (s/fmt-f64-2 agg-sp) "x faster (-" (s/fmt-f64-1 agg-red) "% wall)")))
+           (pill2 (cat (s/fmt-f64-2 tot-b) " ms -> " (s/fmt-f64-2 tot-a) " ms | 0 C files | 0 cc")))
+      (emit-card-pair out-dir "scorecard"
+        "Alien Zero-C Scorecard"
+        "Interleaved A/B medians across slices"
+        "Higher is better | Tick = 1.0x baseline"
+        rows
+        (list "Generated by alien-migrate scorecard --svg-dir")
+        pill1 pill2 (f64/ 1.0 mx)))))

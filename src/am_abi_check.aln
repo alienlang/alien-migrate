@@ -182,22 +182,29 @@
 
   ;; True when C symbol sym collides with a host-runtime import or bridge-reserved symbol.
   (def- reserved-bridge-sym-p ((sym str) (ext-mod str) (target str)) -> bool
-    (if (equal target "node")
-      (or (equal sym "napi_register_module_v1")
-          (equal sym "node_api_module_get_api_version_v1")
-          (s/starts-with sym "am_napifn_")
-          (s/starts-with sym "am_napi_")
-          (s/starts-with sym "am_g_")
-          (s/starts-with sym "napi_")
-          (equal sym "malloc")
-          (equal sym "free"))
-      (or (equal sym (cat "PyInit_" ext-mod))
-          (s/starts-with sym "PyInit_")
-          (s/starts-with sym "am_pyfn_")
-          (s/starts-with sym "am_g_")
-          (equal sym "am_py_init_mod")
-          (equal sym "PyModule_Create2")
-          (equal sym "PyLong_AsLongLong")
+    (cond
+      ((equal target "wasm")
+       (or (equal sym "memory")
+           (equal sym "__heap_base")
+           (equal sym "__stack_pointer")
+           (equal sym "__linear_memory")))
+      ((equal target "node")
+       (or (equal sym "napi_register_module_v1")
+           (equal sym "node_api_module_get_api_version_v1")
+           (s/starts-with sym "am_napifn_")
+           (s/starts-with sym "am_napi_")
+           (s/starts-with sym "am_g_")
+           (s/starts-with sym "napi_")
+           (equal sym "malloc")
+           (equal sym "free")))
+      (t
+       (or (equal sym (cat "PyInit_" ext-mod))
+           (s/starts-with sym "PyInit_")
+           (s/starts-with sym "am_pyfn_")
+           (s/starts-with sym "am_g_")
+           (equal sym "am_py_init_mod")
+           (equal sym "PyModule_Create2")
+           (equal sym "PyLong_AsLongLong")
           (equal sym "PyLong_FromLongLong")
           (equal sym "PyLong_AsUnsignedLongLong")
           (equal sym "PyLong_FromUnsignedLongLong")
@@ -222,7 +229,7 @@
           (equal sym "PyExc_RuntimeError")
           (equal sym "PyExc_IndexError")
           (equal sym "PyBytes_Type")
-          (equal sym "_Py_NoneStruct"))))
+          (equal sym "_Py_NoneStruct")))))
 
   ;; Advances past leading ASCII whitespace starting at index i.
   (def- skip-ws-fwd ((s0 str) (i i64) (n i64)) -> i64
@@ -307,7 +314,7 @@
           ((reserved-bridge-sym-p sym ext-mod target)
            (vec nil (cat "ABI mismatch: kernel header declaration '" sym
                          "' collides with reserved "
-                         (if (equal target "node") "Node-API" "CPython abi3")
+                         (cond ((equal target "node") "Node-API") ((equal target "wasm") "Wasm32") (t "CPython abi3"))
                          " bridge symbol")))
           (t (check-sym-collisions (cdr syms) res-pfx ext-mod target))))))
 

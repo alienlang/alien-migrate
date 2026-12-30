@@ -11,6 +11,8 @@
   (import am_py_als_bridge :as alsb)
   (import am_node_bridge :as nb)
   (import am_node_als_bridge :as nalsb)
+  (import am_wasm_link :as wlnk)
+  (import am_wasm_bridge :as wbr)
   (import am_render :as rnd)
 
   ;; Exception-safe sh/dir-p returning nil on ELOOP/EACCES.
@@ -345,15 +347,17 @@
         (vec t (s/trim (at r 1)))
         (vec nil (cat "native smoke import failed for " ext-mod "/" py-mod ": " (at r 2))))))
 
-  ;; Resolves optional als-extra Pure Typed Alien-S companion file fail-closed if missing.
+  ;; Resolves optional als-extra Pure Typed Alien-S companion file fail-closed if missing or non-regular.
   (def- resolve-als-extra ((spec-dir str) (out-dir str) (aex-rel str)) -> (vec any) (!fs-ro !try)
     (if (fx= (len aex-rel) 0)
       (vec t "" "")
       (let ((p1 (resolve-rel spec-dir aex-rel))
             (p2 (sh/path-join out-dir aex-rel)))
         (cond
-          ((sh/file-p p1) (vec t p1 ""))
-          ((sh/file-p p2) (vec t p2 ""))
+          ((sh/exists-p p1)
+           (if (sh/file-p p1) (vec t p1 "") (vec nil "" (cat "als-extra is not a regular file: " p1))))
+          ((sh/exists-p p2)
+           (if (sh/file-p p2) (vec t p2 "") (vec nil "" (cat "als-extra is not a regular file: " p2))))
           (t (vec nil "" (cat "als-extra file not found: " p1)))))))
 
   ;; Builds Alien compiler argv for a Typed Alien-S (.als) slice.
@@ -481,12 +485,62 @@
                         (vec t "alien-s-abi3")
                         (vec nil (cat "zero-C abi3 ld link failed: " (at lr 1) " " (at lr 2))))))))))))))
 
+  ;; Snapshots regular source (+ optional als-extra) into stage-dir and returns #(ok hex-sha256 err) from the exact bytes written.
+  ;; When snap-src or snap-aex is empty, computes SHA-256 of the regular file(s) without writing a snapshot.
+  (def- snapshot-sources-py ((py-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((code (cat "import hashlib, os, stat, sys\n"
+                      "src_p, aex_p, snap_s, snap_e = sys.argv[1:5]\n"
+                      "def read_reg(p, lbl):\n"
+                      "    try: st = os.stat(p)\n"
+                      "    except OSError: raise SystemExit(f'{lbl} not found: {p}')\n"
+                      "    if not stat.S_ISREG(st.st_mode): raise SystemExit(f'{lbl} is not a regular file: {p}')\n"
+                      "    return open(p, 'rb').read()\n"
+                      "h = hashlib.sha256()\n"
+                      "b = read_reg(src_p, 'kernel source')\n"
+                      "if snap_s:\n"
+                      "    os.makedirs(os.path.dirname(snap_s), exist_ok=True)\n"
+                      "    open(snap_s, 'wb').write(b)\n"
+                      "h.update(f'src:{len(b)}:'.encode('ascii') + b + b'\\n')\n"
+                      "if aex_p:\n"
+                      "    e = read_reg(aex_p, 'als-extra source')\n"
+                      "    if snap_e:\n"
+                      "        os.makedirs(os.path.dirname(snap_e), exist_ok=True)\n"
+                      "        open(snap_e, 'wb').write(e)\n"
+                      "    h.update(f'extra:{len(e)}:'.encode('ascii') + e + b'\\n')\n"
+                      "else:\n"
+                      "    h.update(b'extra:none\\n')\n"
+                      "print(h.hexdigest())\n"))
+           (r (sh/exec-cmd (list py-bin "-c" code src-path aex-path snap-src snap-aex) "")))
+      (if (fx= (at r 0) 0) (vec t (s/trim (at r 1)) "") (vec nil "" (cat "failed to snapshot/hash kernel source: " (s/trim (at r 2)))))))
+
+  (def- snapshot-sources-node ((node-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((code (cat "const fs = require('fs'), path = require('path'), crypto = require('crypto');\n"
+                      "const [srcP, aexP, snapS, snapE] = process.argv.slice(1);\n"
+                      "function readReg(p, lbl) {\n"
+                      "  let st;\n"
+                      "  try { st = fs.statSync(p); } catch { console.error(lbl + ' not found: ' + p); process.exit(1); }\n"
+                      "  if (!st.isFile()) { console.error(lbl + ' is not a regular file: ' + p); process.exit(1); }\n"
+                      "  return fs.readFileSync(p);\n"
+                      "}\n"
+                      "const h = crypto.createHash('sha256');\n"
+                      "const b = readReg(srcP, 'kernel source');\n"
+                      "if (snapS) { fs.mkdirSync(path.dirname(snapS), { recursive: true }); fs.writeFileSync(snapS, b); }\n"
+                      "h.update('src:' + b.length + ':'); h.update(b); h.update('\\n');\n"
+                      "if (aexP) {\n"
+                      "  const e = readReg(aexP, 'als-extra source');\n"
+                      "  if (snapE) { fs.mkdirSync(path.dirname(snapE), { recursive: true }); fs.writeFileSync(snapE, e); }\n"
+                      "  h.update('extra:' + e.length + ':'); h.update(e); h.update('\\n');\n"
+                      "} else { h.update('extra:none\\n'); }\n"
+                      "console.log(h.digest('hex'));\n"))
+           (r (sh/exec-cmd (list node-bin "-e" code src-path aex-path snap-src snap-aex) "")))
+      (if (fx= (at r 0) 0) (vec t (s/trim (at r 1)) "") (vec nil "" (cat "failed to snapshot/hash kernel source: " (s/trim (at r 2)))))))
+
   ;; Builds, verifies, and smoke-imports inside stage-dir, then publishes into out-dir.
   (def- link-and-verify-py ((spec sp/SliceSpec) (src-path str) (stage-dir str) (out-dir str)
                             (alien-bin str) (render-bin str) (py-bin str)
                             (host-tgt str) (ld-bin str) (ld-flags (list str))
                             (py-abi3 str) (py-ver str) (obj-path str)
-                            (aex-path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+                            (aex-path str) (src-sha str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((nm (sp/slicespec-name spec))
            (mode (sp/slicespec-mode spec))
            (py-mod (sp/slicespec-host-module spec))
@@ -519,7 +573,7 @@
                 ((not (at chk-ren 0)) (vec nil (at chk-ren 1) (map)))
                 ((not (at smk 0)) (vec nil (at smk 1) (map)))
                 (t
-                 (let* ((info (put (put (put (put (put (put (put (put (put (put (make-map)
+                 (let* ((info (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                                 "slice" nm)
                                 "target" "python")
                                 "mode" mode)
@@ -529,6 +583,8 @@
                                 "obj_bytes" (sh/file-size obj-path))
                                 "so_bytes" (sh/file-size stg-so))
                                 "backend" (at smk 1))
+                                "abi_fingerprint" (sp/spec-abi-fingerprint spec))
+                                "source_sha256" src-sha)
                                 "render_view" out-ren))
                         (wrc (sh/write-atomic stg-rcpt (cat (j/encode-pretty info) "\n") nil)))
                    (if (not wrc)
@@ -581,22 +637,37 @@
            (if (not (at sdr 0))
              (vec nil (at sdr 2) (map))
              (let* ((stage-dir (at sdr 1))
+                    (orig-aex (at aexr 1))
+                    (snap-dir (sh/path-join stage-dir ".am_snap"))
+                    (snap-src (if (equal mode "alien-s") (sh/path-join snap-dir "src.als") ""))
+                    (snap-aex (if (fx> (len orig-aex) 0) (sh/path-join snap-dir "aex.als") ""))
+                    (shash (snapshot-sources-py py-bin src-path orig-aex snap-src snap-aex))
+                    (comp-src (if (fx> (len snap-src) 0) snap-src src-path))
+                    (comp-aex (if (fx> (len snap-aex) 0) snap-aex ""))
                     (obj-path (sh/path-join stage-dir (cat nm ".o")))
                     (hdr-name (cat nm ".h"))
                     (hdr-path (sh/path-join stage-dir hdr-name))
-                    (a-argv (if (equal mode "alien-s")
-                              (alien-s-argv alien-bin (at htgt 1) spec src-path obj-path hdr-path)
-                              (alien-lib-argv alien-bin alien-lib (at htgt 1) spec src-path obj-path hdr-path)))
-                    (ar (sh/exec-cmd a-argv ""))
                     (res
-                      (if (not (fx= (at ar 0) 0))
-                        (vec nil (cat "alien compile failed: " (at ar 1) " " (at ar 2)) (map))
-                        (let ((abichk (abi/verify-kernel-header-abi spec (sh/read-file-or hdr-path ""))))
-                          (if (not (at abichk 0))
-                            (vec nil (at abichk 1) (map))
-                            (link-and-verify-py spec src-path stage-dir out-dir alien-bin render-bin py-bin
-                              (at htgt 1) (at htgt 2) (at htgt 3)
-                              (at pycfg 4) (at pycfg 3) obj-path (at aexr 1))))))
+                      (if (not (at shash 0))
+                        (vec nil (at shash 2) (map))
+                        (let* ((a-argv (if (equal mode "alien-s")
+                                         (alien-s-argv alien-bin (at htgt 1) spec comp-src obj-path hdr-path)
+                                         (alien-lib-argv alien-bin alien-lib (at htgt 1) spec comp-src obj-path hdr-path)))
+                               (ar (sh/exec-cmd a-argv "")))
+                          (if (not (fx= (at ar 0) 0))
+                            (vec nil (cat "alien compile failed: " (at ar 1) " " (at ar 2)) (map))
+                            (let ((post-ok (if (equal mode "alien-s")
+                                             t
+                                             (let ((ph (snapshot-sources-py py-bin src-path orig-aex "" "")))
+                                               (and (at ph 0) (equal (at ph 1) (at shash 1)))))))
+                              (if (not post-ok)
+                                (vec nil "kernel source changed during build; retry build" (map))
+                                (let ((abichk (abi/verify-kernel-header-abi spec (sh/read-file-or hdr-path ""))))
+                                  (if (not (at abichk 0))
+                                    (vec nil (at abichk 1) (map))
+                                    (link-and-verify-py spec comp-src stage-dir out-dir alien-bin render-bin py-bin
+                                      (at htgt 1) (at htgt 2) (at htgt 3)
+                                      (at pycfg 4) (at pycfg 3) obj-path comp-aex (at shash 1))))))))))
                     (_rm (sh/rm-rf stage-dir)))
                res)))))))
 
@@ -685,32 +756,36 @@
          "  }\n"
          "}\n"))
 
-  ;; Returns shared JS smoke-import verifier checking BACKEND, FALLBACK_ENV, and exact .node realpath.
+  ;; Returns shared JS smoke-import verifier checking BACKEND, FALLBACK_ENV, and exact .node realpath (CJS or ESM).
   (def- node-smoke-js () -> str
-    (cat "const fs = require('fs'), path = require('path');\n"
-         "const [dir, jsMod, fbEnv, expNode] = process.argv.slice(1);\n"
+    (cat "const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
+         "const [dir, jsMod, fbEnv, expNode, isEsm] = process.argv.slice(1);\n"
          "delete process.env[fbEnv];\n"
-         "const mod = require(path.resolve(dir, jsMod + '.js'));\n"
-         "if (mod.BACKEND !== 'alien') throw new Error('expected BACKEND=alien, got ' + mod.BACKEND);\n"
-         "if (mod.FALLBACK_ENV !== fbEnv) throw new Error('stale FALLBACK_ENV=' + mod.FALLBACK_ENV);\n"
-         "if (fs.realpathSync(mod._nativePath) !== fs.realpathSync(expNode)) throw new Error('unexpected native path: ' + mod._nativePath);\n"
-         "console.log(mod.BACKEND);\n"))
+         "(async () => {\n"
+         "  const mod = isEsm === '1'\n"
+         "    ? await import(pathToFileURL(path.resolve(dir, jsMod + '.mjs')).href)\n"
+         "    : require(path.resolve(dir, jsMod + '.js'));\n"
+         "  if (mod.BACKEND !== 'alien') throw new Error('expected BACKEND=alien, got ' + mod.BACKEND);\n"
+         "  if (mod.FALLBACK_ENV !== fbEnv) throw new Error('stale FALLBACK_ENV=' + mod.FALLBACK_ENV);\n"
+         "  if (fs.realpathSync(mod._nativePath) !== fs.realpathSync(expNode)) throw new Error('unexpected native path: ' + mod._nativePath);\n"
+         "  console.log(mod.BACKEND);\n"
+         "})().catch((e) => { console.error(e && e.message ? e.message : String(e)); process.exit(1); });\n"))
 
-  ;; Smoke-imports the native _<slice>_alien.node addon and JS wrapper, verifying exact realpath, BACKEND, and FALLBACK_ENV.
+  ;; Smoke-imports the native _<slice>_alien.node addon and JS/MJS wrapper, verifying exact realpath, BACKEND, and FALLBACK_ENV.
   (def- smoke-import-node ((node-bin str) (dir str) (nm str) (js-mod str)
-                           (fb-env str) (node-path str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((r (sh/exec-cmd (list node-bin "-e" (node-smoke-js) dir js-mod fb-env node-path) "")))
+                           (fb-env str) (node-path str) (is-esm bool)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((r (sh/exec-cmd (list node-bin "-e" (node-smoke-js) dir js-mod fb-env node-path (if is-esm "1" "0")) "")))
       (if (fx= (at r 0) 0)
         (vec t (s/trim (at r 1)))
         (vec nil (cat "Node smoke import failed for " js-mod ": " (at r 2))))))
 
   ;; Publishes staged Node.js artifacts into out-dir, keeping backups until final smoke import passes and preserving backups on rollback error.
   (def- publish-staged-node-outputs ((node-bin str) (stage-dir str) (out-dir str)
-                                     (so-name str) (js-mod str) (fb-env str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+                                     (so-name str) (js-mod str) (fb-env str) (is-esm bool)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((code (cat "const child = require('child_process'), crypto = require('crypto'), fs = require('fs'), path = require('path');\n"
-                      "const [stg, out, soName, jsMod, fbEnv, smokeCode, nodeBin] = process.argv.slice(1);\n"
+                      "const [stg, out, soName, jsMod, fbEnv, smokeCode, nodeBin, isEsm] = process.argv.slice(1);\n"
                       (node-cjs-scope-js)
-                      "checkCjsScope(out);\n"
+                      "if (isEsm !== '1') checkCjsScope(out);\n"
                       "const outAbs = resolveRealTarget(out);\n"
                       "if (fs.existsSync(outAbs) && !fs.statSync(outAbs).isDirectory()) throw new Error('output path exists and is not a directory: ' + outAbs);\n"
                       "const staged = fs.readdirSync(stg).filter(fn => fn !== 'package.json' && fs.statSync(path.join(stg, fn)).isFile());\n"
@@ -749,7 +824,7 @@
                       "    fs.renameSync(tmp, dst);\n"
                       "    replaced.push([dst, bakMap.has(dst) ? bakMap.get(dst) : null]);\n"
                       "  }\n"
-                      "  const smk = child.spawnSync(nodeBin, ['-e', smokeCode, out, jsMod, fbEnv, path.join(out, soName)], { encoding: 'utf8' });\n"
+                      "  const smk = child.spawnSync(nodeBin, ['-e', smokeCode, out, jsMod, fbEnv, path.join(out, soName), isEsm], { encoding: 'utf8' });\n"
                       "  if (smk.status !== 0) throw new Error('Node smoke import failed for ' + jsMod + ': ' + ((smk.stderr || smk.stdout || ('exit ' + smk.status)).trim()));\n"
                       "  for (const [, bak] of baks) { try { fs.unlinkSync(bak); } catch {} }\n"
                       "} catch (err) {\n"
@@ -772,7 +847,7 @@
                       "  }\n"
                       "  throw err;\n"
                       "}\n"))
-           (r (sh/exec-cmd (list node-bin "-e" code stage-dir out-dir so-name js-mod fb-env (node-smoke-js) node-bin) "")))
+           (r (sh/exec-cmd (list node-bin "-e" code stage-dir out-dir so-name js-mod fb-env (node-smoke-js) node-bin (if is-esm "1" "0")) "")))
       (if (fx= (at r 0) 0)
         (vec t "")
         (vec nil (cat "failed to publish Node build artifacts into " out-dir ": " (at r 2))))))
@@ -813,20 +888,23 @@
   (def- link-and-verify-node ((spec sp/SliceSpec) (src-path str) (stage-dir str) (out-dir str)
                               (alien-bin str) (render-bin str) (node-bin str) (host-tgt str)
                               (ld-bin str) (ld-flags (list str)) (node-ver str) (obj-path str)
-                              (aex-path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+                              (aex-path str) (src-sha str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((nm (sp/slicespec-name spec))
            (mode (sp/slicespec-mode spec))
            (js-mod (sp/slicespec-host-module spec))
+           (is-esm (sp/slicespec-esm spec))
            (so-name (cat "_" nm "_alien.node"))
            (stg-so (sh/path-join stage-dir so-name))
            (stg-js (sh/path-join stage-dir (cat js-mod ".js")))
+           (stg-mjs (sh/path-join stage-dir (cat js-mod ".mjs")))
            (stg-dts (sh/path-join stage-dir (cat js-mod ".d.ts")))
            (stg-ren (sh/path-join stage-dir (cat js-mod ".render.js")))
            (stg-rcpt (sh/path-join stage-dir "build_receipt.json"))
            (out-ren (sh/path-join out-dir (cat js-mod ".render.js")))
-           (wj (sh/write-atomic stg-js (nb/emit-node-wrapper spec) nil))
+           (wj (if is-esm t (sh/write-atomic stg-js (nb/emit-node-wrapper spec) nil)))
+           (wm (sh/write-atomic stg-mjs (nb/emit-node-esm-wrapper spec) nil))
            (wd (sh/write-atomic stg-dts (nb/emit-node-dts spec) nil)))
-      (if (not (and wj wd))
+      (if (not (and wj wm wd))
         (vec nil (cat "failed to write generated Node wrapper/d.ts into " stage-dir) (map))
         (let ((lr (build-zero-c-napi-node spec stage-dir alien-bin host-tgt ld-bin ld-flags obj-path aex-path stg-so)))
           (if (not (at lr 0))
@@ -835,32 +913,37 @@
                          (rnd/render-file-for-target src-path "node" render-bin)
                          (vec t "// alien-render unavailable; inspect source directly\n" "")))
                    (wr (if (at rr 0) (sh/write-atomic stg-ren (at rr 1) nil) nil))
-                   (chk-js (check-js-syntax node-bin stg-js))
+                   (chk-js (if is-esm (vec t "") (check-js-syntax node-bin stg-js)))
+                   (chk-mjs (check-js-syntax node-bin stg-mjs))
                    (chk-ren (cond
                               ((not (at rr 0)) (vec nil (at rr 2)))
                               ((not wr) (vec nil (cat "failed to write render view: " stg-ren)))
                               (t (check-js-syntax node-bin stg-ren))))
-                   (smk (smoke-import-node node-bin stage-dir nm js-mod (sp/slicespec-fallback-env spec) stg-so)))
+                   (smk (smoke-import-node node-bin stage-dir nm js-mod (sp/slicespec-fallback-env spec) stg-so is-esm)))
               (cond
                 ((not (at chk-js 0)) (vec nil (at chk-js 1) (map)))
+                ((not (at chk-mjs 0)) (vec nil (at chk-mjs 1) (map)))
                 ((not (at chk-ren 0)) (vec nil (at chk-ren 1) (map)))
                 ((not (at smk 0)) (vec nil (at smk 1) (map)))
                 (t
-                 (let* ((info (put (put (put (put (put (put (put (put (put (put (make-map)
+                 (let* ((info (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                                 "slice" nm)
                                 "target" "node")
                                 "mode" mode)
                                 "bridge" (at lr 1))
+                                "esm" is-esm)
                                 "host_module" js-mod)
                                 "node_version" node-ver)
                                 "obj_bytes" (sh/file-size obj-path))
                                 "so_bytes" (sh/file-size stg-so))
                                 "backend" (at smk 1))
+                                "abi_fingerprint" (sp/spec-abi-fingerprint spec))
+                                "source_sha256" src-sha)
                                 "render_view" out-ren))
                         (wrc (sh/write-atomic stg-rcpt (cat (j/encode-pretty info) "\n") nil)))
                    (if (not wrc)
                      (vec nil (cat "failed to write staged build receipt: " stg-rcpt) (map))
-                     (let ((pub (publish-staged-node-outputs node-bin stage-dir out-dir so-name js-mod (sp/slicespec-fallback-env spec))))
+                     (let ((pub (publish-staged-node-outputs node-bin stage-dir out-dir so-name js-mod (sp/slicespec-fallback-env spec) is-esm)))
                        (if (not (at pub 0))
                          (vec nil (at pub 1) (map))
                          (vec t "ok" info)))))))))))))
@@ -904,29 +987,252 @@
         ((not (at aexr 0))
          (vec nil (at aexr 2) (map)))
         (t
-         (let ((cjs (check-node-cjs-context node-bin out-dir)))
+         (let ((cjs (if (sp/slicespec-esm spec) (vec t "") (check-node-cjs-context node-bin out-dir))))
            (if (not (at cjs 0))
              (vec nil (at cjs 1) (map))
              (let ((sdr (make-node-stage-dir node-bin out-dir)))
                (if (not (at sdr 0))
                  (vec nil (at sdr 2) (map))
                  (let* ((stage-dir (at sdr 1))
+                        (orig-aex (at aexr 1))
+                        (snap-dir (sh/path-join stage-dir ".am_snap"))
+                        (snap-src (if (equal mode "alien-s") (sh/path-join snap-dir "src.als") ""))
+                        (snap-aex (if (fx> (len orig-aex) 0) (sh/path-join snap-dir "aex.als") ""))
+                        (shash (snapshot-sources-node node-bin src-path orig-aex snap-src snap-aex))
+                        (comp-src (if (fx> (len snap-src) 0) snap-src src-path))
+                        (comp-aex (if (fx> (len snap-aex) 0) snap-aex ""))
                         (obj-path (sh/path-join stage-dir (cat nm ".o")))
                         (hdr-path (sh/path-join stage-dir (cat nm ".h")))
-                        (a-argv (if (equal mode "alien-s")
-                                  (alien-s-argv alien-bin (at htgt 1) spec src-path obj-path hdr-path)
-                                  (alien-lib-argv alien-bin alien-lib (at htgt 1) spec src-path obj-path hdr-path)))
-                        (ar (sh/exec-cmd a-argv ""))
                         (res
+                          (if (not (at shash 0))
+                            (vec nil (at shash 2) (map))
+                            (let* ((a-argv (if (equal mode "alien-s")
+                                             (alien-s-argv alien-bin (at htgt 1) spec comp-src obj-path hdr-path)
+                                             (alien-lib-argv alien-bin alien-lib (at htgt 1) spec comp-src obj-path hdr-path)))
+                                   (ar (sh/exec-cmd a-argv "")))
+                              (if (not (fx= (at ar 0) 0))
+                                (vec nil (cat "alien compile failed: " (at ar 1) " " (at ar 2)) (map))
+                                (let ((post-ok (if (equal mode "alien-s")
+                                                 t
+                                                 (let ((ph (snapshot-sources-node node-bin src-path orig-aex "" "")))
+                                                   (and (at ph 0) (equal (at ph 1) (at shash 1)))))))
+                                  (if (not post-ok)
+                                    (vec nil "kernel source changed during build; retry build" (map))
+                                    (let ((abichk (abi/verify-kernel-header-abi spec (sh/read-file-or hdr-path ""))))
+                                      (if (not (at abichk 0))
+                                        (vec nil (at abichk 1) (map))
+                                        (link-and-verify-node spec comp-src stage-dir out-dir alien-bin render-bin node-bin
+                                          (at htgt 1) (at htgt 2) (at htgt 3) (at ncfg 1) obj-path comp-aex (at shash 1))))))))))
+                        (_rm (sh/rm-rf stage-dir)))
+                   res)))))))))
+
+  ;; True if any FnSpec in fs declares a custom-als entrypoint (unsupported on wasm target).
+  (def- has-custom-als-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((fx> (len (sp/fnspec-custom-als (car fs))) 0) t)
+      (t (has-custom-als-p (cdr fs)))))
+
+  ;; Builds JSON array of [host-name, c-name] pairs for Wasm smoke export verification.
+  (def- wasm-export-pairs-json ((fs (list sp/FnSpec)) (acc (vec any))) -> str
+    (if (null fs)
+      (j/encode acc)
+      (let ((f (car fs)))
+        (wasm-export-pairs-json (cdr fs)
+          (vec-push acc (vec (sp/fnspec-host-name f) (sp/fnspec-c-name f)))))))
+
+  ;; Atomically publishes staged Wasm build artifacts into out-dir with preflight, smoke test, and rollback.
+  (def- publish-wasm-artifacts ((node-bin str) (stage-dir str) (out-dir str) (wasm-name str)
+                                (hmod str) (exp-json str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((code (cat
+                   "const fs = require('fs'), path = require('path'), crypto = require('crypto'), child = require('child_process');\n"
+                   "const { pathToFileURL } = require('url');\n"
+                   "const [stg, out, wasmName, hmod, expJson, nodeBin] = process.argv.slice(1);\n"
+                   "const files = [wasmName, hmod + '.mjs', hmod + '.cjs', hmod + '.d.ts', hmod + '.render.js', 'build_receipt.json'];\n"
+                   "const smokeCode = `\n"
+                   "  const fs = require('fs'), path = require('path'), { pathToFileURL } = require('url');\n"
+                   "  const [d0, m, wn, ej] = process.argv.slice(1);\n"
+                   "  const d = path.resolve(d0);\n"
+                   "  const pairs = JSON.parse(ej);\n"
+                   "  (async () => {\n"
+                   "    const c = require(path.join(d, m + '.cjs'));\n"
+                   "    if (c.BACKEND !== 'alien-wasm') throw new Error('bad CJS backend: ' + c.BACKEND);\n"
+                   "    if (typeof c.instantiate !== 'function' || typeof c.instantiateSync !== 'function') throw new Error('missing CJS instantiate helpers');\n"
+                   "    const e = await import(pathToFileURL(path.join(d, m + '.mjs')).href);\n"
+                   "    if (e.BACKEND !== 'alien-wasm') throw new Error('bad ESM backend: ' + e.BACKEND);\n"
+                   "    for (const [hn, cn] of pairs) {\n"
+                   "      if (typeof c[hn] !== 'function') throw new Error('missing CJS export: ' + hn);\n"
+                   "      if (typeof e[hn] !== 'function') throw new Error('missing ESM export: ' + hn);\n"
+                   "      if (typeof c._instance.exports[cn] !== 'function') throw new Error('missing wasm export: ' + cn);\n"
+                   "    }\n"
+                   "    const preMod = new WebAssembly.Module(fs.readFileSync(path.join(d, wn)));\n"
+                   "    const pm = await e.instantiate(preMod);\n"
+                   "    if (pm.BACKEND !== 'alien-wasm') throw new Error('WebAssembly.Module instantiate failed');\n"
+                   "  })().catch((err) => { console.error(err.message || err); process.exit(1); });\n"
+                   "`;\n"
+                   "const preSmk = child.spawnSync(nodeBin, ['-e', smokeCode, path.resolve(stg), hmod, wasmName, expJson], { encoding: 'utf8' });\n"
+                   "if (preSmk.status !== 0) { console.error('wasm smoke import failed: ' + ((preSmk.stderr || preSmk.stdout || ('exit ' + preSmk.status)).trim())); process.exit(1); }\n"
+                   "const outAbs = path.resolve(out);\n"
+                   "if (fs.existsSync(outAbs)) {\n"
+                   "  const ost = fs.lstatSync(outAbs);\n"
+                   "  if (!ost.isDirectory() && !ost.isSymbolicLink()) { console.error('out-dir is not a directory: ' + out); process.exit(1); }\n"
+                   "} else { fs.mkdirSync(outAbs, { recursive: true }); }\n"
+                   "for (const f of files) {\n"
+                   "  const dst = path.join(outAbs, f);\n"
+                   "  try {\n"
+                   "    const st = fs.lstatSync(dst);\n"
+                   "    if (st.isSymbolicLink() || !st.isFile()) { console.error('refusing non-regular destination: ' + dst); process.exit(1); }\n"
+                   "  } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+                   "}\n"
+                   "const tag = process.pid + '-' + crypto.randomBytes(6).toString('hex');\n"
+                   "const tmps = [], baks = [], replaced = [];\n"
+                   "try {\n"
+                   "  for (const f of files) {\n"
+                   "    const dst = path.join(outAbs, f);\n"
+                   "    const tmp = path.join(outAbs, '.am-wasm-tmp-' + tag + '-' + f);\n"
+                   "    const fd = fs.openSync(tmp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o644);\n"
+                   "    try { fs.writeSync(fd, fs.readFileSync(path.join(stg, f))); } finally { fs.closeSync(fd); }\n"
+                   "    tmps.push([tmp, dst]);\n"
+                   "    try {\n"
+                   "      fs.lstatSync(dst);\n"
+                   "      const bak = path.join(outAbs, '.am-wasm-bak-' + tag + '-' + f);\n"
+                   "      fs.copyFileSync(dst, bak);\n"
+                   "      baks.push([dst, bak]);\n"
+                   "    } catch (e) { if (e.code !== 'ENOENT') throw e; }\n"
+                   "  }\n"
+                   "  const bakMap = new Map(baks);\n"
+                   "  for (const [tmp, dst] of tmps) {\n"
+                   "    fs.renameSync(tmp, dst);\n"
+                   "    replaced.push([dst, bakMap.has(dst) ? bakMap.get(dst) : null]);\n"
+                   "  }\n"
+                   "  const postSmk = child.spawnSync(nodeBin, ['-e', smokeCode, outAbs, hmod, wasmName, expJson], { encoding: 'utf8' });\n"
+                   "  if (postSmk.status !== 0) throw new Error('post-publish wasm smoke failed: ' + ((postSmk.stderr || postSmk.stdout || ('exit ' + postSmk.status)).trim()));\n"
+                   "  for (const [, bak] of baks) { try { fs.unlinkSync(bak); } catch {} }\n"
+                   "} catch (err) {\n"
+                   "  for (const [tmp] of tmps) { try { fs.unlinkSync(tmp); } catch {} }\n"
+                   "  const keptBaks = new Set();\n"
+                   "  const restoreErrs = [];\n"
+                   "  for (let i = replaced.length - 1; i >= 0; i--) {\n"
+                   "    const [dst, bak] = replaced[i];\n"
+                   "    try {\n"
+                   "      if (bak !== null) fs.renameSync(bak, dst);\n"
+                   "      else fs.unlinkSync(dst);\n"
+                   "    } catch (re) {\n"
+                   "      if (bak !== null) keptBaks.add(bak);\n"
+                   "      restoreErrs.push(dst + (bak !== null ? (' [recovery backup kept at ' + bak + ']') : '') + ': ' + (re.message || re));\n"
+                   "    }\n"
+                   "  }\n"
+                   "  for (const [, bak] of baks) {\n"
+                   "    if (!keptBaks.has(bak)) { try { fs.unlinkSync(bak); } catch {} }\n"
+                   "  }\n"
+                   "  let msg = err.message || String(err);\n"
+                   "  if (restoreErrs.length > 0) msg += '; rollback restore failed: ' + restoreErrs.join('; ');\n"
+                   "  console.error(msg); process.exit(1);\n"
+                   "}\n"))
+           (r (sh/exec-cmd (list node-bin "-e" code stage-dir out-dir wasm-name hmod exp-json node-bin) "")))
+      (if (fx= (at r 0) 0)
+        (vec t "")
+        (vec nil (s/trim (at r 2))))))
+
+  ;; Compiles a Wasm32 freestanding slice via wasm32-none -> header ABI verify -> Pure-Alien linker -> alien-ir-verify -> atomic publish.
+  (def- build-wasm-slice ((spec sp/SliceSpec) (spec-dir str) (out-dir str) (alien-dir str)
+                          (node-bin str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((src-path (resolve-rel spec-dir (sp/slicespec-source spec)))
+           (nm (sp/slicespec-name spec))
+           (hmod (sp/slicespec-host-module spec))
+           (tools (resolve-alien-tools alien-dir))
+           (alien-bin (at tools 1))
+           (render-bin (at tools 2))
+           (irv-bin (sh/path-join (sh/dirname alien-bin) "alien-ir-verify"))
+           (ncfg (detect-node-config node-bin)))
+      (cond
+        ((not (equal (sp/slicespec-mode spec) "alien-s"))
+         (vec nil "--target wasm requires (mode alien-s)" (map)))
+        ((fx> (len (sp/slicespec-als-extra spec)) 0)
+         (vec nil "--target wasm does not support als-extra" (map)))
+        ((has-custom-als-p (sp/slicespec-exports spec))
+         (vec nil "--target wasm does not support custom-als" (map)))
+        ((fx> (len (sp/slicespec-fallback-module spec)) 0)
+         (vec nil "--target wasm does not support fallback-module" (map)))
+        ((fx> (len (sp/slicespec-fallback-env spec)) 0)
+         (vec nil "--target wasm does not support fallback-env" (map)))
+        ((not (sh/file-p src-path)) (vec nil (cat "Alien source not found: " src-path) (map)))
+        ((not (at tools 0)) (vec nil (at tools 4) (map)))
+        ((not (at ncfg 0)) (vec nil (at ncfg 3) (map)))
+        ((and (sp/slicespec-verify-ir spec) (not (safe-exec-p irv-bin)))
+         (vec nil (cat "alien-ir-verify required for wasm --verify-ir not found: " irv-bin) (map)))
+        (t
+         (let ((stage-dir (sh/mktemp-dir "am-wasm-stg-")))
+           (if (or (fx= (len stage-dir) 0) (not (sh/dir-p stage-dir)))
+             (vec nil "failed to create wasm staging directory (check TMPDIR)" (map))
+             (let* ((snap-src (sh/path-join (sh/path-join stage-dir ".am_snap") "src.als"))
+                    (shash (snapshot-sources-node node-bin src-path "" snap-src ""))
+                    (obj-path (sh/path-join stage-dir (cat nm ".o")))
+                    (hdr-path (sh/path-join stage-dir (cat nm ".h")))
+                    (wasm-name (cat nm ".wasm"))
+                    (stg-wasm (sh/path-join stage-dir wasm-name))
+                    (stg-mjs (sh/path-join stage-dir (cat hmod ".mjs")))
+                    (stg-cjs (sh/path-join stage-dir (cat hmod ".cjs")))
+                    (stg-dts (sh/path-join stage-dir (cat hmod ".d.ts")))
+                    (stg-ren (sh/path-join stage-dir (cat hmod ".render.js")))
+                    (stg-rcpt (sh/path-join stage-dir "build_receipt.json"))
+                    (a0 (list alien-bin "--alien-s" "--target" "wasm32-none" (sp/slicespec-opt spec)))
+                    (a1 (if (sp/slicespec-allow-fp-simd spec) (append a0 (list "--allow-fp-simd")) a0))
+                    (a2 (if (sp/slicespec-verify-ir spec)
+                          (append a1 (list "--verify-ir" "--ir-verify-bin" irv-bin))
+                          a1))
+                    (a-argv (append a2 (list "--file" snap-src "--out-obj" obj-path "--emit-header" hdr-path)))
+                    (res
+                      (if (not (at shash 0))
+                        (vec nil (at shash 2) (map))
+                        (let ((ar (sh/exec-cmd a-argv "")))
                           (if (not (fx= (at ar 0) 0))
-                            (vec nil (cat "alien compile failed: " (at ar 1) " " (at ar 2)) (map))
+                            (vec nil (cat "alien wasm32-none compile failed: " (at ar 1) " " (at ar 2)) (map))
                             (let ((abichk (abi/verify-kernel-header-abi spec (sh/read-file-or hdr-path ""))))
                               (if (not (at abichk 0))
                                 (vec nil (at abichk 1) (map))
-                                (link-and-verify-node spec src-path stage-dir out-dir alien-bin render-bin node-bin
-                                  (at htgt 1) (at htgt 2) (at htgt 3) (at ncfg 1) obj-path (at aexr 1))))))
-                        (_rm (sh/rm-rf stage-dir)))
-                   res)))))))))
+                                (let ((lr (wlnk/link-wasm32-obj obj-path stg-wasm)))
+                                  (if (not (at lr 0))
+                                    (vec nil (at lr 2) (map))
+                                    (let* ((iv-a0 (list irv-bin "--target" "wasm32-none" "--strict-unpriv"
+                                                        "--verify-wasm-fs" stg-wasm "--wasm-kind" "linked"))
+                                           (iv-argv (if (sp/slicespec-allow-fp-simd spec)
+                                                      (append iv-a0 (list "--allow-fp-simd"))
+                                                      iv-a0))
+                                           (iv (if (sp/slicespec-verify-ir spec)
+                                                 (sh/exec-cmd iv-argv "")
+                                                 (vec 0 "" ""))))
+                                      (if (not (fx= (at iv 0) 0))
+                                        (vec nil (cat "linked wasm failed alien-ir-verify: " (at iv 1) " " (at iv 2)) (map))
+                                        (let* ((wm (sh/write-atomic stg-mjs (wbr/emit-wasm-mjs spec) nil))
+                                               (wc (sh/write-atomic stg-cjs (wbr/emit-wasm-cjs spec) nil))
+                                               (wd (sh/write-atomic stg-dts (wbr/emit-wasm-dts spec) nil))
+                                               (rr (if (fx> (len render-bin) 0)
+                                                     (rnd/render-file-for-target snap-src "wasm" render-bin)
+                                                     (vec t "// alien-render unavailable\n" "")))
+                                               (wr (if (at rr 0) (sh/write-atomic stg-ren (at rr 1) nil) nil))
+                                               (info (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                       "slice" nm)
+                                                       "target" "wasm")
+                                                       "mode" "alien-s")
+                                                       "bridge" "alien-s-wasm32")
+                                                       "host_module" hmod)
+                                                       "obj_bytes" (sh/file-size obj-path))
+                                                       "so_bytes" (sh/file-size stg-wasm))
+                                                       "backend" "alien-wasm")
+                                                       "abi_fingerprint" (sp/spec-abi-fingerprint spec))
+                                                       "source_sha256" (at shash 1))
+                                                       "render_view" (sh/path-join out-dir (cat hmod ".render.js"))))
+                                               (wrc (sh/write-atomic stg-rcpt (cat (j/encode-pretty info) "\n") nil)))
+                                          (if (not (and wm wc wd wr wrc))
+                                            (vec nil "failed to stage wasm wrapper/receipt files" (map))
+                                            (let ((pub (publish-wasm-artifacts node-bin stage-dir out-dir wasm-name hmod
+                                                         (wasm-export-pairs-json (sp/slicespec-exports spec) (vec)))))
+                                              (if (at pub 0)
+                                                (vec t "ok" info)
+                                                (vec nil (at pub 1) (map))))))))))))))))
+                    (_rm (sh/rm-rf stage-dir)))
+               res)))))))
 
   ;; Dispatches migrate.sexp slice build with explicit Python and Node.js runtime binaries.
   (def build-slice-target ((spec-path str) (out-dir str) (alien-dir str) (py-bin str)
@@ -944,6 +1250,8 @@
                (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin))
               ((equal tgt "node")
                (build-node-slice spec (sh/dirname spec-path) out-dir alien-dir (resolve-host-bin node-bin)))
+              ((equal tgt "wasm")
+               (build-wasm-slice spec (sh/dirname spec-path) out-dir alien-dir (resolve-host-bin node-bin)))
               (t (vec nil (cat "unsupported build target: " tgt) (map)))))))))
 
   ;; Dispatches migrate.sexp slice build (compatible 5-arg signature; resolves NODE env for node slices).
