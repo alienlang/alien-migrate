@@ -24,8 +24,10 @@ migrated library runs slower than the JavaScript it replaced.
 - **Whole library, end to end through Node:** the final tree parses a
   79 KB document at **0.50x** baseline (`5.512 ms` to `11.002 ms`), a
   50 KB autolink-heavy document at **0.52x**, and a 43 KB escape-heavy
-  one at **0.89x**. Wave 0 alone is roughly neutral, which is exactly what
-  you'd expect from leaves that barely run.
+  one at **0.89x**. Wave 0 alone was near neutral on the 79 KB document
+  (**0.99x**) and the escape document (**1.02x**), but it wasn't neutral
+  everywhere: the autolink document ran at **0.79x**, which is 26.1 percent
+  more latency.
 - **Where native code does win:** one coarse call to `escapeHtmlEntities`
   on a 73 KB string runs **1.37x faster** than V8, guard included. The
   kernels aren't slow. The boundary is chatty, and the strings are small.
@@ -33,6 +35,8 @@ migrated library runs slower than the JavaScript it replaced.
   (4 of 32, then 10 of 67). Six map onto the generated ABI exactly. The
   other eight return strings, so they need a host-side lone-surrogate
   guard, because the UTF-8 crossing would otherwise corrupt the input.
+  That was the v0.6.0 split; the v0.7.0 section below explains why every
+  string-taking wrapper now has a fallback.
 - **Correctness:** 452 unmodified upstream unit tests passed at every
   stage, 2,228 upstream spec inputs produced identical HTML, and 136,442
   seeded differential kernel checks found no mismatch.
@@ -55,11 +59,29 @@ it cleanly in 0.672 s.
 One seam did break, and it was worth catching. The runner used to show an
 unguarded native escaper replacing a lone surrogate with U+FFFD. The generated
 bridge now refuses that input with a `RangeError`, so the runner asserts the
-refusal instead. The pilot's JavaScript guard still earns its place, although
-its job changed: it preserves exact upstream behavior now, rather than
-preventing silent corruption. All four staged trees passed the same 452
-unmodified unit tests, 2,228 spec inputs produced identical HTML, and 136,442
-differential kernel checks found no mismatch.
+refusal instead. That refusal also exposed a gap in the pilot itself: only the
+eight string-returning wrappers tested for a lone surrogate first, so a
+surrogate in a link or an autolink reached an unguarded numeric helper and
+threw where upstream returns HTML.
+
+Every one of the twelve string-taking wrappers now falls back to its untouched
+upstream body. The eight string-returning wrappers keep their regex guard,
+because the published timings already include it. The four numeric helpers
+(`countUnmatchedClosing`, `findClosingBracket`, `backtickRunLength`, and
+`findAutolinkEnd`) don't pay for a scan on ordinary calls, though. They call
+native code first and catch only the bridge's lone-surrogate refusal, so a
+`TypeError` or another `RangeError`, such as a fractional index, still reaches
+the caller. The parity probe now covers link, autolink, trailing-bracket, and
+backtick cases plus the exported numeric helpers directly, since the old probe
+happened to put its surrogate where a guarded escaper caught it.
+
+I didn't remeasure the timings below, and they predate both the bridge refusal
+and the numeric fallback. A `try` block adds no string scan when nothing
+throws, but that isn't a measurement, so the historical numbers stay labeled
+as the v0.6.0 result rather than quietly becoming a v0.7.0 claim. All four
+staged trees passed the same 452 unmodified unit tests, 2,228 spec inputs
+produced identical HTML, 136,442 differential kernel checks found no mismatch,
+and 11 lone-surrogate parity checks matched upstream.
 
 String lists, pairs, and unchanged results landed in the same release, but no
 marked node was re-migrated through them here. `splitEscapedCells` looks like
@@ -182,8 +204,11 @@ and leaves `src/marked.ts`, the exports map, and every test file alone.
 ## Numbers, End to End Through Node
 
 One fresh process per stage per pass, five passes, each child reporting its
-own median after warmup. The spans across passes were tight, roughly 1 to 3
-percent, so the differences below aren't noise.
+own median after warmup. The spans across passes, measured as
+`(max - min) / median`, ran from 0.7 to 6.4 percent. Chatty `decodeBig` had
+the widest span at 6.41 percent, and 9 of the 24 stage-and-workload spans
+exceeded 3 percent, so I wouldn't read much into the near-neutral Wave-0
+results. The large gaps below are still well outside that spread.
 
 - **79 KB document:** baseline `5.512 ms`, Wave 0 `5.595 ms` (0.99x),
   chatty Wave 1 `11.030 ms` (0.50x), final `11.002 ms` (0.50x).

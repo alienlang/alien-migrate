@@ -21,7 +21,14 @@ Upstream has landed more than the current diagnostics suggest. These pieces comp
 
 ## Why the generated bridges stop
 
-The generated bridges combine features that upstream currently supports only in separate modules, plus a few features it doesn't support on COFF at all. The Python bridge for `math_stats` has 28 `extern-c` declarations, 8 `extern-data` declarations, 14 static declarations, one `leaf-addr` table, 4 `:borrowed` struct helpers, and 8 `alloca-fixed` objects. The Node bridge is similar, with 30 `extern-c` declarations and 43 `alloca-fixed` objects.
+The generated bridges combine features that upstream currently supports only in separate modules, plus a few features it doesn't support on COFF at all. I regenerated both bridges from this tree, rather than carrying the v0.6.0 counts forward:
+
+```sh
+CC=/nonexistent/cc ./build/alien-migrate build --spec examples/math_stats/migrate.sexp --out /tmp/math-stats-out --alien-dir "$ALIEN_DIR"
+CC=/nonexistent/cc ./build/alien-migrate build --spec examples/node_math/migrate.sexp --out /tmp/node-math-out --alien-dir "$ALIEN_DIR"
+```
+
+Counting declarations and forms in the generated `math_stats_pybridge.als` and `node_math_nodebridge.als` files gives the current shape. The Python bridge for `math_stats` has 36 `extern-c` declarations, 9 `extern-data` declarations, 14 static declarations (11 `static-data` and 3 `static-buf`), one `leaf-addr` table, 9 `:borrowed` helpers, and 9 `alloca-fixed` objects. The Node bridge is similar, with 37 `extern-c` declarations, 16 `:borrowed` parameters, and 52 `alloca-fixed` objects. The bridges have only grown since v0.6.0, so the conclusion hasn't changed.
 
 ### The kernel flags need a COFF branch
 

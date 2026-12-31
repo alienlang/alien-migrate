@@ -497,6 +497,20 @@
       "  throws(() => m.split_row(\"\\uDC00|x\"), RangeError, \"lone UTF-16 surrogate\");\n"
       "  assert.strictEqual(m.escape_html(\"\\uFFFD<\"), \"\\uFFFD&lt;\");\n"
       "  assert.deepStrictEqual(m.normalize_lines([\"\\uFFFD\", \"\\uD83D\\uDE80\"]), [\"\\uFFFD\", \"\\u{1f680}\"]);\n"
+      "  // An accessor-backed element is read once, so the bridge validates and encodes the\n"
+      "  // same value. A second read could hand back a different string, a lone surrogate,\n"
+      "  // or a number, and none of those may reach the kernel.\n"
+      "  for (const next of [\"different\", \"\\uD800\", 42]) {\n"
+      "    let reads = 0; const a = [\"\"];\n"
+      "    Object.defineProperty(a, 0, { get: () => reads++ === 0 ? \"original\" : next });\n"
+      "    assert.deepStrictEqual(m.normalize_lines(a), [\"original\"]);\n"
+      "    assert.strictEqual(reads, 1);\n"
+      "  }\n"
+      "  // The length is snapshotted too: a getter that shrinks the array does not quietly\n"
+      "  // drop the tail, because the missing element still has to be a string.\n"
+      "  const shrunk = [\"\", \"x\"];\n"
+      "  Object.defineProperty(shrunk, 0, { get: () => { shrunk.length = 1; return \"original\"; } });\n"
+      "  throws(() => m.normalize_lines(shrunk), TypeError, \"string[]\");\n"
       "}\n"
       "console.log(\"ABI_JS_OK\");\n"))
 
@@ -630,6 +644,47 @@
          "    (fn \"bad_pair\" (c-name \"bad_pair\") (params) (return (pair str-out i64)))\n"
          "    (fn \"extremes\" (c-name \"extremes\") (params (x i64)) (return (pair i64 bool)))))\n"))
 
+  ;; True when one marked pilot wrapper line falls back to its own upstream body,
+  ;; either by testing first or by catching only the bridge's surrogate refusal.
+  (def- marked-wrapper-ok ((line str)) -> bool
+    (let* ((f (s/index-of line "function "))
+           (p (s/index-of line "("))
+           (nm (if (and (fx>= f 0) (fx> p (fx+ f 9))) (sub line (fx+ f 9) p) ""))
+           (tested (and (s/contains line "__loneSurrogate.test(")
+                        (s/contains line (cat "? __js_" nm "("))))
+           (caught (and (s/contains line "try { return __native.")
+                        (s/contains line (cat "catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_" nm "(")))))
+      (and (fx> (len nm) 0) (or tested caught))))
+
+  ;; Returns #(ok count) over the pilot's string-taking native wrapper lines, which
+  ;; the signature itself identifies, so a new wrapper cannot skip the check by
+  ;; being absent from a list of names.
+  (def- marked-wrappers-loop ((lines (list str)) (ok bool) (n i64)) -> (vec any)
+    (if (null lines)
+      (vec ok n)
+      (let ((line (car lines)))
+        (if (and (s/contains line "function ") (s/contains line ": string")
+                 (s/contains line "__native."))
+          (marked-wrappers-loop (cdr lines) (and ok (marked-wrapper-ok line)) (fx+ n 1))
+          (marked-wrappers-loop (cdr lines) ok n)))))
+
+  ;; The marked pilot needs the upstream tree for its real parity probe, so the
+  ;; offline suite pins the wrapper shape that probe exercises: twelve
+  ;; string-taking wrappers, each with its own fallback, and a refusal test
+  ;; narrow enough that other RangeErrors still reach the caller.
+  (def- marked-wrapper-checks () -> bool (!io !fs-ro !try)
+    (let* ((text (sh/read-file-or "examples/marked_pilot/run_pilot.aln" ""))
+           (r (marked-wrappers-loop (s/split-lines text) t 0)))
+      (chk (and (at r 0) (fx= (at r 1) 12)
+                (s/contains text "c.charCodeAt(0) > 127")
+                (s/contains text "function __isLoneSurrogateRefusal(e: unknown)")
+                (s/contains text "e instanceof RangeError")
+                (s/contains text "lone UTF-16 surrogate in string argument")
+                (s/contains text "+ REFUSAL +")
+                (s/contains text "'autolink-paren'")
+                (s/contains text "surrogateEq('backtickRunLength'"))
+           "abi marked pilot: every string-taking wrapper falls back on a lone surrogate")))
+
   ;; Parser checks: the new forms parse, and everything past two returns fails by name.
   (def- spec-checks () -> bool (!io !try)
     (let* ((head "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") (exports ")
@@ -716,7 +771,8 @@
                            "--allow-extern-c" "--allow-static-mut"
                            "--file" (sh/path-join nd-out "abi_nd_nodebridge.als")
                            "--out-obj" (sh/path-join d "nd_mac.o")) "")))
-          (and (spec-checks)
+          (and (marked-wrapper-checks)
+               (spec-checks)
                (chk (and (fx= (at r-py 0) 0) (s/contains (at r-py 1) "ABI_PY_OK"))
                     "abi python: lists, pairs, unchanged identity, spilled args, surrogates, layout errors")
                (chk (and (fx= (at r-js 0) 0) (s/contains (at r-js 1) "ABI_JS_OK"))

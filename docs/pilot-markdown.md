@@ -13,7 +13,7 @@ and passed the unmodified upstream suite. Most of what's left needs a host objec
 receiver, but the computation worth having sits behind `list[str]` and a second return
 value.
 
-- **End to end, upstream's own documentation:** the full migration ran at 0.99x on the
+- **End to end, upstream's own documentation:** the full migration ran at 0.98x on the
   core converter (134.7 ms to 136.8 ms) and 0.99x with ten extensions (197.6 ms to
   200.5 ms), over 68 files and 312,396 characters. Every stage produced output identical
   to upstream.
@@ -23,8 +23,8 @@ value.
 - **Coverage:** 6 of 62 Wave-0 nodes and 20 of 168 Wave-1 nodes moved. Four more nodes
   were expressible and I abandoned them anyway, while 12 stubs hold no computation and
   don't count either way.
-- **Correctness:** 1,290 upstream tests passed with 52 skipped, the same as upstream, and
-  108,046 direct comparisons against the original functions matched.
+- **Correctness:** 1,238 upstream tests passed and 52 skipped, out of 1,290 total, the
+  same as upstream, and 108,046 direct comparisons against the original functions matched.
 - **The useful gaps:** `list[str]` blocked 10 nodes and 243 upstream lines, and a single
   return value blocked another 10. Those two groups hold real text transforms, which is
   more than I can say for the 78 nodes that need a host object.
@@ -62,11 +62,11 @@ the generated wrapper would otherwise change the exception or the result.
   measured against several CPython C builtins and a regex.
 - **Parity:** 118,420 direct comparisons passed, including 2,074
   NormalizeWhitespace documents at five tab lengths. The unmodified upstream
-  suite passed 1,290 tests with 52 skipped at stage 4.
+  suite had 1,238 tests passed and 52 skipped, out of 1,290 total, at stage 4.
 - **The converter:** 136.945 ms against 134.586 ms upstream on the core
   documentation run, or 0.98x in that run. Stage 3 measured 138.090 ms, so the
   coarse node recovered part of what the chatty nodes cost and no more. The
-  original 0.99x headline stays the honest summary.
+  original 0.98x headline stays the honest summary.
 
 String lists and pairs don't unlock the other 19 nodes in those two groups by
 themselves. Some also need codepoint indices, a config, or a receiver, and this
@@ -174,7 +174,7 @@ variation ran from 0.3% to 2.0% and I wouldn't read anything into differences un
 about 1%.
 
 - **Upstream documentation, core converter:** stage 1 ran at 0.99x (135.96 ms), stage 2
-  at 0.99x (135.52 ms), and stage 3 at 0.99x (136.79 ms), against 134.70 ms upstream.
+  at 0.99x (135.52 ms), and stage 3 at 0.98x (136.79 ms), against 134.70 ms upstream.
 - **Upstream documentation, ten extensions:** stage 1 matched upstream at 1.00x
   (197.59 ms), stage 2 ran at 0.98x (201.31 ms), and stage 3 at 0.99x (200.55 ms),
   against 197.65 ms upstream. The extensions were toc, attr_list, footnotes, fenced_code,

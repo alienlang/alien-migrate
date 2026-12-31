@@ -138,7 +138,7 @@ Core design goals:
 
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
-- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.99x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the new `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes.
+- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.98x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the new `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes.
 - **Chatty per-item FFI and tiny linear-memory copies do not win:** Crossing Python
   or V8 N-API thousands of times for short strings (`1.10x` on `tomli` Slice 1,
   `0.44x-0.68x` on 200x short V8 strings), or copying 64 KiB into Wasm linear memory

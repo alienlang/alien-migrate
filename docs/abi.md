@@ -89,8 +89,10 @@ is one less than the offsets count.
 The bridge checks the container and every element before the kernel runs. A
 tuple, a set, a number inside the list, or a `None` raises a `TypeError`
 naming the parameter, while list and string subclasses work in Python. The
-result is always a plain list of plain strings, since a subclass that crossed
-the boundary doesn't come back as one.
+JavaScript bridges snapshot the array length and read each element once, so an
+accessor can't hand validation one value and encoding another. The result is
+always a plain list of plain strings, since a subclass that crossed the
+boundary doesn't come back as one.
 
 A `str-list-out` return uses the same tape idea inside the one output buffer.
 The kernel writes a little-endian `i64` count, then count-plus-one `i64`
@@ -195,14 +197,21 @@ boundary from once per line to once per document.
 
 ## Limits and Errors
 
-- **List caps:** a `str-list` argument may hold at most 16,777,216 strings and
-  256 MiB of UTF-8, and a list the kernel returns faces the same count cap
-  inside the 256 MiB output cap. Exceeding either raises `OverflowError` in
-  Python and `RangeError` in Node and Wasm.
+- **Argument and output-buffer caps:** a `str-list` argument may hold at most
+  16,777,216 strings and 256 MiB of UTF-8. A kernel may also ask for an output
+  buffer of at most 256 MiB when it needs a retry. Either cap raises
+  `OverflowError` in Python and `RangeError` in Node and Wasm.
+- **Malformed returned headers:** a returned list still faces the 16,777,216
+  count cap, but the bridge treats an excessive count as a malformed layout
+  rather than as a cap the caller exceeded. The same goes for a truncated
+  header, offsets that don't start at zero or don't cover the tape exactly,
+  and a pair whose string lengths don't add up. Python raises `RuntimeError`
+  for `kernel returned a malformed str-list-out/pair buffer`, while Node and
+  Wasm throw a plain `Error` with that message.
 - **Kernel errors:** a negative return raises the manifest's `err-exc` type
   with the code, except for -1 on a function that declared
-  `(unchanged-from ...)`. A retry that asks for still more room, or a list or
-  pair buffer that doesn't validate, raises a runtime error.
+  `(unchanged-from ...)`. A retry that asks for still more room raises
+  `RuntimeError` in Python and a plain `Error` in Node and Wasm.
 - **Invalid UTF-8 out:** Node and Wasm validate returned strings and throw.
   Python raises `UnicodeDecodeError` from the Unicode API. Invalid bytes never
   turn into replacement characters.
@@ -242,7 +251,7 @@ preceding newline.
   interleaved rounds, shim and both list copies included.
 - **Parity held.** The pilot compares that node on 2,074 documents at five tab
   lengths, including every documentation file, and the unmodified upstream
-  suite still passes 1,290 tests with 52 skipped.
+  suite still has 1,238 tests passed and 52 skipped, out of 1,290 total.
 - **The converter didn't become fast.** Its core documentation run measured
   136.945 ms against 134.586 ms upstream, so the migration remains slower
   overall. Normalizing whitespace was worth about 0.4 ms of a 135 ms run, while
