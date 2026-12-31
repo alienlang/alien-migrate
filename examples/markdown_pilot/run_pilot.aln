@@ -1,0 +1,367 @@
+#!/usr/bin/env alien-run
+;;; examples/markdown_pilot/run_pilot.aln -- Reproducible Python-Markdown Wave-0/Wave-1 pilot.
+;;; Fetches a pinned upstream commit when needed, runs the static scan, builds the kernels
+;;; through the generated ABI, then checks parity, the upstream suite and staged timings.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_scan :as scn)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m or fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Runs one command, echoes its output, and returns its exit code.
+(def- run-step ((argv (list str))) -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx> (len (at r 1)) 0) (write-stdout (at r 1)) 0)
+    (if (fx> (len (at r 2)) 0) (write-stdout (at r 2)) 0)
+    (at r 0)))
+
+;; The pinned upstream commit this pilot was measured against.
+(def- upstream-sha () -> str "448dda53d37dc8ff897bce96a35aeb444cf3fcdc")
+
+;; Clones Python-Markdown at the pinned commit into dir when it is not already there.
+(def- ensure-upstream ((dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (sh/dir-p (sh/path-join dir "markdown"))
+    0
+    (let ((r (run-step (list "git" "clone" "-q" "https://github.com/Python-Markdown/markdown.git" dir))))
+      (if (fx= r 0)
+        (run-step (list "git" "-C" dir "checkout" "-q" (upstream-sha)))
+        r))))
+
+;; Returns part 1 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p1 () -> str
+  (cat
+    "import itertools, json, os, pathlib, random, statistics, sys, time, tomllib, unittest\n"
+    "MD, OUT = sys.argv[1], sys.argv[2]\n"
+    "root = pathlib.Path(MD)\n"
+    "if not list(root.glob('*.dist-info')):\n"
+    "    d = tomllib.load(open(root/'pyproject.toml','rb'))\n"
+    "    eps = d['project']['entry-points']['markdown.extensions']\n"
+    "    ver = '3.11.5'\n"
+    "    o = root/f'Markdown-{ver}.dist-info'; o.mkdir()\n"
+    "    (o/'METADATA').write_text(f'Metadata-Version: 2.1\\nName: Markdown\\nVersion: {ver}\\n')\n"
+    "    (o/'entry_points.txt').write_text('[markdown.extensions]\\n'+''.join(f'{a} = {b}\\n' for a,b in eps.items()))\n"
+    "    (o/'RECORD').write_text('')\n"
+    "    print('wrote dist-info entry points from pyproject.toml (no installer here)')\n"
+    "sys.path.insert(0, MD); sys.path.insert(0, OUT)\n"
+    "import markdown_kernels as k\n"
+    "import markdown\n"
+    "def make():\n"
+    "    import markdown.serializers as ser, markdown.util as util, markdown.blockprocessors as bp\n"
+    "    import markdown.inlinepatterns as ip, markdown.postprocessors as pp, markdown.__meta__ as meta\n"
+    "    import markdown.extensions as extpkg\n"
+    "    from markdown.extensions import attr_list, codehilite, fenced_code, footnotes, legacy_attrs, toc, wikilinks\n"
+    "    O = {}\n"
+    "    def reg(obj, name):\n"
+    "        if (obj,name) not in O: O[(obj,name)] = vars(obj).get(name, getattr(obj,name))\n"
+    "        v = O[(obj,name)]; return v.__func__ if isinstance(v,(staticmethod,classmethod)) else v\n"
+    "    def S(fn, orig):\n"
+    "        def f(x, *a):\n"
+    "            if type(x) is not str: return orig(x, *a)\n"
+    "            try: return fn(x, *a)\n"
+    "            except UnicodeEncodeError: return orig(x, *a)\n"
+    "        return f\n"
+    "    def M(fn, orig):\n"
+    "        def m(self, x):\n"
+    "            if type(x) is not str: return orig(self, x)\n"
+    "            try: return fn(x)\n"
+    "            except UnicodeEncodeError: return orig(self, x)\n"
+    "        return m\n"
+    "    def apply(stage):\n"
+    "        for (obj,name),v in list(O.items()): setattr(obj, name, v)\n"
+    "        if stage == 0: return\n"
+    "        o_build = reg(wikilinks,'build_url')\n"
+    "        def build_url(label, base, end):\n"
+    "            if type(label) is not str: return o_build(label, base, end)\n"
+    "            try: clean = k.build_url(label)\n"
+    "            except UnicodeEncodeError: return o_build(label, base, end)\n"
+    "            return '{}{}{}'.format(base, clean, end)\n"
+    "        wikilinks.build_url = build_url\n"
+    "        o_ish = reg(attr_list,'isheader')\n"
+    "        attr_list.isheader = lambda e: k.isheader(e.tag) if type(e.tag) is str else o_ish(e)\n"
+    "        o_sl = reg(toc.TocTreeprocessor,'set_level')\n"
+    "        def set_level(self, elem):\n"
+    "            t = elem.tag\n"
+    "            if type(t) is str and t and '0'<=t[-1]<='9' and type(self.base_level) is int and abs(self.base_level)<2**60:\n"
+    "                elem.tag = k.set_level_tag(t, self.base_level)\n"
+    "            else: o_sl(self, elem)\n"
+    "        toc.TocTreeprocessor.set_level = set_level\n"
+    "        o_gp = reg(util.HtmlStash,'get_placeholder')\n"
+    "        util.HtmlStash.get_placeholder = lambda self,key: k.get_placeholder(key) if type(key) is int and abs(key)<2**60 else o_gp(self,key)\n"
+    "        o_ver = reg(meta,'_get_version')\n"
+    "        def get_version(vi):\n"
+    "            kinds = ('dev','alpha','beta','rc','final')\n"
+    "            assert len(vi) == 5; assert vi[3] in kinds\n"
+    "            if all(type(vi[i]) is int and abs(vi[i])<2**60 for i in (0,1,2,4)):\n"
+    "                return k.get_version(vi[0], vi[1], vi[2], kinds.index(vi[3]), vi[4])\n"
+    "            return o_ver(vi)\n"
+    "        meta._get_version = get_version\n"
+    "        reg(ip.DelimiterProcessor,'rule_of_3')\n"
+    "        ip.DelimiterProcessor.rule_of_3 = staticmethod(k.rule_of_3)\n"
+    "        if stage == 1: return\n"
+    "        ser._escape_cdata = S(k.escape_cdata_ser, reg(ser,'_escape_cdata'))\n"
+    "        ser._escape_attrib = S(k.escape_attrib, reg(ser,'_escape_attrib'))\n"
+    "        esc_ah = S(k.escape_attrib_html, reg(ser,'_escape_attrib_html')); ser._escape_attrib_html = esc_ah\n"
+    "        for m in (codehilite, fenced_code): reg(m,'_escape_attrib_html'); m._escape_attrib_html = esc_ah\n"
+    "        toc.escape_cdata = S(k.escape_cdata_toc, reg(toc,'escape_cdata'))\n"
+    "        util.code_escape = S(k.code_escape, reg(util,'code_escape'))\n"
+    "        fenced_code.FencedBlockPreprocessor._escape = M(k.fenced_escape, reg(fenced_code.FencedBlockPreprocessor,'_escape'))\n"
+    "        codehilite.HiliteTreeprocessor.code_unescape = M(k.code_unescape, reg(codehilite.HiliteTreeprocessor,'code_unescape'))\n"
+    "        o_fp = reg(footnotes.FootnotePostprocessor,'run')\n"
+    "        def fn_run(self, text):\n"
+    "            c = self.footnotes.getConfig('BACKLINK_TEXT')\n"
+    "            if type(text) is not str or type(c) is not str or '\\x02' in c or '\\x03' in c: return o_fp(self, text)\n"
+    "            try: return k.footnote_post(text, c)\n"
+    "            except UnicodeEncodeError: return o_fp(self, text)\n"
+    "        footnotes.FootnotePostprocessor.run = fn_run\n"
+    "        pp.AndSubstitutePostprocessor.run = M(k.and_substitute, reg(pp.AndSubstitutePostprocessor,'run'))\n"
+    "        ip.dequote = S(k.dequote, reg(ip,'dequote'))\n"
+    "        san = S(k.sanitize_name, reg(attr_list,'sanitize_name')); attr_list.sanitize_name = san\n"
+    "        for m in (fenced_code, legacy_attrs): reg(m,'sanitize_name'); m.sanitize_name = san\n"
+    "        o_pb = reg(util,'parseBoolValue')\n"
+    "        def parse_bool(value, fail_on_errors=True, preserve_none=False):\n"
+    "            if type(value) is not str: return o_pb(value, fail_on_errors, preserve_none)\n"
+    "            try: r = k.parse_bool(value, 1 if fail_on_errors else 0, 1 if preserve_none else 0)\n"
+    "            except UnicodeEncodeError: return o_pb(value, fail_on_errors, preserve_none)\n"
+    "            if r == 3: raise ValueError('Cannot parse bool value: %r' % value)\n"
+    "            return None if r == 2 else bool(r)\n"
+    "        util.parseBoolValue = parse_bool\n"
+    "        for m in (extpkg, codehilite, fenced_code, toc): reg(m,'parseBoolValue'); m.parseBoolValue = parse_bool\n"
+    "        o_ld = reg(bp.BlockProcessor,'looseDetab')\n"
+    "        def loose(self, text, level=1):\n"
+    "            w = self.tab_length*level if type(self.tab_length) is int and type(level) is int else -1\n"
+    "            if type(text) is not str or w < 0 or w >= 2**60: return o_ld(self, text, level)\n"
+    "            try: return k.loose_detab(text, w)\n"
+    "            except UnicodeEncodeError: return o_ld(self, text, level)\n"
+    "        bp.BlockProcessor.looseDetab = loose\n"
+    "        footnotes.FootnoteBlockProcessor.detab = M(k.footnote_detab, reg(footnotes.FootnoteBlockProcessor,'detab'))\n"
+    "        bp.BlockQuoteProcessor.clean = M(k.blockquote_clean, reg(bp.BlockQuoteProcessor,'clean'))\n"
+    "        o_cb = reg(bp.CodeBlockProcessor,'test')\n"
+    "        def cb_test(self, p, b):\n"
+    "            if type(b) is not str or type(self.tab_length) is not int or abs(self.tab_length)>=2**60: return o_cb(self, p, b)\n"
+    "            try: return k.codeblock_test(b, self.tab_length)\n"
+    "            except UnicodeEncodeError: return o_cb(self, p, b)\n"))
+
+;; Returns part 2 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p2 () -> str
+  (cat
+    "        bp.CodeBlockProcessor.test = cb_test\n"
+    "        for cls, fn in ((bp.EmptyBlockProcessor,k.emptyblock_test),(bp.SetextHeaderProcessor,k.setext_test),(bp.HashHeaderProcessor,k.hashheader_test)):\n"
+    "            o = reg(cls,'test')\n"
+    "            def mk(o, fn):\n"
+    "                def test(self, p, b):\n"
+    "                    if type(b) is not str: return o(self, p, b)\n"
+    "                    try: return fn(b)\n"
+    "                    except UnicodeEncodeError: return o(self, p, b)\n"
+    "                return test\n"
+    "            cls.test = mk(o, fn)\n"
+    "        if stage >= 3:\n"
+    "            reg(ip.DelimiterProcessor,'is_blocked')\n"
+    "            def is_blocked(self, opener, closer, ambiguous):\n"
+    "                return k.is_blocked(opener[2], opener[3], closer, ambiguous)\n"
+    "            ip.DelimiterProcessor.is_blocked = is_blocked\n"
+    "    return apply, O\n"
+    "apply, O = make()\n"
+    "import markdown.serializers as ser, markdown.util as util, markdown.blockprocessors as bp\n"
+    "import markdown.inlinepatterns as ip, markdown.postprocessors as pp, markdown.__meta__ as meta\n"
+    "from markdown.extensions import attr_list, codehilite, fenced_code, footnotes, toc, wikilinks\n"
+    "def og(o, n):\n"
+    "    v = O[(o,n)]; return v.__func__ if isinstance(v,(staticmethod,classmethod)) else v\n"
+    "def obj(cls, **kw):\n"
+    "    o = cls.__new__(cls)\n"
+    "    for a,b in kw.items(): setattr(o, a, b)\n"
+    "    return o\n"
+    "def parity():\n"
+    "    apply(3); R = random.Random(42); cases = [0]\n"
+    "    def ck(a, b, ctx):\n"
+    "        cases[0] += 1\n"
+    "        if a != b: raise SystemExit(f'MISMATCH {ctx}: {a!r} != {b!r}')\n"
+    "    alpha = list('ab &<>\"\\'#;xX09=\\n\\t\\\\_-.:\\x02\\x03') + ['\\u0130','\\u0131','\\u017f','\\u212a','\\u00e9','\\u0301','\\u00a0','\\u3000','\\U0001f600','&amp;','&#x26;','&#38;','&lt;','&gt;','\\x02amp\\x03','    ','####','> ','&quot;','&#10;']\n"
+    "    strs = ['', '&', '\"', \"'\", '>', '\\u00a0>\\u3000', 'a'*5000+'&<>', '&'*3000, 'x'*2048, '&'*700, '\"\\ud800\"', '\\ud800 & <']\n"
+    "    for _ in range(3000): strs.append(''.join(R.choice(alpha) for _ in range(R.randrange(0,60))))\n"
+    "    bq=obj(bp.BlockQuoteProcessor); cb=obj(bp.CodeBlockProcessor,tab_length=4); eb=obj(bp.EmptyBlockProcessor)\n"
+    "    sx=obj(bp.SetextHeaderProcessor); hh=obj(bp.HashHeaderProcessor); ld=obj(bp.BlockProcessor,tab_length=4)\n"
+    "    fd=obj(footnotes.FootnoteBlockProcessor); fe=obj(fenced_code.FencedBlockPreprocessor)\n"
+    "    cu=obj(codehilite.HiliteTreeprocessor); an=obj(pp.AndSubstitutePostprocessor)\n"
+    "    for s in strs:\n"
+    "        ck(ser._escape_cdata(s), og(ser,'_escape_cdata')(s), ('esc',s))\n"
+    "        ck(ser._escape_attrib(s), og(ser,'_escape_attrib')(s), ('ea',s))\n"
+    "        ck(ser._escape_attrib_html(s), og(ser,'_escape_attrib_html')(s), ('eah',s))\n"
+    "        ck(toc.escape_cdata(s), og(toc,'escape_cdata')(s), ('toc',s))\n"
+    "        ck(util.code_escape(s), og(util,'code_escape')(s), ('ce',s))\n"
+    "        ck(ip.dequote(s), og(ip,'dequote')(s), ('deq',s))\n"
+    "        ck(attr_list.sanitize_name(s), og(attr_list,'sanitize_name')(s), ('san',s))\n"
+    "        ck(wikilinks.build_url(s,'/B/','/E'), og(wikilinks,'build_url')(s,'/B/','/E'), ('build',s))\n"
+    "        ck(bq.clean(s), og(bp.BlockQuoteProcessor,'clean')(bq,s), ('clean',s))\n"
+    "        for o,cls in ((cb,bp.CodeBlockProcessor),(eb,bp.EmptyBlockProcessor),(sx,bp.SetextHeaderProcessor),(hh,bp.HashHeaderProcessor)):\n"
+    "            ck(o.test(None,s), og(cls,'test')(o,None,s), (cls.__name__,s))\n"
+    "        for lev in (0,1,2,3): ck(ld.looseDetab(s,lev), og(bp.BlockProcessor,'looseDetab')(ld,s,lev), ('detab',s,lev))\n"
+    "        ck(fd.detab(s), og(footnotes.FootnoteBlockProcessor,'detab')(fd,s), ('fdetab',s))\n"
+    "        ck(fe._escape(s), og(fenced_code.FencedBlockPreprocessor,'_escape')(fe,s), ('fesc',s))\n"
+    "        ck(cu.code_unescape(s), og(codehilite.HiliteTreeprocessor,'code_unescape')(cu,s), ('cu',s))\n"
+    "        ck(an.run(s), og(pp.AndSubstitutePostprocessor,'run')(an,s), ('and',s))\n"
+    "    for st in range(0, 0x110000, 4096):\n"
+    "        s = ''.join(chr(c) for c in range(st, min(st+4096,0x110000)) if not 0xD800<=c<0xE000)\n"
+    "        ck(attr_list.sanitize_name(s), og(attr_list,'sanitize_name')(s), ('san-all',st))\n"
+    "    for n in range(7):\n"
+    "        for s in itertools.product('#\\\\a \\n', repeat=n):\n"
+    "            s=''.join(s); ck(hh.test(None,s), og(bp.HashHeaderProcessor,'test')(hh,None,s), ('hh',s))\n"
+    "        for s in itertools.product('=-a \\n', repeat=n):\n"
+    "            s=''.join(s); ck(sx.test(None,s), og(bp.SetextHeaderProcessor,'test')(sx,None,s), ('sx',s))\n"
+    "        for s in itertools.product(' _a', repeat=n):\n"
+    "            s=''.join(s); ck(wikilinks.build_url(s,'<','>'), og(wikilinks,'build_url')(s,'<','>'), ('b',s))\n"
+    "    class FC:\n"
+    "        def getConfig(self, x): return 'BACK & <x>'\n"
+    "    fp = obj(footnotes.FootnotePostprocessor, footnotes=FC())\n"
+    "    ph = ['\\x02zz1337820767766393qq\\x03','\\x02qq3936677670287331zz\\x03']\n"
+    "    for s in strs[:400] + [a+b+c for a in ph+['x'] for b in ph+['y'] for c in ph+['']]:\n"
+    "        ck(fp.run(s), og(footnotes.FootnotePostprocessor,'run')(fp,s), ('fn',s))\n"
+    "    for s in strs[:600] + ['true','TRUE','Yes','y','on','1','false','NO','n','off','0','none','None',' yeS']:\n"
+    "        for f in (True,False):\n"
+    "            for p in (True,False):\n"
+    "                def run(fn, s=s, f=f, p=p):\n"
+    "                    try: return fn(s,f,p)\n"
+    "                    except Exception as e: return (type(e).__name__, str(e))\n"
+    "                ck(run(util.parseBoolValue), run(og(util,'parseBoolValue')), ('pb',s,f,p))\n"
+    "    dp = ip.DelimiterProcessor\n"
+    "    for a in range(-2,15):\n"
+    "        for b in range(-2,15):\n"
+    "            ck(dp.rule_of_3(a,b), og(dp,'rule_of_3')(a,b), ('r3',a,b))\n"
+    "            for amb in (True,False):\n"
+    "                for oa in (True,False):\n"
+    "                    o=(0,0,oa,a,0)\n"
+    "                    ck(dp.is_blocked(obj(dp),o,b,amb), og(dp,'is_blocked')(obj(dp),o,b,amb), ('ib',a,b,amb,oa))\n"
+    "    for vi in [(3,11,5,'final',0),(3,11,0,'dev',1),(1,2,3,'alpha',4),(1,2,0,'beta',2),(0,0,0,'rc',9)]:\n"
+    "        ck(meta._get_version(vi), og(meta,'_get_version')(vi), ('ver',vi))\n"
+    "    hs = util.HtmlStash()\n"
+    "    for i in (0,1,9,10,99999,-1): ck(hs.get_placeholder(i), og(util.HtmlStash,'get_placeholder')(hs,i), ('ph',i))\n"
+    "    import xml.etree.ElementTree as E\n"
+    "    for t in ('h0','h1','h6','h7','p','H1','h12'):\n"
+    "        e=E.Element(t); ck(attr_list.isheader(e), og(attr_list,'isheader')(e), ('ish',t))\n"
+    "    for base in (-2,0,1,3,9):\n"
+    "        for t in ('h1','h6','h0','x9'):\n"
+    "            e1=E.Element(t); e2=E.Element(t); tt=obj(toc.TocTreeprocessor, base_level=base)\n"
+    "            tt.set_level(e1); og(toc.TocTreeprocessor,'set_level')(tt,e2); ck(e1.tag,e2.tag,('sl',t,base))\n"
+    "    class S2(str): pass\n"
+    "    ck(type(ser._escape_cdata(S2('abc'))), type(og(ser,'_escape_cdata')(S2('abc'))), 'subclass')\n"
+    "    print(f\"parity: {cases[0]} direct comparisons OK\")\n"
+    "def tests(stage):\n"
+    "    apply(stage); os.chdir(MD)\n"
+    "    try:\n"
+    "        import yaml  # noqa\n"
+    "        suite = unittest.TestLoader().discover('tests', top_level_dir='.')\n"
+    "    except ImportError:\n"
+    "        print('PyYAML is missing, so tests/test_apis.py cannot import; running the rest')\n"
+    "        L = unittest.TestLoader(); suite = unittest.TestSuite()\n"
+    "        for d in ('tests/test_syntax', 'tests/test_extensions.py', 'tests/test_legacy.py', 'tests/test_meta.py'):\n"
+    "            suite.addTests(L.discover(d, top_level_dir='.') if os.path.isdir(d) else L.loadTestsFromName(d[:-3].replace('/','.')))\n"))
+
+;; Returns part 3 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p3 () -> str
+  (cat
+    "    r = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+    "    print(f\"tests stage {stage}: run={r.testsRun} skipped={len(r.skipped)} failures={len(r.failures)} errors={len(r.errors)}\")\n"
+    "    if not r.wasSuccessful(): sys.exit(1)\n"
+    "def med(fn, stages, rounds=9):\n"
+    "    ts = {s: [] for s in stages}; base = None\n"
+    "    for s in stages:\n"
+    "        apply(s); o = fn()\n"
+    "        if base is None: base = o\n"
+    "        elif o != base: raise SystemExit(f'output differs at stage {s}')\n"
+    "    for r in range(rounds):\n"
+    "        for s in (stages if r % 2 == 0 else tuple(reversed(stages))):\n"
+    "            apply(s); a=time.perf_counter(); fn(); ts[s].append((time.perf_counter()-a)*1000)\n"
+    "    return {s: {'median_ms': round(statistics.median(v),3), 'min_ms': round(min(v),3),\n"
+    "                'cv_pct': round(100*statistics.pstdev(v)/statistics.mean(v),2)} for s,v in ts.items()}\n"
+    "def bench():\n"
+    "    docs = sorted((root/'docs').rglob('*.md'))\n"
+    "    texts = [p.read_text(encoding='utf-8') for p in docs]\n"
+    "    EXT = ['toc','attr_list','footnotes','fenced_code','tables','wikilinks','admonition','def_list','abbr','md_in_html']\n"
+    "    out = {'docs_files': len(docs), 'docs_chars': sum(map(len,texts)),\n"
+    "           'stages': '0 upstream, 1 wave0, 2 wave0+wave1, 3 plus is_blocked collapse'}\n"
+    "    out['docs_core'] = med(lambda: [markdown.markdown(t) for t in texts], (0,1,2,3), 7)\n"
+    "    out['docs_extensions'] = med(lambda: [markdown.markdown(t, extensions=EXT) for t in texts], (0,1,2,3), 7)\n"
+    "    dp = obj(ip.DelimiterProcessor)\n"
+    "    cases = [((0,0,True,a,0),b,True) for a in range(1,10) for b in range(1,10)]*1000\n"
+    "    def seam():\n"
+    "        s=0\n"
+    "        for o,b,amb in cases: s += dp.is_blocked(o,b,amb)\n"
+    "        return s\n"
+    "    out['seam_calls'] = len(cases); out['seam_is_blocked'] = med(seam, (0,2,3))\n"
+    "    DOC = '\\n\\n'.join(' '.join(f'*a{i}* **b** ***c*** _d_ __e__ x*y*z' for i in range(40)) for _ in range(40))\n"
+    "    out['delimiter_doc_chars'] = len(DOC); out['delimiter_doc'] = med(lambda: markdown.markdown(DOC), (0,2,3))\n"
+    "    apply(0)\n"
+    "    def direct(fn, n):\n"
+    "        ts=[]\n"
+    "        for _ in range(7):\n"
+    "            a=time.perf_counter()\n"
+    "            for _ in range(n): fn()\n"
+    "            ts.append((time.perf_counter()-a)/n*1e6)\n"
+    "        return round(statistics.median(ts),3)\n"
+    "    rows = {}\n"
+    "    for nm,s in [('short15','plain text here'),('medium275','A paragraph with &amp; and <b> and '+'plain words '*20),\n"
+    "                 ('big36k','plain words & <x> '*2000),('clean60k','x'*60000)]:\n"
+    "        n = 1000 if len(s)>5000 else 20000\n"
+    "        rows[nm] = {'chars': len(s), 'upstream_us': direct(lambda s=s: ser._escape_cdata(s), n),\n"
+    "                    'kernel_us': direct(lambda s=s: k.escape_cdata_ser(s), n)}\n"
+    "    out['escape_cdata_direct'] = rows\n"
+    "    print(json.dumps(out, indent=1, sort_keys=True))\n"
+    "    pathlib.Path(OUT,'bench.json').write_text(json.dumps(out, indent=1, sort_keys=True)+'\\n')\n"
+    "mode = sys.argv[3]\n"
+    "if mode == 'parity': parity()\n"
+    "elif mode == 'tests': tests(int(sys.argv[4]))\n"
+    "elif mode == 'bench': bench()\n"
+    "else: raise SystemExit('mode must be parity, tests or bench')\n"))
+
+;; Returns the whole inline Python harness.
+(def- harness () -> str
+  (cat (harness-p1) (harness-p2) (harness-p3)))
+
+;; Scans, builds, and runs parity, upstream tests and staged benchmarks.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (out-dir (flag-or m "--out" ""))
+         (md-dir (flag-or m "--markdown-dir" (sh/path-join out-dir "markdown-upstream")))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (py (bld/resolve-host-bin (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3"))))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/markdown_pilot")))
+    (if (fx= (len out-dir) 0)
+      (progn
+        (print-err "Usage: run_pilot.aln --out <dir> [--markdown-dir <path>] [--alien-dir <dir>] [--python <py>]")
+        1)
+      (let* ((_mk (sh/mkdir-p out-dir))
+             (fetch (ensure-upstream md-dir)))
+        (if (not (fx= fetch 0))
+          (progn (print-err "could not fetch the pinned upstream checkout") 1)
+          (let* ((scan (scn/run-static-scan "python" py (sh/path-join md-dir "markdown")))
+                 (build (bld/build-slice (sh/path-join pilot-dir "migrate.sexp") out-dir adir py "")))
+            (cond
+              ((not (at scan 0)) (progn (print-err (cat "static scan failed: " (at scan 1))) 1))
+              ((not (at build 0)) (progn (print-err (cat "build failed: " (at build 1))) 1))
+              (t
+               (let* ((_p (write-stdout (scn/format-scan-report (at scan 2))))
+                      (_w (sh/write-atomic (sh/path-join out-dir "scan.json")
+                                           (cat (j/encode-pretty (at scan 2)) "\n") nil))
+                      (info (at build 2))
+                      (_b (write-stdout (cat "\n[OK] Built markdown_kernels: obj="
+                                             (str (j/jget-int info "obj_bytes" 0)) " B, so="
+                                             (str (j/jget-int info "so_bytes" 0)) " B\n")))
+                      (r1 (run-step (list py "-c" (harness) md-dir out-dir "parity")))
+                      (r2 (if (fx= r1 0) (run-step (list py "-c" (harness) md-dir out-dir "tests" "3")) r1))
+                      (r3 (if (fx= r2 0) (run-step (list py "-c" (harness) md-dir out-dir "bench")) r2)))
+                 r3)))))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))
