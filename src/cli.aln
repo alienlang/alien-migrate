@@ -92,7 +92,7 @@
       (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool (100% zero-C)\n"
            "Implemented targets: python (default), node (aliases: js, ts), wasm (alias: wasm32)\n\n"
            "Commands:\n"
-           "  scan       --repo <dir> [--static | --workload <code>] [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  scan       --repo <dir> [--static | --workload <code>] [--target python|node|wasm] [--config <alien-migrate.sexp>] [--exclude <p1,p2,...>] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--with-tests] [--force]\n"
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...> | --assemble-py <w1,w2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
@@ -121,6 +121,8 @@
          (wl (flag-or m "--workload" ""))
          (has-st (has m "--static"))
          (st-r (parse-bool-flag (flag-or m "--static" "false")))
+         (cfg (flag-or m "--config" ""))
+         (excl (flag-or m "--exclude" ""))
          (pp (flag-or m "--pythonpath" ""))
          (jout (flag-or m "--json" ""))
          (host-bin (if (node-target-p tgt) (resolve-node m) (resolve-python m))))
@@ -133,15 +135,17 @@
        (progn (print-err "--static cannot be combined with --workload") 2))
       ((and has-st (not (at st-r 1)) (fx= (len wl) 0))
        (progn (print-err "--static=false requires --workload <expr>") 2))
+      ((and (or (fx> (len cfg) 0) (fx> (len excl) 0)) (fx> (len wl) 0))
+       (progn (print-err "--config and --exclude apply to static scan and cannot be combined with --workload") 2))
       (t
        (let ((res (if (or (at st-r 1) (fx= (len wl) 0))
-                    (scn/run-static-scan tgt host-bin repo)
+                    (scn/run-static-scan-config tgt host-bin repo cfg excl)
                     (scn/run-scan tgt host-bin repo wl pp))))
          (if (not (at res 0))
            (progn (print-err (at res 1)) 1)
            (let* ((data (at res 2))
                   (wok (if (fx> (len jout) 0)
-                         (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
+                         (sh/write-atomic jout (if (fx< (len (at res 3)) 1048576) (cat (j/encode-pretty data) "\n") (at res 3)) nil)
                          t)))
              (if (not wok)
                (progn (print-err (cat "failed to write scan JSON: " jout)) 1)
@@ -599,7 +603,7 @@
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
            (progn (write-stdout "alien-migrate 0.6.0\n") 0))
           ((equal cmd "scan")
-           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--static" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--static" "--workload" "--config" "--exclude" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "init")
            (let ((pr (parse-flags-strict rest (list "--out" "--scan" "--name" "--target" "--esm" "--with-tests" "--force") (make-map))))
