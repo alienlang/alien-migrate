@@ -60,7 +60,7 @@ to pin a specific `alien-pit` executable.
 ## Static Scan Returns a Summary, Not the Graph
 
 A whole call graph doesn't belong in a tool reply. Webpack's static graph runs
-to 97,958,087 bytes (93.4 MiB), which passes the 64 MiB Alien's JSON encoder
+to 97,959,005 bytes (93.4 MiB), which passes the 64 MiB Alien's JSON encoder
 accepts, and pretty-printing it made the old `migrate_scan` fail on exactly the
 repos where a graph matters most. Even a compact copy wouldn't help there,
 since the encoder limit isn't the only problem. An agent shouldn't ingest
@@ -100,8 +100,8 @@ there's nothing large to keep out of the reply. `json_out` writes that result
 to a file as well.
 
 This was measured on webpack rather than argued from sizes. The scan took
-10.78 s, the reply came back at 67,857 bytes, and the file held all 34,540
-nodes and 130,100 diagnostics. Webpack is only 34 call waves deep, though,
+11.04 s, the reply came back at 67,897 bytes, and the file held all 34,540
+nodes and 130,102 diagnostics. Webpack is only 34 call waves deep, though,
 so the suite covers the wave-row bound with a synthetic 130-wave chain.
 
 Argument refusals match the CLI, too. `static: false` without a `workload`

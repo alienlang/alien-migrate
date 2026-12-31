@@ -31,7 +31,7 @@ exists to remove, so the display bound is stated rather than implied.
 
 - `kind` is one of `alias-map-unreadable`, `unresolved-import`,
   `unresolved-call`, `unresolved-class-base`, `dynamic-construct`,
-  `duplicate-definition`, or `skipped-file`.
+  `unsupported-construct`, `duplicate-definition`, or `skipped-file`.
 - `file` and `line` locate the construct with a repo-relative path and a
   one-based line. Import diagnostics point at the import or `require` site,
   call diagnostics point at the call site, and alias-map diagnostics point
@@ -95,7 +95,8 @@ keeps a cap, and it says so in its shape rather than hiding the rest.
   count in `skipped_files` where that applies, an alias value nested past 64
   levels makes its map opaque with a diagnostic, and Python re-export chains
   stop resolving past 32 import hops from the importing file to the
-  definition, surfacing as unresolved diagnostics.
+  definition, surfacing as unresolved diagnostics. A module reached through
+  a star re-export is the one exception, which the Python section spells out.
 - A few lexer bounds can make a JS or TS declaration unreadable rather than
   wrong in a claimed way, so they're documented here instead of diagnosed:
   a type annotation the walker skips ends after 96 tokens, a generic angle
@@ -239,10 +240,17 @@ Supported constructs:
   branch, because static scan can't know which branch a deployment takes.
   Re-exports through other in-repo modules resolve up to 32 import hops from
   the importing file to the definition, and import cycles terminate cleanly.
-  Every spelling counts those hops the same way, whether the name arrives
-  by a named, star, or local import, through a module attribute, or as a
-  class base, because a bound that moved with the spelling would let import
-  coverage claim a chain its own call refuses.
+  Every direct spelling counts those hops the same way, whether the name
+  arrives by a named, star, or local import, through a module attribute, or
+  as a class base, because a bound that moved with the spelling would let
+  import coverage claim a chain its own call refuses. The exception is a
+  module that itself arrives through a star re-export, as when a star import
+  brings in `m` and the call then reads `m.leaf()`. Resolving `m` doesn't
+  hand its depth to the attribute chain, so that second leg starts counting
+  again and the whole chain can resolve past 32 hops while coverage still
+  reports 100%. Each leg stays bounded, and a chain that also matches
+  another import can carry an unresolved diagnostic beside the edge it did
+  find. Name the module with a direct import when the exact bound matters.
 - Plain calls, module attribute chains such as `mod.Tool.sm()`, two-part
   `self.` and `cls.` method calls, `super().method()`, constructor calls
   through `__init__` and `__new__`, and `Class().method()` all produce edges.
@@ -378,10 +386,12 @@ Supported constructs:
   several levels deep, or sits inside JSX keeps its own calls as edges of
   the enclosing function and leaves the functions after it intact. Two
   interpolations in a row aren't a call of the first one's result either,
-  although a real one inside an interpolation still refuses. This was a
-  quietly wrong graph before it was a supported construct, since the lexer
-  dropped or merged whatever followed and coverage still claimed 100%, and
-  fixing it recovered 68 nodes in webpack that nothing had reported missing.
+  although a real one inside an interpolation still refuses, and so does a
+  tagged template whose tag is a call, a subscript, or a parenthesized
+  result. This was a quietly wrong graph before it was a supported
+  construct, since the lexer dropped or merged whatever followed and
+  coverage still claimed 100%, and fixing it recovered 68 nodes in webpack
+  that nothing had reported missing.
 
 Refused with a diagnostic:
 
@@ -409,6 +419,17 @@ Refused with a diagnostic:
   scanned function they also keep that function out of Wave 0. A method that
   happens to be named `require`, such as `obj.require("foo")`, is an ordinary
   method call instead.
+- JSX that carries a `{...}` expression inside a template interpolation
+  isn't supported, and the first such expression in a file gets an
+  `unsupported-construct` diagnostic. Templates and JSX keep separate lexer
+  stacks, so the lexer hands the expression's closing brace to the template.
+  That can drop the enclosing call edges and the functions that follow in the
+  file, while import and call coverage still report 100%, so the diagnostic
+  is the signal that the file's graph can't be trusted. A template inside a
+  JSX expression works, JSX without an expression inside a template works,
+  and braces from an object or a function body also keep the stacks apart.
+  Build the element in a variable or a helper before the template when its
+  calls need scan coverage.
 
 Unsupported, with no detection claim:
 
