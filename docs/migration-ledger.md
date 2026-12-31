@@ -43,9 +43,34 @@ your repo today.
 - **State outside the recorded span.** A module constant a function reads
   isn't part of its span, so changing that constant isn't drift and
   `status` stays quiet. The same goes for anything else the scanner didn't
-  put inside the span. The verify receipt does cover the whole file, so an
-  acceptance gathered before such an edit won't be recorded after it, but
-  a node that's already migrated won't warn you.
+  put inside the span. The verify receipt does cover the whole file and
+  every in-repo module that run loaded, so an acceptance gathered before
+  such an edit won't be recorded after it, but a node that's already
+  migrated won't warn you. Drift after acceptance is still span-shaped.
+- **Proof past the repo, or past what a run loaded.** The modules a verify
+  run loaded through the ordinary import system are the ones its receipt
+  hashes, callee files included, and `accept` checks whichever of them live
+  in the repo. Installed packages, the standard library, and native
+  extensions aren't the repo's source, so they stay out. A data file the
+  code reads by hand, a subprocess, code evaluated from a string, and a
+  module that only an unexercised branch would have imported aren't in the
+  receipt either, because that run never loaded them. JSON that CommonJS
+  required does count, since Node loaded it as a module. `accept` names the
+  modules it checked and says this much in the same breath, rather than
+  letting a clean acceptance imply wider proof than it has.
+- **Functions the driver can't reach or can't identify.** JavaScript and
+  TypeScript only expose exports, so a private helper genuinely needs one
+  under the name the node uses: add `export { helper };`, or
+  `exports.helper = helper;` in CommonJS, and then rerun `verify`. The error
+  says exactly that. Python modules expose private names and classes, so
+  neither needs an alias there. An instance method isn't reachable as
+  `K.method` in either language, since the boundary can't carry its receiver,
+  and the packet asks you to extract the fields it reads in a host adapter.
+  A Python decorator that doesn't preserve the qualified name
+  (`functools.wraps` does), a `functools.partial`, a bound JavaScript
+  function, and a named function expression stored under a different name
+  all record an identity no node matches. A standalone `verify` still runs
+  them; `accept` won't guess which definition they were.
 - **Several repos or several targets in one ledger.** One ledger describes
   one repo and one target (`python`, `node`, or `wasm`). Cross-repo calls
   are outside the static graph to begin with, and re-planning a ledger as a
@@ -183,11 +208,19 @@ drafter would rather stop you than guess:
   write changes back, so the draft is incomplete until you've checked the
   body and chosen the `mut-` form where the ABI has one, or a new return
   value a host adapter can assign. Python `bytes` and a TypeScript
-  readonly list don't need the note, because they can't be mutated.
+  readonly list don't need that note, because they can't be mutated.
+- A `void` return with nothing mutable beside it, such as
+  `record(n: int) -> None` appending to a global. Apart from an exception,
+  `verify` has nothing to compare there, so a kernel that does nothing passes
+  whenever the reference doesn't raise. The draft is incomplete and its note
+  asks for a return value a host adapter can act on, or for the effect to
+  stay in the adapter where a test can see it.
 - Defaults, variadics, keyword-only and destructured parameters, async
-  functions, decorators, and methods, where annotations simply don't state
-  what the boundary would need. A method draft drops `self` and says that
-  the instance state has to be extracted in a host adapter.
+  functions, decorators, and instance methods, where annotations simply
+  don't state what the boundary would need. A method draft drops `self` and
+  says that the instance state has to be extracted in a host adapter. Static
+  methods are plain functions in both languages, so they can draft complete,
+  with a note that the class attribute needs rewiring.
 
 An incomplete draft says so at the top. One with a `TODO-type` in it won't
 parse as a manifest, which is deliberate, while one that's only missing a
@@ -207,8 +240,9 @@ or nothing is recorded.
 
 - `verify --json <out>` writes a receipt bound to the manifest's ABI
   fingerprint, the kernel hash, the exports exercised, the reference
-  module, and a hash of the exact reference file the driver loaded. The
-  fuzzing compares the return value or the exception, and it also compares
+  module, a hash of the exact reference file the driver loaded, the qualified
+  function behind each export, and a hash of every source module that run
+  loaded. The fuzzing compares the return value or the exception, and it also compares
   every list and buffer argument after the call, whether the manifest
   declared it `mut-` or not and whether both sides raised or not. A kernel
   that does nothing therefore can't pass against a function that edits its
@@ -223,28 +257,57 @@ or nothing is recorded.
   It then requires an Alien backend, real cases, zero mismatches, this
   export in both receipts, and bench numbers that are finite and
   consistent with each other under the same check `scorecard` uses.
-- The node's own source has to match the plan too, and the receipt's
-  reference hash has to match the node's file as it stands now. Proof
+- The node's own source has to match the plan too, the receipt's reference
+  hash has to match the node's file as it stands now, and the qualified
+  function the driver tested for this export has to be this node. Proof
   gathered against code that has since changed proves nothing about the
   recorded slice, and neither does proof for a same-named function in
-  another file.
+  another file or in the same one.
+- Every module that run loaded and that lives in the repo has to still match
+  its recorded hash. A callee changed in another file after `verify`
+  therefore refuses the acceptance and names that file, instead of recording
+  work the cases never ran against.
 
-That last check is deliberately strict, so it's worth saying plainly. The
+`--ref-map <export>=<qualified-name>` is how `verify` aims an export at the
+function itself, and one entry per export covers a slice that holds a whole
+recursion cycle. That single mechanism covers a private helper
+(`sum_bytes=_sum_bytes`), a static method (`sum_bytes=K.sum_bytes`), an object
+method, a default export, and a slice that renames the function
+(`sum_bytes=total`), while the work packet spells the exact map whenever the
+drafted export isn't already the node's qualified name. Identity still comes
+from what ran rather than from what you asked for. Python reads the callable's
+`__qualname__` and module, so an alias or a rebinding records the definition
+behind it. JavaScript has no qualified name, so the driver walks the exported
+path and checks it against the function's own runtime name, which is why
+`export { total as sum_bytes }` records `total`.
+
+Those checks are deliberately strict, so it's worth saying plainly. The
 reference module for an acceptance is the node's own file, and editing
 anything in that file, a helper at the bottom as much as the node itself,
-means rerunning `verify` before `accept` will record the work. Rerun the
-bench at the same time if the edit could have moved the baseline, since
-the enforced check covers the verify receipt only. Line endings don't
-count as an edit. The canonical form both drivers and the ledger hash, and
-the one place this document defines it, is this: CRLF becomes LF, a lone
-CR stays as it is, and a nonempty file without a final LF gains one. A
-checkout that rewrites endings therefore won't void honest proof, which
-matches how span hashes already treat the same rewrite.
+means rerunning `verify` before `accept` will record the work. Editing a
+callee file the run loaded does the same. Rerun the bench at the same time if
+the edit could have moved the baseline, since the enforced check covers the
+verify receipt only. Line endings don't count as an edit. The canonical form
+both drivers and the ledger hash, and the one place this document defines it,
+is this: CRLF becomes LF, a lone CR stays as it is, and a nonempty file
+without a final LF gains one. A checkout that rewrites endings therefore
+won't void honest proof, which matches how span hashes already treat the
+same rewrite.
 
-A verify receipt with no reference hash gets named as stale in the same
-way, because it predates reference binding and can't be tied to any source
-at all. `accept` says so and tells you to rerun `verify` against the node's
-own file, rather than calling it a mismatch.
+Each Python `verify` and `bench` run also gets a bytecode cache of its own.
+Python checks a shared `__pycache__` by file size and whole-second
+modification time alone, so an edit inside the same second, or one that
+preserves the time the way `rsync -t` and reproducible checkouts do, would
+otherwise run old code while the receipt recorded the new file's hash. Node
+has no equivalent cache to inherit, and its driver reads V8 coverage beside
+`require.cache` instead, because the cache alone doesn't name the ESM or
+type-stripped TypeScript modules a reference loaded.
+
+A verify receipt missing any part of this binding gets named as stale rather
+than as a mismatch, whether it's the reference hash, the qualified function,
+or the loaded modules. Each one predates the check that needs it, and
+`accept` says which and tells you to rerun `verify` against the node's own
+file.
 
 A v3 receipt gets named as stale, whichever half
 carries it. The fingerprint moved from v3 to v4 when string lists, pairs, and
@@ -254,19 +317,24 @@ then tells you to rebuild and rerun verify and bench. It doesn't report a v3
 receipt as a mysterious contract mismatch.
 
 What lands in the ledger is the export, a portable spec path, the
-fingerprint and kernel hash, the verify totals, the reference module and
-its hash, the bench medians, and a hash of each receipt file, so the
-record still points at the exact proof even after someone reruns a
-command. The spec path is relative to the repo whenever the spec lives
-inside it, however you spelled either path, and a spec outside the repo
-keeps the path it was given. A node that claims `migrated` without a
-complete acceptance record can't be read back at all, which keeps a hand
-edit from quietly inflating progress. Complete means every field `accept`
-writes: dropping the bench clause, the export, or the reference fails, and
-so does a backend that isn't the one this target's verify runs, a hash that
-isn't a SHA-256, or bench numbers that don't agree with each other.
+fingerprint and kernel hash, the verify totals, the reference module, its
+hash, and the qualified function that was tested, the bench medians, and a
+hash of each receipt file, so the record still points at the exact proof even
+after someone reruns a command. The loaded-module hashes stay in the verify
+receipt that record points at, with paths relative to the reference file,
+because copying them into the ledger would bloat every acceptance in a large
+repo and an absolute checkout path wouldn't travel. The spec path is relative
+to the repo whenever the spec lives inside it, however you spelled either
+path, and a spec outside the repo keeps the path it was given. A node that
+claims `migrated` without a complete acceptance record can't be read back at
+all, which keeps a hand edit from quietly inflating progress. Complete means
+every field `accept` writes: dropping the bench clause, the export, or the
+reference fails, and so does a reference function that isn't this node, a
+backend that isn't the one this target's verify runs, a hash that isn't a
+SHA-256, or bench numbers that don't agree with each other.
 
-Pass `--export` when the slice renames the function, and note that one
+Pass `--export` when the slice renames the function, beside the `--ref-map`
+entry that aimed that export at the node during `verify`, and note that one
 `accept` records one node. A slice that covers a whole recursion cycle
 gets one acceptance per member, each with its own bench receipt.
 

@@ -212,6 +212,8 @@
       "}), 'utf8');\n"))
 
   ;; Runs an interleaved end-to-end A/B baseline vs Alien benchmark (python, node, or wasm) and returns #(ok msg json-map).
+  ;; Python gets a bytecode cache of its own, as verify does, so a shared cache checked
+  ;; only by size and mtime can't time an earlier version of the baseline.
   (def run-ab-bench ((target str) (host-bin str) (host-path str) (setup-code str)
                      (base-stmt str) (alien-stmt str) (rounds i64) (inner i64) (label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let ((is-py (or (equal target "python") (equal target "py")))
@@ -227,7 +229,7 @@
             (vec nil "failed to create bench temporary directory (check TMPDIR)" (map))
             (let* ((out-j (sh/path-join tmp "bench.json"))
                    (r (if is-py
-                        (sh/exec-cmd
+                        (sh/exec-env (list (cons "PYTHONPYCACHEPREFIX" (sh/path-join tmp "pycache")))
                           (list bin "-c" (bench-python-script)
                                 host-path setup-code base-stmt alien-stmt (str rounds) (str inner) label out-j)
                           "")

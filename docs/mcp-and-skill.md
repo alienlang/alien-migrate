@@ -44,7 +44,7 @@ to pin a specific `alien-pit` executable.
 - `migrate_advise`: convert static or profiled scan and optional bench JSON receipts into strategy, wave plan, levers, gates, and a starter `migrate.sexp` template.
 - `migrate_init`: scaffold a validated `migrate.sexp`, starter Typed Alien-S `.als` kernel, and optional runnable parity test file (`with_tests: true`).
 - `migrate_build`: compile a `migrate.sexp` slice into zero-C `abi3` / N-API / `wasm32-none` artifacts, drop-in wrappers, stubs, `.render.*`, and an ABI-fingerprinted `build_receipt.json`.
-- `migrate_verify`: run semantic-cliff differential fuzzing against the reference host module (`python`, `node`, `wasm`).
+- `migrate_verify`: run semantic-cliff differential fuzzing against the reference host module (`python`, `node`, `wasm`). Its `ref_map` aims an export at a qualified reference function (`sum_bytes=K.sum_bytes`), which covers private helpers, static methods, and renamed slices, and the receipt names what ran beside a hash of every source module the run loaded.
 - `migrate_suite_parity`: execute a repository test command under both `fallback=1` and `fallback=0`.
 - `migrate_mutate`: run optional `alien-pit` mutation testing on `.aln` (with optional `--schemata`) or `.als` (via `--build-cmd` + `--test-cmd`), returning structured mutation metrics and a concise ASCII report.
 - `migrate_bench`: run interleaved A/B timing reporting medians, `min`, `p95`, `CV%`, call delta, and host heap delta (`python`, `node`, `wasm`).
@@ -53,7 +53,7 @@ to pin a specific `alien-pit` executable.
 - `migrate_render`: render `.aln` or `.als` slices into read-only host review views (`python`, `node`, `wasm`).
 - `migrate_plan`: freeze the full static call graph and call waves into a committable migration ledger (`force: true` re-plans and keeps unchanged accepted work). See [docs/migration-ledger.md](migration-ledger.md), including what the ledger doesn't support yet.
 - `migrate_next`: work packet for the next node in call-wave order, with its `wave_reason`, its source span, draft contract, tests from the graph, and how to get the rendered review view.
-- `migrate_accept`: record a node as migrated only against `migrate_verify` (`json_out`) and `migrate_bench` (`spec` + `out` + `fn`) receipts that match the current build and the reference source verify proved.
+- `migrate_accept`: record a node as migrated only against `migrate_verify` (`json_out`) and `migrate_bench` (`spec` + `out` + `fn`) receipts that match the current build, the node itself, and every in-repo module verify loaded.
 - `migrate_status`: rescan and report drift, seams remaining, and progress by call wave and by lines; drift comes back as a tool error.
 - `migrate_playbook`: look up concise guidance topics (`overview`, `manifest`, `alien-s`, `alien-lib`, `event-tape`, `optimize-loop`).
 

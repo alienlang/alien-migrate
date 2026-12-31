@@ -98,7 +98,7 @@
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...> | --assemble-py <w1,w2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--ref-map <export>=<qualified>,...] [--fuzz-cases <N>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--spec <migrate.sexp> --out <build-dir> --fn <export>] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  scorecard  --inputs <a.json,b.json,...> [--svg-dir <dir>]\n"
            "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
@@ -252,7 +252,8 @@
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
            (let* ((spec (at pr 1))
                   (hbin (if (node-target-p (sp/slicespec-target spec)) nd py))
-                  (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-rand 0) n-rand 200))))
+                  (vr (vrf/run-diff-fuzz-ref-map hbin spec out-d ref-d ref-m
+                        (if (fx> n-rand 0) n-rand 200) (flag-or m "--ref-map" ""))))
              (if (not (at vr 0))
                (progn
                  (print-err (cat "[FAIL] " (at vr 1)))
@@ -715,7 +716,7 @@
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-render (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "verify")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--json" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--ref-map" "--fuzz-cases" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-verify (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "bench")
            (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--spec" "--out" "--fn" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python" "--node") (make-map))))

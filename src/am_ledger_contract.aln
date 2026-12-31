@@ -137,6 +137,11 @@
       "// so read the parameters and return from there instead of the bare initializer.\n"
       "let typeAnn = false;\n"
       "const base = qname.split('.').pop();\n"
+      "// Read `static` from the declaration itself, before a type annotation or\n"
+      "// a generic list moves the header past it. A method merely named static\n"
+      "// has its parentheses right there, so it doesn't count.\n"
+      "const declEnd = Math.min(...['(', '=', ':'].map(x => { const i = s.indexOf(x, head); return i < 0 ? s.length : i; }));\n"
+      "const isStatic = /(^|[^A-Za-z0-9_$])static\\s+[^\\s(]/.test(s.slice(head, declEnd));\n"
       "const nm = s.slice(head).match(new RegExp('(^|[^A-Za-z0-9_$])' + base + '\\\\s*:'));\n"
       "if (nm) {\n"
       "  const colon = head + nm.index + nm[0].length - 1;\n"
@@ -167,7 +172,7 @@
       "if (lp < 0 || (arrow >= 0 && arrow < lp)) {\n"
       "  const m = s.slice(head).match(/(?:^|[^A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\\s*=>/);\n"
       "  if (m && arrow >= 0) {\n"
-      "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, decorators,\n"
+      "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, decorators,\n"
       "          params: [{ name: m[1], annotation: '', kind: 'positional', has_default: false }], returns: '' });\n"
       "  } else out({ found: false, error: 'no parameter list in recorded span' });\n"
       "  process.exit(0);\n"
@@ -215,7 +220,7 @@
       "  }\n"
       "  returns = s.slice(k + 1, e).trim();\n"
       "}\n"
-      "out({ found: true, is_method: qname.includes('.'), is_async: isAsync, decorators, params, returns });\n"
+      "out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, decorators, params, returns });\n"
       ""))
 
   ;; Runs the static signature reader for one node, returning #(ok signature-map err).
@@ -488,7 +493,8 @@
                 "export" export)
                 "signature" sig) ""))
             (let* ((ds (j/jget-vec sig "decorators" (vec)))
-                   (is-static (vec-has-str ds "staticmethod" 0))
+                   (is-static (or (vec-has-str ds "staticmethod" 0)
+                                  (j/jget-bool sig "is_static" nil)))
                    (is-method (j/jget-bool sig "is_method" nil))
                    (ps0 (j/jget-vec sig "params" (vec)))
                    (first-nm (if (fx> (len ps0) 0) (j/jget-str (at ps0 0) "name" "") ""))
@@ -500,7 +506,19 @@
                    (dn (decorator-notes ds 0 (at pr 1) nil))
                    (n1 (at dn 0))
                    (void-mutation (and (equal ret-ty "void") (not (null (at pr 3)))))
-                   (n1b (if void-mutation (mutation-notes (at pr 3) n1) n1))
+                   (void-unobservable (and (equal ret-ty "void") (null (at pr 3))))
+                   (n1b (cond
+                          (void-mutation (mutation-notes (at pr 3) n1))
+                          (void-unobservable
+                           (cons (cat "the function returns void and no drafted argument can carry an "
+                                      "effect back, so apart from an exception verify has nothing to "
+                                      "compare. An effect on a global, a file, or receiver state stays "
+                                      "invisible there, and a kernel that does nothing passes whenever "
+                                      "the reference does not raise. Give the kernel a return value a "
+                                      "host adapter can act on, or keep the effect in the adapter and "
+                                      "test it there; do not record this node on fuzzing alone.")
+                             n1))
+                          (t n1)))
                    (n2 (if (fx> (len (at rr 1)) 0) (cons (cat "return value: " (at rr 1) ".") n1b) n1b))
                    (is-gen (vec-has-str (j/jget-vec node "flags" (vec)) "yield" 0))
                    (n2b (if is-gen
@@ -514,11 +532,14 @@
                           (cons (cat "the draft drops " first-nm ", because annotations do not say which instance state the method reads; extract those fields in a host adapter.") n3))
                          ((and is-method (not is-static))
                           (cons "annotations do not say which instance state the method reads through this; extract those fields in a host adapter." n3))
+                         ((and is-method is-static (not (equal target "python")))
+                          (cons "the function is a static method, so the draft is a plain function and the class attribute needs rewiring." n3))
                          (t n3)))
                    (n5 (if (not (equal export raw-export))
                          (cons (cat "the name " raw-export " is not a valid boundary identifier, so the draft exports " export " and callers need rewiring.") n4)
                          n4))
-                   (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not void-mutation) (not (at dn 1))
+                   (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not void-mutation)
+                                   (not void-unobservable) (not (at dn 1))
                                    (not (j/jget-bool sig "is_async" nil)) (not is-gen)
                                    (not (and is-method (not is-static)))
                                    (equal export raw-export)))

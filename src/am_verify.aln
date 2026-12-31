@@ -3,8 +3,12 @@
 ;;; Both drivers hash the exact reference file they loaded, using the canonical text form
 ;;; docs/migration-ledger.md defines (CRLF becomes LF, a lone CR stays, and a nonempty file
 ;;; without a final LF gains one), so `accept` can tell which source a receipt actually proved.
+;;; They also name the qualified function behind each export and hash every source module the
+;;; run loaded, because a file hash alone can't tell two functions in one file apart and says
+;;; nothing about a callee in another. Python gets a fresh bytecode cache per run, since a
+;;; shared one can run old code under a new hash whenever size and mtime happen to match.
 (module am_verify
-  (export run-diff-fuzz run-suite-parity)
+  (export run-diff-fuzz run-diff-fuzz-ref-map run-suite-parity)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -17,25 +21,84 @@
       acc
       (params-types-vec (cdr ps) (vec-push acc (sp/paramspec-ty (car ps))))))
 
-  ;; Serializes all FnSpec entries into a JSON array of {name, params, ret, custom_c} descriptors.
-  (def- exports-json-vec ((fs (list sp/FnSpec)) (acc (vec any))) -> (vec any)
+  ;; True when q[i..n) holds only identifier bytes, counting UTF-8 bytes as identifier bytes
+  ;; so a qualified name the scanner read from either host language isn't rejected here.
+  (def- ref-part-loop-p ((q str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (at q i)))
+        (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                 (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36) (fx>= b 128))
+             (ref-part-loop-p q (fx+ i 1) n)))))
+
+  ;; True when every dotted component of a qualified reference name is a plain identifier.
+  (def- ref-parts-p ((ps (list str))) -> bool
+    (cond
+      ((null ps) t)
+      ((or (fx= (len (car ps)) 0)
+           (and (fx>= (at (car ps) 0) 48) (fx<= (at (car ps) 0) 57))
+           (not (ref-part-loop-p (car ps) 0 (len (car ps))))) nil)
+      (t (ref-parts-p (cdr ps)))))
+
+  ;; True when a manifest export list holds nm.
+  (def- export-known-p ((fs (list sp/FnSpec)) (nm str)) -> bool
+    (cond
+      ((null fs) nil)
+      ((equal (sp/fnspec-host-name (car fs)) nm) t)
+      (t (export-known-p (cdr fs) nm))))
+
+  ;; Parses --ref-map entries into an export-to-qualified-name map, returning #(ok map err).
+  ;; One slice can cover a recursion cycle, so the map takes one entry per export rather than
+  ;; naming a single function for the whole run; an unmapped export keeps its own name.
+  (def- parse-ref-map-loop ((entries (list str)) (fs (list sp/FnSpec))
+                            (acc (map str any))) -> (vec any)
+    (if (null entries)
+      (vec t acc "")
+      (let* ((e (s/trim (car entries)))
+             (eqp (s/index-of e "="))
+             (nm (if (fx> eqp 0) (s/trim (sub e 0 eqp)) ""))
+             (q (if (fx> eqp 0) (s/trim (sub e (fx+ eqp 1) (len e))) "")))
+        (cond
+          ((fx= (len e) 0) (parse-ref-map-loop (cdr entries) fs acc))
+          ((or (fx<= eqp 0) (fx= (len nm) 0) (fx= (len q) 0)
+               (fx>= (s/index-of q "=") 0) (not (ref-parts-p (s/split-char q 46))))
+           (vec nil acc (cat "--ref-map entry " e " is not <export>=<qualified-name>, "
+                             "for example sum_bytes=K.sum_bytes or sum_bytes=_sum_bytes; "
+                             "separate the exports of one slice with commas")))
+          ((not (export-known-p fs nm))
+           (vec nil acc (cat "--ref-map names " nm ", which this manifest doesn't export")))
+          ((has acc nm)
+           (vec nil acc (cat "--ref-map names export " nm " twice, so it doesn't say "
+                             "which reference function that export should be checked against")))
+          (t (parse-ref-map-loop (cdr entries) fs (put acc nm q)))))))
+
+  ;; Parses a whole --ref-map value, where "" means every export keeps its own name.
+  (def- parse-ref-map ((raw str) (fs (list sp/FnSpec))) -> (vec any)
+    (if (fx= (len (s/trim raw)) 0)
+      (vec t (make-map) "")
+      (parse-ref-map-loop (s/split-char raw 44) fs (make-map))))
+
+  ;; Serializes FnSpec entries for a driver, each carrying the qualified reference name to test.
+  (def- exports-json-vec ((fs (list sp/FnSpec)) (ref-map (map str any)) (acc (vec any))) -> (vec any)
     (if (null fs)
       acc
       (let* ((f (car fs))
-             (m (put (put (put (put (put (put (put (make-map)
-                       "name" (sp/fnspec-host-name f))
+             (nm (sp/fnspec-host-name f))
+             (m (put (put (put (put (put (put (put (put (make-map)
+                       "name" nm)
+                       "ref_fn" (if (has ref-map nm) (get ref-map nm) nm))
                        "params" (params-types-vec (sp/fnspec-params f) (vec)))
                        "ret" (sp/fnspec-ret f))
                        "custom_als" (sp/fnspec-custom-als f))
                        "ret_a" (sp/fnspec-ret-a f))
                        "ret_b" (sp/fnspec-ret-b f))
                        "unchanged_from" (sp/fnspec-unchanged-from f))))
-        (exports-json-vec (cdr fs) (vec-push acc m)))))
+        (exports-json-vec (cdr fs) ref-map (vec-push acc m)))))
 
   ;; Returns part 1 of the inline Python semantic-cliff differential fuzzer script (stdlib only).
   (def- fuzz-script-p1 () -> str
     (cat
-      "import array, hashlib, importlib, importlib.machinery, importlib.util, json, os, random, struct, sys\n"
+      "import array, hashlib, importlib, importlib.machinery, importlib.util, json, os, random, struct, sys, sysconfig, types\n"
       "alien_dir, alien_mod_name, ref_dir, ref_mod_name, mode, desc_json, n_rand_s, fb_env, out_json = sys.argv[1:10]\n"
       "n_rand = int(n_rand_s)\n"
       "if fb_env: os.environ.pop(fb_env, None)\n"
@@ -82,6 +145,60 @@
       "    if data and not data.endswith(b'\\n'): data += b'\\n'\n"
       "    return hashlib.sha256(data).hexdigest()\n"
       "ref_sha256 = ref_digest(rf)\n"
+      "# The reference file's own hash says nothing about a callee it imported\n"
+      "# from another file, so the receipt hashes every source module this run\n"
+      "# actually loaded. Paths stay relative to the reference file, since the\n"
+      "# driver doesn't know the repo root and a committed receipt shouldn't\n"
+      "# carry an absolute checkout path; accept resolves them against the\n"
+      "# node's directory and checks the ones that land inside the repo. The\n"
+      "# standard library, installed packages, and the build output stay out,\n"
+      "# because none of them is the repo's source.\n"
+      "def _under(p, root):\n"
+      "    return bool(root) and (p == root or p.startswith(root + os.sep))\n"
+      "def _loaded_modules():\n"
+      "    if not rf: return {}\n"
+      "    roots = {os.path.realpath(sysconfig.get_path(k)) for k in ('stdlib', 'platstdlib') if sysconfig.get_path(k)}\n"
+      "    paths = {rf}\n"
+      "    for _m in list(sys.modules.values()):\n"
+      "        _f = getattr(_m, '__file__', None)\n"
+      "        if isinstance(_f, str) and _f.endswith('.py'): paths.add(os.path.realpath(_f))\n"
+      "    out = {}\n"
+      "    for p in sorted(paths):\n"
+      "        if not os.path.isfile(p): continue\n"
+      "        if p != rf and (_under(p, alien_dir_real) or any(_under(p, r) for r in roots)\n"
+      "                        or {'site-packages', 'dist-packages'} & set(p.split(os.sep))): continue\n"
+      "        out[os.path.relpath(p, os.path.dirname(rf)).replace(os.sep, '/')] = ref_digest(p)\n"
+      "    return out\n"
+      "# Identity comes from the callable, not from the name the caller asked\n"
+      "# for. A module function, a private helper, and a static method of the\n"
+      "# same last name therefore can't stand in for each other, and neither\n"
+      "# can an alias or a rebinding, because __qualname__ still names the\n"
+      "# definition that ran. A callable with no qualified name of its own, or\n"
+      "# one defined in another module, records an identity no node can match,\n"
+      "# so a standalone verify still works while accept refuses to guess.\n"
+      "def _reference_fn(nm, q):\n"
+      "    obj, parent, parts = mod_ref, mod_ref, q.split('.')\n"
+      "    for part in parts:\n"
+      "        if not hasattr(obj, part):\n"
+      "            raise SystemExit(\n"
+      "                f'Reference module does not expose {q!r} for export {nm!r} (no {part!r} there). '\n"
+      "                f'Name the function itself with --ref-map {nm}=<qualified-name>, for example '\n"
+      "                f'{nm}=_{nm} for a private helper or {nm}=K.{nm} for a static method; '\n"
+      "                'a Python module exposes both, so neither needs an alias in your source')\n"
+      "        parent, obj = obj, getattr(obj, part)\n"
+      "    if not callable(obj):\n"
+      "        raise SystemExit(f'Reference name {q!r} for export {nm!r} is not callable')\n"
+      "    if len(parts) > 1 and isinstance(parent, type):\n"
+      "        raw = next((vars(k)[parts[-1]] for k in parent.__mro__ if parts[-1] in vars(k)), None)\n"
+      "        if isinstance(raw, types.FunctionType) and '.' in getattr(raw, '__qualname__', ''):\n"
+      "            raise SystemExit(\n"
+      "                f'Reference function {q!r} is an instance method, and the boundary cannot carry '\n"
+      "                'its receiver. Extract the fields it reads in a host adapter and verify the '\n"
+      "                'plain function that takes them, or pick a static method or a module function')\n"
+      "    qual, module = getattr(obj, '__qualname__', None), getattr(obj, '__module__', None)\n"
+      "    if isinstance(qual, str) and qual:\n"
+      "        return obj, qual if module == mod_ref.__name__ else f'{module}:{qual}'\n"
+      "    return obj, f'<unidentified {q}>'\n"
       "fns = json.loads(desc_json)\n"
       "if not fns:\n"
       "    raise SystemExit('verify requires at least one exported function')\n"
@@ -172,14 +289,20 @@
       "total = 0\n"
       "domain_rejected = 0\n"
       "mismatches = []\n"
+      "ref_fns, _refs = {}, {}\n"
+      "for fd in fns:\n"
+      "    _refs[fd['name']], ref_fns[fd['name']] = _reference_fn(fd['name'], fd.get('ref_fn') or fd['name'])\n"
+      "# Snapshot before the first case and again after the last, keeping the\n"
+      "# earlier hash: a module imported lazily during fuzzing still counts,\n"
+      "# while an edit that lands mid-run can't repaint the hash of code that\n"
+      "# was already loaded and tested.\n"
+      "ref_modules = _loaded_modules()\n"
       "for fd in fns:\n"
       "    nm = fd['name']\n"
       "    if not hasattr(mod_aln, nm):\n"
       "        raise SystemExit(f'Alien module missing exported function: {nm}')\n"
-      "    if not hasattr(mod_ref, nm):\n"
-      "        raise SystemExit(f'Reference module missing exported function: {nm}')\n"
       "    fa = getattr(mod_aln, nm)\n"
-      "    fr = getattr(mod_ref, nm)\n"
+      "    fr = _refs[nm]\n"
       "    if fa is fr:\n"
       "        raise SystemExit(f'verify refused self-comparison on identical callable: {nm}')\n"
       "    ptys = fd['params']\n"
@@ -228,8 +351,9 @@
       "        if len(mismatches) >= 10: break\n"
       "if total == 0:\n"
       "    raise SystemExit('verify ran 0 test cases')\n"
+      "for _k, _v in _loaded_modules().items(): ref_modules.setdefault(_k, _v)\n"
       "with open(out_json, 'w', encoding='utf-8') as fh:\n"
-      "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend, 'ref_sha256': ref_sha256}, fh)\n"))
+      "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend, 'ref_sha256': ref_sha256, 'ref_fns': ref_fns, 'ref_modules': dict(sorted(ref_modules.items()))}, fh)\n"))
 
   ;; Returns part 1 of the inline Node.js fuzzer script comparing Alien .node/.mjs/.wasm vs JS ref.
   (def- fuzz-node-script-p1 () -> str
@@ -237,7 +361,8 @@
       "const fs = require('fs');\n"
       "const crypto = require('crypto');\n"
       "const path = require('path');\n"
-      "const { pathToFileURL } = require('url');\n"
+      "const { pathToFileURL, fileURLToPath } = require('url');\n"
+      "const covDir = process.env.NODE_V8_COVERAGE || '';\n"
       "const [alienDir, hostMod, refDir, refMod, mode, descJson, nRandS, fbEnv, outJson, tgt, isEsmS] = process.argv.slice(1);\n"
       "const isWasm = tgt === 'wasm';\n"
       "const isEsm = !isWasm && isEsmS === '1';\n"
@@ -252,24 +377,25 @@
       "if (modAln.BACKEND !== expBackend) { console.error('verify refused non-alien backend: ' + modAln.BACKEND); process.exit(1); }\n"
       "const np = fs.realpathSync((isWasm ? modAln._wasmPath : (modAln._nativePath || (modAln.default && modAln.default._nativePath))) || '');\n"
       "const expExt = isWasm ? '.wasm' : '.node';\n"
-      "if (!np.startsWith(fs.realpathSync(aDirAbs) + path.sep) || !np.endsWith(expExt)) {\n"
+      "const aDirReal = fs.realpathSync(aDirAbs);\n"
+      "if (!np.startsWith(aDirReal + path.sep) || !np.endsWith(expExt)) {\n"
       "  console.error('verify refused binary outside --out: ' + np); process.exit(1);\n"
       "}\n"
       "const refPath = refDir ? path.resolve(refDir, ['.js', '.cjs', '.mjs', '.node', '.ts', '.mts', '.cts', '.jsx', '.tsx'].some(ext => refMod.endsWith(ext)) ? refMod : refMod + '.js') : refMod;\n"
       "let refResolved = refPath;\n"
       "try { refResolved = require.resolve(refPath); } catch {}\n"
-      "if (fs.existsSync(refResolved)) {\n"
-      "  const refReal = fs.realpathSync(refResolved);\n"
-      "  if (refReal === fs.realpathSync(aJs) || refReal === np) {\n"
-      "    console.error('verify refused self-comparison on identical file: ' + refReal); process.exit(1);\n"
-      "  }\n"
+      "const refReal = fs.existsSync(refResolved) ? fs.realpathSync(refResolved) : '';\n"
+      "if (refReal && (refReal === fs.realpathSync(aJs) || refReal === np)) {\n"
+      "  console.error('verify refused self-comparison on identical file: ' + refReal); process.exit(1);\n"
       "}\n"
-      "let refSha256 = '';\n"
-      "if (fs.existsSync(refResolved) && fs.statSync(refResolved).isFile()) {\n"
-      "  let data = fs.readFileSync(refResolved).toString('latin1').replace(/\\r\\n/g, '\\n');\n"
-      "  if (data && !data.endsWith('\\n')) data += '\\n';\n"
-      "  refSha256 = crypto.createHash('sha256').update(Buffer.from(data, 'latin1')).digest('hex');\n"
+      "function digestFile(p) {\n"
+      "  try {\n"
+      "    let data = fs.readFileSync(p).toString('latin1').replace(/\\r\\n/g, '\\n');\n"
+      "    if (data && !data.endsWith('\\n')) data += '\\n';\n"
+      "    return crypto.createHash('sha256').update(Buffer.from(data, 'latin1')).digest('hex');\n"
+      "  } catch { return ''; }\n"
       "}\n"
+      "const refSha256 = refReal && fs.statSync(refReal).isFile() ? digestFile(refReal) : '';\n"
       "let modRef;\n"
       "try { modRef = require(refPath); } catch (e) {\n"
       "  if (e && (e.code === 'ERR_REQUIRE_ESM' || refPath.endsWith('.mjs'))) modRef = await import(pathToFileURL(refPath).href);\n"
@@ -308,6 +434,78 @@
       "  return [0];\n"
       "}\n"
       ""))
+
+  ;; Returns the Node driver's reference identity and loaded-module helpers.
+  (def- fuzz-node-script-p1a () -> str
+    (cat
+      "// Node has no list of loaded modules that covers both module systems:\n"
+      "// require.cache holds CommonJS and the JSON it required, while an ESM\n"
+      "// or type-stripped TypeScript dependency never appears there. V8\n"
+      "// coverage names every script that ran, whichever loader brought it in,\n"
+      "// and it has been there since well before the Node versions this tool\n"
+      "// claims, so the union of the two is what the receipt hashes. Paths\n"
+      "// stay relative to the reference file for the same reason as in Python,\n"
+      "// and node_modules and the build output stay out.\n"
+      "function loadedModules() {\n"
+      "  if (!refReal) return {};\n"
+      "  const found = new Set([refReal, ...Object.keys(require.cache)]);\n"
+      "  try { require('v8').takeCoverage(); } catch {}\n"
+      "  if (covDir && fs.existsSync(covDir)) {\n"
+      "    for (const f of fs.readdirSync(covDir)) {\n"
+      "      let doc;\n"
+      "      try { doc = JSON.parse(fs.readFileSync(path.join(covDir, f), 'utf8')); } catch { continue; }\n"
+      "      for (const r of (doc.result || [])) {\n"
+      "        const u = String(r.url || '');\n"
+      "        if (u.startsWith('file:')) { try { found.add(fileURLToPath(u)); } catch {} }\n"
+      "        else if (path.isAbsolute(u)) found.add(u.split('?')[0]);\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  const out = {};\n"
+      "  for (const p0 of [...found].sort()) {\n"
+      "    let p;\n"
+      "    try { p = fs.realpathSync(p0); } catch { continue; }\n"
+      "    if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;\n"
+      "    if (p !== refReal && (p.startsWith(aDirReal + path.sep)\n"
+      "        || p.split(path.sep).includes('node_modules')\n"
+      "        || !['.js', '.cjs', '.mjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.json'].includes(path.extname(p)))) continue;\n"
+      "    out[path.relative(path.dirname(refReal), p).split(path.sep).join('/')] = digestFile(p);\n"
+      "  }\n"
+      "  return out;\n"
+      "}\n"
+      "// JavaScript has no qualified name, so identity is the exported path the\n"
+      "// driver walked, checked against the function's own runtime name. When\n"
+      "// that name disagrees with the path's last component, the function that\n"
+      "// ran is the named one: an export alias such as `export { total as sum }`\n"
+      "// and a class attribute rebound to another function both read that way,\n"
+      "// and neither can stand in for the node the path suggests. A bound or\n"
+      "// otherwise unnamed callable records an identity no node can match.\n"
+      "function referenceFn(nm, q) {\n"
+      "  let obj = modRef;\n"
+      "  const parts = q.split('.');\n"
+      "  if (!(q === 'default' && typeof modRef === 'function')) {\n"
+      "    for (const part of parts) {\n"
+      "      if (obj == null || !(part in Object(obj))) {\n"
+      "        console.error('Reference module does not expose ' + JSON.stringify(q) + ' for export ' + JSON.stringify(nm)\n"
+      "          + ' (no ' + JSON.stringify(part) + ' there). JavaScript and TypeScript only expose exports, so a private'\n"
+      "          + ' helper needs one under the name the node uses: add `export { ' + parts[0] + ' };`, or'\n"
+      "          + ' `exports.' + parts[0] + ' = ' + parts[0] + ';` in CommonJS, then rerun verify. For a method, export'\n"
+      "          + ' the class or object and name it with --ref-map ' + nm + '=K.' + nm + '; an instance method is not on'\n"
+      "          + ' its class, so extract the state it reads in a host adapter instead.');\n"
+      "        process.exit(1);\n"
+      "      }\n"
+      "      obj = obj[part];\n"
+      "    }\n"
+      "  }\n"
+      "  if (typeof obj !== 'function') {\n"
+      "    console.error('Reference name ' + JSON.stringify(q) + ' for export ' + JSON.stringify(nm) + ' is not a function');\n"
+      "    process.exit(1);\n"
+      "  }\n"
+      "  const runtime = typeof obj.name === 'string' ? obj.name : '';\n"
+      "  const last = parts[parts.length - 1];\n"
+      "  if (!runtime || runtime === last) return [obj, q];\n"
+      "  return [obj, /[\\s.:\\/]/.test(runtime) ? '<unidentified ' + q + '>' : runtime];\n"
+      "}\n"))
 
   ;; Returns part 2 of the inline Node.js semantic-cliff differential fuzzer script.
   (def- fuzz-node-script-p2 () -> str
@@ -353,9 +551,12 @@
       "}\n"
       "let total = 0, domainRejected = 0, mismatchCount = 0; const mismatches = [];\n"
       "const fmtVal = v => typeof v === 'bigint' ? (v + 'n') : String(v);\n"
+      "const refFns = {}, refs = {};\n"
+      "for (const fd of fns) [refs[fd.name], refFns[fd.name]] = referenceFn(fd.name, fd.ref_fn || fd.name);\n"
+      "const refModules = loadedModules();\n"
       "for (const fd of fns) {\n"
-      "  const fa = modAln[fd.name], fr = modRef[fd.name];\n"
-      "  if (typeof fa !== 'function' || typeof fr !== 'function') { console.error('missing export: ' + fd.name); process.exit(1); }\n"
+      "  const fa = modAln[fd.name], fr = refs[fd.name];\n"
+      "  if (typeof fa !== 'function') { console.error('missing export: ' + fd.name); process.exit(1); }\n"
       "  if (fa === fr) { console.error('verify refused self-comparison on identical function: ' + fd.name); process.exit(1); }\n"
       "  const allowNumOnlyBigInt = fd.params.includes('i64') && !fd.params.includes('u64');\n"
       "  let fnCompared = 0;\n"
@@ -392,14 +593,32 @@
       "    if (mismatches.length < 10) mismatches.push({ fn: fd.name, ea: null, er: '0 cases compared (all domain_rejected)', oa: '', or: '' });\n"
       "  }\n"
       "}\n"
-      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND, ref_sha256: refSha256 }), 'utf8');\n"
+      "for (const [k, v] of Object.entries(loadedModules())) if (!(k in refModules)) refModules[k] = v;\n"
+      "const sortedModules = {};\n"
+      "for (const k of Object.keys(refModules).sort()) sortedModules[k] = refModules[k];\n"
+      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND, ref_sha256: refSha256, ref_fns: refFns, ref_modules: sortedModules }), 'utf8');\n"
       "})().catch((err) => { console.error(String(err && err.stack || err)); process.exit(1); });\n"))
 
-  ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python, node, or wasm).
-  (def run-diff-fuzz ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
-                      (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  ;; Runs differential fuzzing with each export aimed at a qualified reference name.
+  ;; Python runs with a bytecode cache of its own under the run's temporary directory,
+  ;; because Python checks a shared cache by size and whole-second mtime alone, so an
+  ;; edit that preserves either one would otherwise run old code under a new hash.
+  ;; Node runs with V8 coverage in that same directory, which is how its driver can
+  ;; name the ESM and TypeScript modules a reference actually loaded.
+  (def run-diff-fuzz-ref-map ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
+                              (ref-mod str) (n-rand i64) (ref-map-raw str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let ((mr (parse-ref-map ref-map-raw (sp/slicespec-exports spec))))
+      (if (not (at mr 0))
+        (vec nil (at mr 2) (map))
+        (run-diff-fuzz-mapped host-bin spec alien-dir ref-dir ref-mod n-rand (at mr 1)))))
+
+  ;; Runs semantic-cliff differential fuzzing for an already parsed reference map.
+  (def- run-diff-fuzz-mapped ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
+                              (ref-mod str) (n-rand i64) (ref-map (map str any))) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
     (let* ((bin (bld/resolve-host-bin host-bin))
-           (desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) (vec))))
+           (desc-j (j/encode (exports-json-vec (sp/slicespec-exports spec) ref-map (vec))))
            (tgt (sp/slicespec-target spec))
            (is-esm (if (and (equal tgt "node") (sp/slicespec-esm spec)) "1" "0"))
            (host-mod (sp/slicespec-host-module spec))
@@ -410,11 +629,11 @@
         (vec nil "failed to create verify temporary directory (check TMPDIR)" (map))
         (let* ((out-j (sh/path-join tmp "verify.json"))
                (r (if (or (equal tgt "node") (equal tgt "wasm"))
-                    (sh/exec-cmd
-                      (list bin "-e" (cat (fuzz-node-script-p1) (fuzz-node-script-p2))
+                    (sh/exec-env (list (cons "NODE_V8_COVERAGE" (sh/path-join tmp "coverage")))
+                      (list bin "-e" (cat (fuzz-node-script-p1) (fuzz-node-script-p1a) (fuzz-node-script-p2))
                             alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j tgt is-esm)
                       "")
-                    (sh/exec-cmd
+                    (sh/exec-env (list (cons "PYTHONPYCACHEPREFIX" (sh/path-join tmp "pycache")))
                       (list bin "-c" (cat (fuzz-script-p1) (fuzz-script-p2) (fuzz-script-p3))
                             alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
                       "")))
@@ -439,6 +658,11 @@
                      (vec t "ok" m))
                     (t
                      (vec nil (cat "differential verification found " (str mm) " mismatch(es)") m)))))))))))
+
+  ;; Runs differential fuzzing where every export keeps its own reference name.
+  (def run-diff-fuzz ((host-bin str) (spec sp/SliceSpec) (alien-dir str) (ref-dir str)
+                      (ref-mod str) (n-rand i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (run-diff-fuzz-ref-map host-bin spec alien-dir ref-dir ref-mod n-rand ""))
 
   ;; Runs a target repo's test command under both fallback=1 (baseline) and fallback=0 (Alien) modes.
   (def run-suite-parity ((work-dir str) (fallback-env str) (test-argv (list (? str)))) -> (vec any) (!io !fs-ro !exec !try)

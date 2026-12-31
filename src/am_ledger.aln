@@ -348,6 +348,7 @@
            "        (verify-receipt-sha256 " (qstr (j/jget-str a "verify_receipt_sha256" "")) ")\n"
            "        (reference " (qstr (j/jget-str a "reference" "")) ")\n"
            "        (reference-sha256 " (qstr (j/jget-str a "reference_sha256" "")) ")\n"
+           "        (reference-function " (qstr (j/jget-str a "reference_function" "")) ")\n"
            "        (bench (label " (qstr (j/jget-str a "bench_label" "")) ")"
            " (speedup-x " (str (j/jget-f64 a "bench_speedup_x" 0.0)) ")"
            " (baseline-median-ms " (str (j/jget-f64 a "bench_baseline_median_ms" 0.0)) ")"
@@ -463,10 +464,10 @@
   ;; the one this target's verify actually runs, since "python" exercised no Alien slice.
   ;; Bench numbers go through the scorecard's own check, so an invented speedup cannot
   ;; survive a hand edit either. Authenticity is still review's job, as the docs say.
-  (def- parse-accepted ((cs any) (target str)) -> any
+  (def- parse-accepted ((cs any) (target str) (node-name str)) -> any
     (let* ((vrf (clause-args cs "verify"))
            (bnc-c (clause-args cs "bench"))
-           (a (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+           (a (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
              "export" (clause-str cs "export"))
              "spec" (clause-str cs "spec"))
              "slice" (clause-str cs "slice"))
@@ -478,6 +479,7 @@
              "verify_receipt_sha256" (clause-str cs "verify-receipt-sha256"))
              "reference" (clause-str cs "reference"))
              "reference_sha256" (clause-str cs "reference-sha256"))
+             "reference_function" (clause-str cs "reference-function"))
              "bench_label" (clause-str bnc-c "label"))
              "bench_speedup_x" (clause-f64 bnc-c "speedup-x"))
              "bench_baseline_median_ms" (clause-f64 bnc-c "baseline-median-ms"))
@@ -487,6 +489,7 @@
                (fx> (len (j/jget-str a "spec" "")) 0)
                (fx> (len (j/jget-str a "slice" "")) 0)
                (fx> (len (j/jget-str a "reference" "")) 0)
+               (equal (j/jget-str a "reference_function" "") node-name)
                (s/contains (j/jget-str a "abi_fingerprint" "") "|")
                (sha256-p (j/jget-str a "kernel_sha256" ""))
                (sha256-p (j/jget-str a "verify_receipt_sha256" ""))
@@ -520,7 +523,9 @@
              (callees (clause-strs-loop (clause-args cs "callees") (vec)))
              (callers (clause-strs-loop (clause-args cs "callers") (vec)))
              (scc (clause-strs-loop (clause-args cs "scc") (vec)))
-             (accepted (if (clause-p cs "accepted") (parse-accepted (clause-args cs "accepted") target) nil))
+             (accepted (if (clause-p cs "accepted")
+                         (parse-accepted (clause-args cs "accepted") target (clause-str cs "name"))
+                         nil))
              (wave (clause-int cs "wave" -1))
              (reason (clause-str cs "wave-reason"))
              (node0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
@@ -923,6 +928,13 @@
            (file (j/jget-str n "file" ""))
            (slice (j/jget-str draft "slice" ""))
            (export (j/jget-str draft "export" ""))
+           (qname (j/jget-str n "name" ""))
+           (ref-map (if (equal export qname)
+                      ""
+                      (cat " --ref-map " (shell-quote (cat export "=" qname)))))
+           (export-arg (if (equal export (ctr/last-name-component qname))
+                         ""
+                         (cat " --export " (shell-quote export))))
            (dir (cat "alien_slices/" slice))
            (flags (j/jget-vec n "flags" (vec)))
            (scc (j/jget-vec n "scc" (vec)))
@@ -959,13 +971,21 @@
            "\nHow to finish this node:\n"
            "  1. Save the contract as " dir "/migrate.sexp and write " dir "/" slice ".als.\n"
            "  2. alien-migrate build --spec " dir "/migrate.sexp --out " dir "/build\n"
-           "  3. alien-migrate verify --spec " dir "/migrate.sexp --out " dir "/build --ref <reference-module> --json " dir "/verify.json\n"
-           "     The reference has to be " file " itself, since accept checks the hash of the file verify loaded.\n"
+           "  3. alien-migrate verify --spec " dir "/migrate.sexp --out " dir "/build --ref <reference-module>"
+           ref-map " --json " dir "/verify.json\n"
+           "     The reference has to be " file " itself, since accept checks the hash of the file verify loaded, "
+           "the qualified function it tested (" qname "), and every in-repo module that run loaded.\n"
+           (if (equal target "python")
+             ""
+             (cat "     JavaScript and TypeScript only expose exports, so " qname
+                  " has to be exported under that name (export { ... }; or exports in CommonJS) "
+                  "before verify can reach it.\n"))
            "  4. alien-migrate bench --target " target " --spec " dir "/migrate.sexp --out " dir "/build --fn " export
            " --setup <setup> --baseline-stmt <expr> --alien-stmt <expr> --label " export " --json " dir "/bench.json\n"
            "  5. alien-migrate accept --repo " (shell-quote repo) " --ledger " (shell-quote path)
            " --id " (shell-quote id)
-           " --spec " dir "/migrate.sexp --out " dir "/build --verify " dir "/verify.json --bench " dir "/bench.json\n"
+           " --spec " dir "/migrate.sexp --out " dir "/build --verify " dir "/verify.json --bench " dir "/bench.json"
+           export-arg "\n"
            "\nRendered review view:\n"
            "- The build publishes " dir "/build/" (render-view-name target slice)
            ", which is the read-only host-language view of the kernel.\n"
@@ -1188,14 +1208,97 @@
        (cat label " receipt names a different target"))
       (t "")))
 
-  ;; Validates the verify half of the proof: alien backend, real cases, zero mismatches, this export.
-  ;; The reference hash is what ties the receipt to this node. Without it the same receipt
-  ;; would record a source change that was never re-verified, or a same-named function in
-  ;; another file, because the export name and the plan check cannot tell those apart.
+  ;; Returns a file's directory segments deepest first, which is the stack a
+  ;; receipt's relative module path gets resolved against.
+  (def- dir-stack ((segs (list str)) (acc (list str))) -> (list str)
+    (if (or (null segs) (null (cdr segs)))
+      acc
+      (dir-stack (cdr segs) (cons (car segs) acc))))
+
+  ;; True when a receipt module path has the shape a driver writes: relative,
+  ;; slash-separated, and with no empty segment for resolution to guess at.
+  (def- loaded-path-p ((p str) (segs (list str))) -> bool
+    (cond
+      ((or (fx= (len p) 0) (s/starts-with p "/") (s/contains p "\\")) nil)
+      ((null segs) t)
+      ((fx= (len (car segs)) 0) nil)
+      (t (loaded-path-p p (cdr segs)))))
+
+  ;; Resolves relative segments against a directory stack, returning #(inside path).
+  ;; A step past the repo root stays outside whatever follows it, because a driver
+  ;; writes the shortest relative path and such an entry names a module elsewhere.
+  (def- resolve-loaded-loop ((segs (list str)) (stack (list str))) -> (vec any)
+    (cond
+      ((null segs)
+       (if (null stack) (vec nil "") (vec t (s/join-nonempty (reverse stack) "/"))))
+      ((equal (car segs) ".") (resolve-loaded-loop (cdr segs) stack))
+      ((equal (car segs) "..")
+       (if (null stack) (vec nil "") (resolve-loaded-loop (cdr segs) (cdr stack))))
+      (t (resolve-loaded-loop (cdr segs) (cons (car segs) stack)))))
+
+  ;; Checks receipt module entries from keys onward, returning #(err covered saw-own).
+  (def- loaded-modules-loop ((keys (list str)) (mods (map str any)) (repo str) (file str)
+                             (covered (vec any)) (saw-own bool)) -> (vec any) (!fs-ro !try)
+    (if (null keys)
+      (vec "" covered saw-own)
+      (let* ((rel (car keys))
+             (segs (s/split-char rel 47))
+             (want (get mods rel))
+             (rr (resolve-loaded-loop segs (dir-stack (s/split-char file 47) nil))))
+        (cond
+          ((or (not (loaded-path-p rel segs)) (not (stringp want)) (not (sha256-p want)))
+           (vec (cat "verify receipt carries a loaded-module entry this build didn't write ("
+                     rel "), so the receipt can't be trusted; rerun verify")
+             covered saw-own))
+          ((not (at rr 0)) (loaded-modules-loop (cdr keys) mods repo file covered saw-own))
+          (t
+           (let ((now (canonical-file-sha256 repo (at rr 1))))
+             (cond
+               ((not (at now 0))
+                (vec (cat "verify loaded " (at rr 1) ", which isn't in the repo now, "
+                          "so that proof describes code this checkout no longer holds. "
+                          "Restore it or rerun verify before recording the work")
+                  covered saw-own))
+               ((not (equal (at now 1) want))
+                (vec (cat (at rr 1) " changed since verify loaded it, and the reference "
+                          "function ran against the earlier version, so those cases prove "
+                          "nothing about the code as it stands. Rerun verify, and rerun the "
+                          "bench too if the edit could have moved the baseline")
+                  covered saw-own))
+               (t (loaded-modules-loop (cdr keys) mods repo file
+                    (vec-push covered (at rr 1)) (or saw-own (equal (at rr 1) file)))))))))))
+
+  ;; Checks every in-repo module a verify run loaded, returning #(err covered-paths).
+  ;; Entries that resolve outside the repo are somebody else's code and stay
+  ;; unchecked, which the ledger doc states rather than implying wider proof.
+  (def- loaded-modules-problem ((r (map str any)) (repo str) (file str)) -> (vec any) (!fs-ro !try)
+    (if (not (and (has r "ref_modules") (mapp (get r "ref_modules"))
+                  (pairp (map-keys (get r "ref_modules")))))
+      (vec (cat "stale verify receipt: it doesn't hash the modules the run loaded, "
+                "so it predates loaded-module binding and a changed callee in another file "
+                "would pass unnoticed. Rerun verify against " file " itself")
+        (vec))
+      (let ((res (loaded-modules-loop (map-keys (get r "ref_modules")) (get r "ref_modules")
+                   repo file (vec) nil)))
+        (cond
+          ((fx> (len (at res 0)) 0) (vec (at res 0) (vec)))
+          ((not (at res 2))
+           (vec (cat "verify receipt doesn't list " file " among the modules it loaded, "
+                     "so it can't be tied to this node; rerun verify against that file itself")
+             (vec)))
+          (t (vec "" (at res 1)))))))
+
+  ;; Validates the verify half: backend, real cases, this export, this file, this function.
+  ;; The reference hash ties a receipt to a file, and the qualified function the driver
+  ;; recorded ties it to a node. Either one alone leaves a hole the other closes, since
+  ;; a hash can't tell a module function from a method of the same last name, while a
+  ;; name can't tell current source from the version an edit replaced.
   (def- verify-problem ((r (map str any)) (binding (map str any)) (export str)
-                        (file str) (file-sha str)) -> str
-    (let ((m (receipt-mismatch "verify" "alien-migrate-verify" r binding))
-          (want-backend (if (equal (j/jget-str binding "target" "") "wasm") "alien-wasm" "alien")))
+                        (file str) (file-sha str) (node-name str)) -> str
+    (let* ((m (receipt-mismatch "verify" "alien-migrate-verify" r binding))
+           (want-backend (if (equal (j/jget-str binding "target" "") "wasm") "alien-wasm" "alien"))
+           (fns (if (and (has r "ref_fns") (mapp (get r "ref_fns"))) (get r "ref_fns") (make-map)))
+           (tested (j/jget-str fns export "")))
       (cond
         ((fx> (len m) 0) m)
         ((not (equal (j/jget-str r "backend" "") want-backend))
@@ -1218,6 +1321,19 @@
               "so it either predates an edit to that file or belongs to a same-named function "
               "somewhere else. The reference for an acceptance is the node's own file, "
               "so rerun verify against " file " itself before recording it"))
+        ((fx= (len tested) 0)
+         (cat "stale verify receipt: it doesn't name the qualified reference function it "
+              "tested for export " export ", so it predates function binding and can't tell "
+              node-name " from another function in " file ". Rerun verify, naming the "
+              "function with --ref-map " export "=" node-name " when the export doesn't"))
+        ((not (equal tested node-name))
+         (cat "verify receipt tested " tested " for export " export ", and this node is "
+              node-name " in " file ", so that proof belongs to a different function. "
+              "Rerun verify with --ref-map " export "=" node-name ", which is also how a "
+              "private helper, a static method, and a slice that renames the function "
+              "get proof of their own. A Python decorator has to preserve the qualified "
+              "name (functools.wraps does), and a JavaScript function has to be exported "
+              "under the name the node uses, or the driver will keep reporting what ran"))
         (t ""))))
 
   ;; Validates the bench half: this export, plus the same finite and consistent math scorecard demands.
@@ -1313,14 +1429,19 @@
                  ((not (at vr 0)) (vec nil (at vr 3) (make-map)))
                  ((not (at bn 0)) (vec nil (at bn 3) (make-map)))
                  (t
-                  (let* ((vp (verify-problem (at vr 1) (at br 1) export (j/jget-str n "file" "") (at file-sha 1)))
+                  (let* ((vp (verify-problem (at vr 1) (at br 1) export (j/jget-str n "file" "")
+                               (at file-sha 1) (j/jget-str n "name" "")))
+                         (lp (if (fx> (len vp) 0)
+                               (vec "" (vec))
+                               (loaded-modules-problem (at vr 1) repo (j/jget-str n "file" ""))))
                          (bp (bench-problem (at bn 1) (at br 1) export)))
                     (cond
                       ((fx> (len vp) 0) (vec nil (cat "accept refused: " vp) (make-map)))
+                      ((fx> (len (at lp 0)) 0) (vec nil (cat "accept refused: " (at lp 0)) (make-map)))
                       ((fx> (len bp) 0) (vec nil (cat "accept refused: " bp) (make-map)))
                       (t
                        (let* ((binding (at br 1))
-                              (accepted (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                              (accepted (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                                 "export" export)
                                 "spec" (portable-spec-path repo spec-path))
                                 "slice" (j/jget-str binding "slice" ""))
@@ -1332,6 +1453,7 @@
                                 "verify_receipt_sha256" (at vr 2))
                                 "reference" (j/jget-str (at vr 1) "ref" ""))
                                 "reference_sha256" (at file-sha 1))
+                                "reference_function" (j/jget-str n "name" ""))
                                 "bench_label" (j/jget-str (at bn 1) "label" ""))
                                 "bench_speedup_x" (j/jget-f64 (at bn 1) "speedup_x" 0.0))
                                 "bench_baseline_median_ms" (j/jget-f64 (at bn 1) "baseline_median_ms" 0.0))
@@ -1354,9 +1476,17 @@
                                   "- Proof is bound to slice " (j/jget-str accepted "slice" "")
                                   ", export " export ", the current kernel bytes, and "
                                   (j/jget-str n "file" "") " as the reference it proved\n"
+                                  "- Verify tested " (j/jget-str n "name" "") " itself, and every "
+                                  "in-repo module that run loaded still matches ("
+                                  (str (len (at lp 1))) " module(s): "
+                                  (s/join-nonempty (vec-strs (at lp 1) 0 nil) ", ")
+                                  "). Installed packages, data files, and code outside the "
+                                  "repo aren't covered, so the ledger doesn't claim them\n"
                                   "- Progress: " (str migrated) "/" (str code) " code node(s) ("
                                   (pct-text migrated code) ")\n")
-                             (put (put (put (make-map) "node" done) "migrated" migrated) "code_nodes" code))))))))))))))))
+                             (put (put (put (put (make-map) "node" done) "migrated" migrated)
+                                    "code_nodes" code)
+                               "reference_modules" (at lp 1)))))))))))))))))
 
   ;; Builds a collision-free edge key from a caller and callee id.
   (def- edge-key ((caller str) (callee str)) -> str

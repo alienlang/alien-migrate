@@ -17,7 +17,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 - Advise: MCP `migrate_advise` or `alien-migrate advise --scan scan.json [--bench bench.json]`
 - Init: MCP `migrate_init` or `alien-migrate init --scan scan.json --out <dir> --target python|node|wasm [--with-tests]`
 - Build: MCP `migrate_build` or `alien-migrate build --spec migrate.sexp --out <out>`
-- Verify: MCP `migrate_verify` or `alien-migrate verify --spec migrate.sexp --out <out> --ref <mod>`
+- Verify: MCP `migrate_verify` or `alien-migrate verify --spec migrate.sexp --out <out> --ref <mod> [--ref-map <export>=<qualified>]` (the map aims an export at a private helper, a static method, or a renamed function, and the packet spells it)
 - Suite parity: MCP `migrate_suite_parity` or `alien-migrate parity --dir <repo> --fallback-env ALIEN_MIGRATE_FALLBACK --cmd "<test>"`
 - Mutate (optional `alien-pit`): MCP `migrate_mutate` or `alien-migrate mutate --target <file> --test-cmd "<cmd>"`
 - Bench: MCP `migrate_bench` or `alien-migrate bench --setup <s> --baseline-stmt <b> --alien-stmt <a> --target python|node|wasm --json bench.json`
@@ -72,7 +72,7 @@ When the migration won't finish in one session, the ledger is the state, and
 you shouldn't reconstruct it from notes. Run `migrate_plan` once and commit
 `migration.sexp`, take work from `migrate_next`, and record it with
 `migrate_accept`, which only accepts verify and bench receipts bound to the
-current build and to the reference source verify proved. Start each later session with `migrate_status`, because drift
+current build, to the qualified function verify tested, and to every in-repo module that run loaded. Start each later session with `migrate_status`, because drift
 under an accepted slice means its proof is stale. The ledger reads the full graph and orders it by call wave, and it refuses a
 truncated report or a stale receipt by name. See `docs/migration-ledger.md`
 for its limits.

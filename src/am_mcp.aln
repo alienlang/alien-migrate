@@ -151,11 +151,12 @@
         (vec "spec" "dist") nil t t)
       (tool-def "migrate_verify"
         "Run differential fuzzing across semantic cliffs (imports and executes built and reference modules)."
-        (put (put (put (put (put (put (put (put (make-map)
+        (put (put (put (put (put (put (put (put (put (make-map)
           "spec" (prop "string" "Path to migrate.sexp manifest"))
           "out" (prop "string" "Build output directory"))
           "ref" (prop "string" "Reference host module name"))
           "ref_dir" (prop "string" "Optional directory containing ref module"))
+          "ref_map" (prop "string" "Optional export=qualified-name entries separated by commas, for a private helper, a static method, or a slice that renames the function (sum_bytes=K.sum_bytes)"))
           "fuzz_cases" (prop "integer" "Number of random fuzz cases (default 200)"))
           "json_out" (prop "string" "Optional path for the build-bound receipt migrate_accept checks"))
           "python" (prop "string" "Optional Python interpreter path"))
@@ -253,7 +254,7 @@
           "node" (prop "string" "Optional Node.js path"))
         (vec "repo") t nil nil)
       (tool-def "migrate_accept"
-        "Record a node as migrated only against verify and bench receipts that match the current build and the reference source verify proved."
+        "Record a node as migrated only against verify and bench receipts that match the current build, the node itself, and every in-repo module verify loaded."
         (put (put (put (put (put (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root"))
           "ledger" (prop "string" "Ledger path"))
@@ -676,7 +677,8 @@
                (tool-reply (cat "manifest error: " (at pr 2)) t)
                (let* ((spec (at pr 1))
                       (hbin (if (node-target-p (sp/slicespec-target spec)) (arg-node args) (arg-python args)))
-                      (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-f 0) n-f 200))))
+                      (vr (vrf/run-diff-fuzz-ref-map hbin spec out-d ref-d ref-m
+                            (if (fx> n-f 0) n-f 200) (j/jget-str args "ref_map" ""))))
                  (if (not (at vr 0))
                    (tool-reply (cat (at vr 1) "\n" (j/encode-pretty (at vr 2))) t)
                    (let* ((jout (j/jget-str args "json_out" ""))
