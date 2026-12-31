@@ -1,7 +1,7 @@
 ;;; src/am_scan.aln -- Target-dispatched profile-guided seam discovery (Python first target).
 ;;; Uses single-pass scope-aware Python AST analysis + cProfile with an isolated receipt channel.
 (module am_scan
-  (export run-scan run-static-scan format-scan-report)
+  (export run-scan run-static-scan run-static-scan-config format-scan-report)
   (import str :as s)
   (import sh :as sh)
   (import sjson :as j)
@@ -206,6 +206,103 @@
       "  fs.writeFileSync(outJson, JSON.stringify(out), 'utf8');\n"
       "})().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });\n"))
 
+  ;; Returns the Python static-scan diagnostics prologue (diagnostic sink, explicit aliases, import coverage).
+  (def- static-scan-py-diag () -> str
+    (cat
+      "import json as _json0, sys as _sys0\n"
+      "DIAGS, _DIAG_SEEN, _IMPORT_SITES, mod_names, class_lines, class_bad_bases = [], set(), [], {}, {}, []\n"
+      "COV = {'imports': 0, 'in_repo': 0, 'external': 0, 'unresolved': 0}; CCV = {'internal': 0, 'external': 0, 'unresolved': 0}\n"
+      "_CUR_REL = ''\n"
+      "def diag(kind, file, line, construct, reason, override):\n"
+      "    line = int(line or 1); key = (kind, file, line, construct)\n"
+      "    if key in _DIAG_SEEN: return\n"
+      "    _DIAG_SEEN.add(key)\n"
+      "    DIAGS.append({'kind': kind, 'file': file, 'line': line, 'construct': construct, 'reason': reason, 'override': override})\n"
+      "def _clean_spec(spec): return str(spec).replace(chr(34), '').replace(chr(92), '/')\n"
+      "def _alias_hint(spec):\n"
+      "    s = _clean_spec(spec)\n"
+      "    return 'add (alias \"' + s + '\" external) under (scan (aliases ...)) in alien-migrate.sexp if it leaves the repo, or (alias \"' + s + '\" \"<dotted.module>\") to name the in-repo target'\n"
+      "def _load_cfg():\n"
+      "    try: return _json0.load(open(_sys0.argv[3], encoding='utf-8')) if len(_sys0.argv) > 3 else {}\n"
+      "    except Exception: return {}\n"
+      "_CFG = _load_cfg(); _OVERRIDES = _CFG.get('aliases', [])\n"
+      "_EXCLUDES = list(_CFG.get('excludes', [])) + [x for x in (_sys0.argv[4].split(',') if len(_sys0.argv) > 4 else []) if x]\n"
+      "def _excluded(rel):\n"
+      "    import fnmatch as _fm\n"
+      "    _parts = rel.split('/')\n"
+      "    return any(_fm.fnmatchcase('/'.join(_parts[:i + 1]), _p) or _fm.fnmatchcase(rel, _p) for _p in _EXCLUDES for i in range(len(_parts)))\n"
+      "def match_override(spec):\n"
+      "    if not spec or spec.startswith(('.', '/')): return None\n"
+      "    best, best_key = None, None\n"
+      "    for idx, _e in enumerate(_OVERRIDES):\n"
+      "        pat, tgt = _e[0], _e[1]\n"
+      "        if '*' not in pat:\n"
+      "            if pat == spec: return (tgt, pat)\n"
+      "            continue\n"
+      "        pre, post = pat.split('*')\n"
+      "        if spec.startswith(pre) and spec.endswith(post) and len(spec) >= len(pre) + len(post):\n"
+      "            key = (len(pre), -idx)\n"
+      "            if best_key is None or key > best_key:\n"
+      "                best_key = key; cap = spec[len(pre):len(spec) - len(post) if post else len(spec)]\n"
+      "                best = ((tgt.replace('*', cap) if tgt else ''), pat)\n"
+      "    return best\n"
+      "def _ann(a):\n"
+      "    try: return ast.unparse(a) if a is not None else ''\n"
+      "    except Exception: return ''\n"
+"def _typed_params(args):\n"
+      "    _o = set()\n"
+      "    for _a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):\n"
+      "        _t = _a.annotation\n"
+      "        if isinstance(_t, ast.Name) and _t.id in ('str', 'bytes', 'bytearray', 'list', 'dict', 'set', 'tuple', 'int', 'float'): _o.add(_a.arg)\n"
+      "        elif isinstance(_t, ast.Subscript) and isinstance(_t.value, ast.Name) and _t.value.id in ('list', 'dict', 'set', 'tuple'): _o.add(_a.arg)\n"
+      "    return _o\n"
+"def classify_py_imports():\n"
+      "    seen = set()\n"
+      "    for _site in _IMPORT_SITES:\n"
+      "        if _site in seen: continue\n"
+      "        seen.add(_site); _f, _l, _disp, _base, _orig, _isrel = _site; COV['imports'] += 1\n"
+      "        _trel = lookup_mod_rel(_f, _base) if _base else None\n"
+      "        _cand = ((_base + '.' + _orig) if _base else _orig) if _orig not in (None, '*') else ''\n"
+      "        _crel = lookup_mod_rel(_f, _cand) if _cand else None\n"
+      "        _status, _reason, _hint = '', '', ''\n"
+      "        if (_orig in (None, '*') and _trel) or _crel: _status = 'in_repo'\n"
+      "        elif _trel and _orig not in (None, '*'):\n"
+      "            _im = file_imports.get(_trel, {'from': {}, 'mod': {}})\n"
+      "            if _orig in by_file.get(_trel, {}) or _orig in classes_in_file.get(_trel, set()) or _orig in mod_names.get(_trel, set()) or _orig in _im['from'] or _orig in _im['mod']: _status = 'in_repo'\n"
+      "            else:\n"
+      "                _h, _u, _e = resolve_symbol_all(_trel, _orig)\n"
+      "                if _h: _status = 'in_repo'\n"
+      "                elif _e and not _u: _status = 'external'\n"
+      "                else:\n"
+      "                    _status = 'unresolved'; _reason = 'the module is in the repo but this name is not defined or imported there (it may be generated, or its file may have been skipped)'\n"
+      "                    _hint = 'none: check the generated or skipped module, since an alias cannot invent a missing name'\n"
+      "        elif is_confirmed_ext_mod(_f, _base or _orig or '', _isrel): _status = 'external'\n"
+      "        else:\n"
+      "            _spec = _base or _cand; _ov = match_override(_spec); _status = 'unresolved'\n"
+      "            if _ov is not None and _ov[0]: _reason = 'the declared alias target \"' + _clean_spec(_ov[0]) + '\" was not found in the repo'\n"
+      "            elif _isrel: _reason = 'this relative module is not in the repo (it may be generated, skipped, or missing)'\n"
+      "            else: _reason = 'the top-level name also appears in the repo, so the scanner cannot confirm this import is external'\n"
+      "            _hint = _alias_hint(_spec)\n"
+      "        COV[_status] += 1\n"
+      "        if _status == 'unresolved': diag('unresolved-import', _f, _l, _disp, _reason, _hint)\n"
+      "def _py_binding_spec(rel, nm):\n"
+      "    _im = file_imports.get(rel, {'from': {}, 'mod': {}})\n"
+      "    return _im['from'][nm][0][0] if nm in _im['from'] and _im['from'][nm] else (_im['mod'][nm][0] if nm in _im['mod'] and _im['mod'][nm] else '')\n"
+      "def note_unresolved_py(rel, c):\n"
+      "    _line = c[-1] if isinstance(c[-1], int) else 1; _k = c[0]\n"
+      "    if _k == 'name' and c[1] in ('eval', 'exec', 'getattr', 'setattr', '__import__'): return\n"
+      "    _none = 'none: no alias can prove this callee; verify it by hand before migrating the function'\n"
+      "    if _k == 'unres': return diag('unresolved-call', rel, _line, c[1] or 'call', 'the scanner cannot name the callee statically, so it refuses the edge', _none)\n"
+      "    if _k == 'lit_m': return diag('unresolved-call', rel, _line, 'literal method .' + c[1] + '()', 'this method is not in the safe-method set the scanner trusts on literals', _none)\n"
+      "    if _k == 'super': return diag('unresolved-call', rel, _line, 'super().' + c[1] + '()', 'no in-repo base class defines this method', _none)\n"
+      "    _head = c[1][0] if isinstance(c[1], tuple) else c[1]\n"
+      "    _name = '.'.join(c[1]) if isinstance(c[1], tuple) else c[1]\n"
+      "    if _k == 'ctor_m': _name = _name + '().' + c[2]\n"
+      "    _spec = _py_binding_spec(rel, _head)\n"
+      "    _what = ('callback ' if _k.startswith('cb') else ('reference to ' if _k.startswith(('arg', 'ref')) else 'call to ')) + _name\n"
+      "    if _spec: diag('unresolved-call', rel, _line, _what, 'the binding comes from \"' + _clean_spec(_spec) + '\", which the scanner could not fully resolve (see the import diagnostic for that module)', _alias_hint(_spec))\n"
+      "    else: diag('unresolved-call', rel, _line, _what, 'the scanner cannot confirm this callee is in the repo or external (unknown receiver, rebound name, or missing member are the usual causes)', _none)\n"))
+
   ;; Returns part 1 of the inline Python static AST walker (setup, multi-branch guarded imports, scope precollection).
   (def- static-scan-py-p1 () -> str
     (cat
@@ -235,6 +332,7 @@
       "def record_import(st, imps, pkg_parts, locals_set=None):\n"
       "    if isinstance(st, ast.Import):\n"
       "        for al in st.names:\n"
+      "            _IMPORT_SITES.append((_CUR_REL, st.lineno, 'import ' + al.name, al.name, None, False))\n"
       "            if al.asname:\n"
       "                _add_imp(imps['mod'], al.asname, al.name)\n"
       "                if locals_set is not None: locals_set.add(al.asname)\n"
@@ -251,6 +349,7 @@
       "            if base: bparts.extend(p for p in base.split('.') if p)\n"
       "            base = '.'.join(bparts)\n"
       "        for al in st.names:\n"
+      "            _IMPORT_SITES.append((_CUR_REL, st.lineno, 'from ' + '.' * (st.level or 0) + (st.module or '') + ' import ' + al.name, base, al.name, bool(st.level)))\n"
       "            if al.name == '*':\n"
       "                if base: imps['star'].append((base, bool(st.level)))\n"
       "            else:\n"
@@ -272,8 +371,8 @@
       "    if isinstance(val, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.JoinedStr, ast.ListComp, ast.DictComp, ast.SetComp)): return ''\n"
       "    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in PY_CTOR_BUILTINS: return val.func.id\n"
       "    return None\n"
-      "def build_scope_frame(stmts, pkg_parts, params):\n"
-      "    locs, nfns, ncls, good, bad = set(params), set(), set(), {}, set(params)\n"
+      "def build_scope_frame(stmts, pkg_parts, params, typed=None):\n"
+      "    locs, nfns, ncls, good, bad = set(params), set(), set(), {k: '' for k in (typed or ())}, set(params) - set(typed or ())\n"
       "    imps = {'from': {}, 'mod': {}, 'star': []}\n"
       "    stk = list(stmts)\n"
       "    while stk:\n"
@@ -314,9 +413,9 @@
   (def- static-scan-py-p1a () -> str
     (cat
       "class BodyScan(ast.NodeVisitor):\n"
-      "    def __init__(self, rec, pkg_parts, root_locs, root_body):\n"
+      "    def __init__(self, rec, pkg_parts, root_locs, root_body, root_typed=None):\n"
       "        self.rec, self.pkg_parts, self.depth, self.in_nested_cls = rec, pkg_parts, 0, False\n"
-      "        self.snap = (build_scope_frame(root_body, pkg_parts, root_locs),)\n"
+      "        self.snap = (build_scope_frame(root_body, pkg_parts, root_locs, root_typed),)\n"
       "    def _visit_args_meta(self, args, decs):\n"
       "        for d in decs: self.visit(d)\n"
       "        for d in args.defaults: self.visit(d)\n"
@@ -328,7 +427,7 @@
       "        if args.vararg: locs.add(args.vararg.arg)\n"
       "        if args.kwarg: locs.add(args.kwarg.arg)\n"
       "        prev = self.snap\n"
-      "        self.snap = (build_scope_frame(body_nodes, self.pkg_parts, locs),) + prev\n"
+      "        self.snap = (build_scope_frame(body_nodes, self.pkg_parts, locs, _typed_params(args)),) + prev\n"
       "        self.depth += 1\n"
       "        for bn in body_nodes: self.visit(bn)\n"
       "        self.depth -= 1; self.snap = prev\n"
@@ -367,32 +466,37 @@
       "                c = self.rec['_calls'][_i]\n"
       "                if c[0] in ('name','arg_name','ref_name','chain','arg_chain','ref_chain','ctor_m','cb_name','cb_chain'): self.rec['_calls'][_i] = ('M:' + cls_nm + ':' + c[0],) + c[1:]\n"
       "    def visit_Name(self, n):\n"
-      "        if isinstance(n.ctx, ast.Load): self.rec['_calls'].append(('ref_name', n.id, self.snap))\n"
+      "        if isinstance(n.ctx, ast.Load): self.rec['_calls'].append(('ref_name', n.id, self.snap, n.lineno))\n"
       "    def visit_Attribute(self, n):\n"
       "        if isinstance(n.ctx, ast.Load):\n"
       "            ch = attr_chain(n)\n"
-      "            if ch and len(ch) >= 2: self.rec['_calls'].append(('ref_chain', tuple(ch), self.snap, self.in_nested_cls))\n"
+      "            if ch and len(ch) >= 2: self.rec['_calls'].append(('ref_chain', tuple(ch), self.snap, self.in_nested_cls, n.lineno))\n"
       "        self.generic_visit(n)\n"
       "    def visit_Call(self, n):\n"
       "        f, snap = n.func, self.snap\n"
       "        if isinstance(f, ast.Name):\n"
-      "            if f.id in ('eval', 'exec', 'getattr', 'setattr', '__import__'): self.rec['has_dynamic'] = True\n"
-      "            self.rec['_calls'].append(('name', f.id, snap))\n"
+      "            if f.id in ('eval', 'exec', 'getattr', 'setattr', '__import__'):\n"
+      "                self.rec['has_dynamic'] = True\n"
+      "                diag('dynamic-construct', self.rec['file'], n.lineno, f.id + '(...)', 'dynamic code or attribute access cannot be resolved statically', 'none: keep a thin host adapter around this boundary')\n"
+      "            self.rec['_calls'].append(('name', f.id, snap, n.lineno))\n"
       "        elif isinstance(f, ast.Attribute):\n"
+      "            if f.attr == 'import_module' and isinstance(f.value, ast.Name) and f.value.id == 'importlib':\n"
+      "                self.rec['has_dynamic'] = True\n"
+      "                diag('dynamic-construct', self.rec['file'], n.lineno, 'importlib.import_module(...)', 'a dynamic import cannot be resolved statically', 'none: keep a thin host adapter around this boundary')\n"
       "            if isinstance(f.value, (ast.Constant, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.JoinedStr)):\n"
-      "                self.rec['_calls'].append(('lit_m', f.attr))\n"
+      "                self.rec['_calls'].append(('lit_m', f.attr, n.lineno))\n"
       "            elif isinstance(f.value, ast.Call) and isinstance(f.value.func, ast.Name) and f.value.func.id == 'super':\n"
-      "                self.rec['_calls'].append(('super', f.attr, snap, self.in_nested_cls))\n"
+      "                self.rec['_calls'].append(('super', f.attr, snap, self.in_nested_cls, n.lineno))\n"
       "            elif isinstance(f.value, ast.Call):\n"
       "                ch0 = [f.value.func.id] if isinstance(f.value.func, ast.Name) else attr_chain(f.value.func)\n"
-      "                if ch0: self.rec['_calls'].append(('ctor_m', tuple(ch0), f.attr, snap))\n"
-      "                else: self.rec['_calls'].append(('unres', '', ()))\n"
+      "                if ch0: self.rec['_calls'].append(('ctor_m', tuple(ch0), f.attr, snap, n.lineno))\n"
+      "                else: self.rec['_calls'].append(('unres', 'method call on a call result', (), n.lineno))\n"
       "            else:\n"
       "                ch = attr_chain(f)\n"
-      "                if ch and len(ch) >= 2: self.rec['_calls'].append(('chain', tuple(ch), snap, self.in_nested_cls))\n"
-      "                else: self.rec['_calls'].append(('unres', '', ()))\n"
+      "                if ch and len(ch) >= 2: self.rec['_calls'].append(('chain', tuple(ch), snap, self.in_nested_cls, n.lineno))\n"
+      "                else: self.rec['_calls'].append(('unres', 'method call on a receiver that is not a name chain', (), n.lineno))\n"
       "        else:\n"
-      "            self.rec['_calls'].append(('unres', '', ()))\n"
+      "            self.rec['_calls'].append(('unres', 'call whose callee is not a name or attribute chain', (), n.lineno))\n"
       "        _cb = set()\n"
       "        if isinstance(f, ast.Name):\n"
       "            if f.id in ('map','filter','iter') and n.args: _cb.add(id(n.args[0]))\n"
@@ -402,17 +506,17 @@
       "            if f.attr in ('map','filter') and n.args: _cb.add(id(n.args[0]))\n"
       "        _cb.update(id(v) for kw in n.keywords if kw.arg is None and isinstance(kw.value, ast.Dict) for kk, v in zip(kw.value.keys, kw.value.values) if isinstance(kk, ast.Constant) and kk.value == 'key')\n"
       "        for _a in list(n.args) + [kw.value for kw in n.keywords] + [v for kw in n.keywords if isinstance(kw.value, ast.Dict) for v in kw.value.values]:\n"
-      "            if id(_a) in _cb and (not isinstance(_a, (ast.Name, ast.Attribute, ast.Lambda)) and not (isinstance(_a, ast.Call) and ((isinstance(_a.func, ast.Name) and _a.func.id not in self.snap[0][0] and not file_imports.get(self.rec['file'], {'star': []})['star'] and (lambda _bs: bool(_bs) and all(b == 'operator' and o in ('itemgetter','attrgetter') for b, o, _r in _bs))(file_imports.get(self.rec['file'], {'from': {}})['from'].get(_a.func.id, ())))))): self.rec['_calls'].append(('unres', '', ()))\n"
+      "            if id(_a) in _cb and (not isinstance(_a, (ast.Name, ast.Attribute, ast.Lambda)) and not (isinstance(_a, ast.Call) and ((isinstance(_a.func, ast.Name) and _a.func.id not in self.snap[0][0] and not file_imports.get(self.rec['file'], {'star': []})['star'] and (lambda _bs: bool(_bs) and all(b == 'operator' and o in ('itemgetter','attrgetter') for b, o, _r in _bs))(file_imports.get(self.rec['file'], {'from': {}})['from'].get(_a.func.id, ())))))): self.rec['_calls'].append(('unres', 'callback expression that is not a plain name or chain', (), n.lineno))\n"
       "        for _a in [v for kw in n.keywords if isinstance(kw.value, ast.Dict) for v in kw.value.values if id(v) in _cb]:\n"
-      "            self.rec['_calls'].append(('cb_name', _a.id, snap) if isinstance(_a, ast.Name) else ('unres', '', ()))\n"
+      "            self.rec['_calls'].append(('cb_name', _a.id, snap, n.lineno) if isinstance(_a, ast.Name) else ('unres', 'callback expression in unpacked keywords', (), n.lineno))\n"
       "        _sortc = (isinstance(f, ast.Name) and (f.id in ('sorted','min','max') or any(o in ('sorted','min','max') for _b, o, _r in list(file_imports.get(self.rec['file'], {'from': {}})['from'].get(f.id, ())) + [x for _fr in snap for x in _fr[3].get(f.id, ())]))) or (isinstance(f, ast.Name) and (bool(file_imports.get(self.rec['file'], {'from': {}})['from'].get(f.id, ())) or any(_fr[3].get(f.id) for _fr in snap))) or (isinstance(f, ast.Attribute) and (f.attr in ('sorted','min','max','sort') or (isinstance(f.value, ast.Name) and f.value.id in file_imports.get(self.rec['file'], {'mod': {}})['mod'])))\n"
-      "        if not (isinstance(f, ast.Name) and f.id in ('dict','set','list','tuple','str','print') and f.id not in file_imports.get(self.rec['file'], {'from': {}})['from'] and not file_imports.get(self.rec['file'], {'star': []})['star'] and not any(_fr[3].get(f.id) or f.id in _fr[0] for _fr in snap)) and any(kw.arg is None and (not isinstance(kw.value, ast.Dict) or any(kk is None or not isinstance(kk, ast.Constant) for kk in kw.value.keys)) for kw in n.keywords): self.rec['_calls'].append(('unres', '', ()))\n"
+      "        if not (isinstance(f, ast.Name) and f.id in ('dict','set','list','tuple','str','print') and f.id not in file_imports.get(self.rec['file'], {'from': {}})['from'] and not file_imports.get(self.rec['file'], {'star': []})['star'] and not any(_fr[3].get(f.id) or f.id in _fr[0] for _fr in snap)) and any(kw.arg is None and (not isinstance(kw.value, ast.Dict) or any(kk is None or not isinstance(kk, ast.Constant) for kk in kw.value.keys)) for kw in n.keywords): self.rec['_calls'].append(('unres', 'call with unpacked keywords the scanner cannot read', (), n.lineno))\n"
       "        for arg in ([] if isinstance(f, ast.Name) and f.id in ('isinstance', 'issubclass') else list(n.args) + [kw.value for kw in n.keywords]):\n"
       "            _k = 'cb' if id(arg) in _cb else 'arg'\n"
-      "            if isinstance(arg, ast.Name): self.rec['_calls'].append((_k + '_name', arg.id, snap))\n"
+      "            if isinstance(arg, ast.Name): self.rec['_calls'].append((_k + '_name', arg.id, snap, arg.lineno))\n"
       "            elif isinstance(arg, ast.Attribute):\n"
       "                ach = attr_chain(arg)\n"
-      "                if ach and len(ach) >= 2: self.rec['_calls'].append((_k + '_chain', tuple(ach), snap, self.in_nested_cls))\n"
+      "                if ach and len(ach) >= 2: self.rec['_calls'].append((_k + '_chain', tuple(ach), snap, self.in_nested_cls, arg.lineno))\n"
       "        self.generic_visit(n)\n"))
 
   ;; Returns part 1b of the inline Python static AST walker (safe file read, repo name index, package discovery, class/fn registration).
@@ -439,11 +543,14 @@
       "    elif os.path.isdir(os.path.join(repo, ent)): repo_names.add(ent)\n"
       "for root, dirs, files in os.walk(repo):\n"
       "    repo_names.update(dirs)\n"
-      "    dirs[:] = sorted(d for d in dirs if d not in SKIP and not os.path.islink(os.path.join(root, d)))\n"
+      "    for _d in sorted(dirs):\n"
+      "        if _d not in SKIP and os.path.islink(os.path.join(root, _d)) and not _excluded(os.path.relpath(os.path.join(root, _d), repo).replace(os.sep, '/')): skipped_files += 1; diag('skipped-file', os.path.relpath(os.path.join(root, _d), repo).replace(os.sep, '/'), 1, 'symlinked directory', 'the scanner does not follow symlinks, so nothing under this path is in the graph', 'none: scan the real directory, or replace the link with the files')\n"
+      "    dirs[:] = sorted(d for d in dirs if d not in SKIP and not os.path.islink(os.path.join(root, d)) and not _excluded(os.path.relpath(os.path.join(root, d), repo).replace(os.sep, '/')))\n"
       "    for fn in sorted(files):\n"
       "        if not fn.endswith('.py'): continue\n"
+      "        if _excluded(os.path.relpath(os.path.join(root, fn), repo).replace(os.sep, '/')): continue\n"
       "        fp = os.path.join(root, fn)\n"
-      "        if os.path.islink(fp): continue\n"
+      "        if os.path.islink(fp): skipped_files += 1; diag('skipped-file', os.path.relpath(fp, repo).replace(os.sep, '/'), 1, 'symlinked Python file', 'the scanner does not follow symlinks, so this file is not in the graph', 'none: scan the real file, or replace the link with the file'); continue\n"
       "        real = os.path.realpath(fp)\n"
       "        if not (real == repo or real.startswith(repo + os.sep)): continue\n"
       "        rel = os.path.relpath(real, repo).replace(os.sep, '/')\n"
@@ -464,12 +571,16 @@
       "            return mod_key('/'.join(parts[idx:]))\n"
       "    return ''\n"
       "for real, rel in py_rels:\n"
+      "    _CUR_REL = rel\n"
       "    try:\n"
       "        src_txt = read_py_safe(real)\n"
-      "        if src_txt is None: skipped_files += 1; continue\n"
+      "        if src_txt is None:\n"
+      "            skipped_files += 1; diag('skipped-file', rel, 1, 'Python file', 'the file is not a regular file or is over 4 MiB, so the scanner did not read it', 'none: split the file or scan it on its own'); continue\n"
       "        tree = ast.parse(src_txt, filename=real)\n"
-      "    except (SyntaxError, UnicodeDecodeError, LookupError, RecursionError, OSError, ValueError):\n"
-      "        skipped_files += 1; continue\n"
+      "    except SyntaxError as _e:\n"
+      "        skipped_files += 1; diag('skipped-file', rel, _e.lineno or 1, 'Python file', 'syntax error: ' + (_e.msg or 'unparseable'), 'none: fix the syntax error, since imports of this module cannot resolve until then'); continue\n"
+      "    except (UnicodeDecodeError, LookupError, RecursionError, OSError, ValueError) as _e:\n"
+      "        skipped_files += 1; diag('skipped-file', rel, 1, 'Python file', 'the scanner could not read this file (' + type(_e).__name__ + ')', 'none: check the encoding and permissions'); continue\n"
       "    files_scanned += 1\n"
       "    mk = mod_key(rel)\n"
       "    is_pkg = (os.path.basename(rel) == '__init__.py')\n"
@@ -491,7 +602,7 @@
       "            _good.update(x.id for x in _st.targets if isinstance(x, ast.Name)); _stk.append(_st.value); continue\n"
       "        if isinstance(_st, ast.Name) and isinstance(_st.ctx, (ast.Store, ast.Del)): _ma.add(_st.id)\n"
       "        _stk.extend(ast.iter_child_nodes(_st))\n"
-      "    mod_assigns[rel] = _ma\n"
+      "    mod_assigns[rel] = _ma; mod_names[rel] = _ma | _good\n"
       "    def reg_fn(node, qname, is_async, cls_nm=''):\n"
       "        fid = rel + ':' + qname\n"
       "        loc = (getattr(node, 'end_lineno', node.lineno) or node.lineno) - node.lineno + 1\n"
@@ -500,12 +611,16 @@
       "        if node.args.vararg: locs.add(node.args.vararg.arg)\n"
       "        if node.args.kwarg: locs.add(node.args.kwarg.arg)\n"
       "        typed = sum(1 for a in all_args if a.annotation is not None)\n"
+      "        _ps = [{'name': a.arg, 'annotation': _ann(a.annotation), 'kind': 'positional'} for a in list(node.args.posonlyargs) + list(node.args.args)]\n"
+      "        if node.args.vararg: _ps.append({'name': node.args.vararg.arg, 'annotation': _ann(node.args.vararg.annotation), 'kind': 'vararg'})\n"
+      "        _ps += [{'name': a.arg, 'annotation': _ann(a.annotation), 'kind': 'kwonly'} for a in node.args.kwonlyargs]\n"
+      "        if node.args.kwarg: _ps.append({'name': node.args.kwarg.arg, 'annotation': _ann(node.args.kwarg.annotation), 'kind': 'kwarg'})\n"
       "        rec = {'id': fid, 'name': qname, 'file': rel, 'line': node.lineno, 'loc': loc,\n"
-      "               'nparams': len(all_args), 'typed_params': typed, 'has_loop': False,\n"
+      "               'nparams': len(all_args), 'typed_params': typed, 'params': _ps, 'return_annotation': _ann(node.returns), 'has_loop': False,\n"
       "               'has_yield': False, 'is_async': is_async, 'has_dynamic': False,\n"
       "               'self_recursive': False, 'unresolved_calls': False, '_calls': []}\n"
       "        try:\n"
-      "            bs = BodyScan(rec, pkg_parts, locs, node.body)\n"
+      "            bs = BodyScan(rec, pkg_parts, locs, node.body, _typed_params(node.args))\n"
       "            bs.visit_root_meta(node.args, node.decorator_list, cls_nm)\n"
       "            for st in node.body: bs.visit(st)\n"
       "        except RecursionError: rec['has_dynamic'] = True\n"
@@ -514,14 +629,14 @@
       "        if isinstance(st, ast.FunctionDef): reg_fn(st, st.name, False)\n"
       "        elif isinstance(st, ast.AsyncFunctionDef): reg_fn(st, st.name, True)\n"
       "        elif isinstance(st, ast.ClassDef):\n"
-      "            classes_in_file[rel].add(st.name)\n"
+      "            classes_in_file[rel].add(st.name); class_lines[(rel, st.name)] = st.lineno\n"
       "            bs = []\n"
       "            for b in st.bases:\n"
       "                if isinstance(b, ast.Name): bs.append((b.id,))\n"
       "                else:\n"
       "                    ch = attr_chain(b)\n"
       "                    if ch: bs.append(tuple(ch))\n"
-      "                    else: class_unres_base.add((rel, st.name))\n"
+      "                    else: class_unres_base.add((rel, st.name)); class_bad_bases.append((rel, st.lineno, st.name))\n"
       "            class_bases[(rel, st.name)] = bs\n"
       "            _hist, _pos = {}, 0\n"
       "            def _note(_nm, _v):\n"
@@ -557,6 +672,8 @@
       "    'as_integer_ratio','is_integer','conjugate','read','write','close','seek','tell','flush','readline','readlines'}\n"
       "def lookup_mod_rel(rel, mname):\n"
       "    if not mname: return None\n"
+      "    _ov = match_override(mname)\n"
+      "    if _ov is not None: return mod_to_rel.get(_ov[0]) if _ov[0] else None\n"
       "    r = mod_to_rel.get(mname)\n"
       "    if r: return r\n"
       "    d = os.path.dirname(rel)\n"
@@ -566,6 +683,8 @@
       "        if cand + '/__init__.py' in by_file: return cand + '/__init__.py'\n"
       "    return None\n"
       "def is_confirmed_ext_mod(rel, mname, is_rel):\n"
+      "    _ov = match_override(mname) if mname else None\n"
+      "    if _ov is not None: return not _ov[0]\n"
       "    if is_rel or not mname: return False\n"
       "    top = mname.split('.')[0]\n"
       "    if top in repo_names or top in dir_py_stems.get(os.path.dirname(rel), ()): return False\n"
@@ -712,6 +831,8 @@
   ;; Returns part 2a of the inline Python static call-graph resolver (O(N) memoized single-base + C3 MRO).
   (def- static-scan-py-p2a () -> str
     (cat
+      "classify_py_imports()\n"
+      "for _f, _l, _cn in class_bad_bases: diag('unresolved-class-base', _f, _l, 'base of class ' + _cn, 'this base is not a plain name or attribute chain, so the scanner refuses it', 'none: name the base class directly if its methods need scan coverage')\n"
       "resolved_bases = {}\n"
       "for ck, bspecs in class_bases.items():\n"
       "    rel = ck[0]; imps = file_imports.get(rel, {'from': {}, 'mod': {}, 'star': []}); bks = []\n"
@@ -720,7 +841,9 @@
       "        hits, has_u, has_e = resolve_mod_chain_all(rel, bs, imps['mod'], imps['from'])\n"
       "        cls_hs = [h[1] for h in hits if h[0] == 'cls']\n"
       "        if cls_hs: bks.extend(cls_hs)\n"
-      "        if has_u or (not cls_hs and not has_e): class_unres_base.add(ck)\n"
+      "        if has_u or (not cls_hs and not has_e):\n"
+      "            class_unres_base.add(ck); _bspec = _py_binding_spec(rel, bs[0])\n"
+      "            diag('unresolved-class-base', rel, class_lines.get(ck, 1), 'base ' + '.'.join(bs) + ' of class ' + ck[1], 'this base does not resolve to an in-repo class or a confirmed external, so inherited methods cannot be confirmed', _alias_hint(_bspec) if _bspec else 'none: no alias can prove this base; verify inherited methods by hand')\n"
       "    resolved_bases[ck] = bks\n"
       "mro_cache, method_cache = {}, {}\n"
       "def get_c3_mro(start_key):\n"
@@ -928,8 +1051,9 @@
       "        for t in tgts:\n"
       "            if t == fid: rec['self_recursive'] = True\n"
       "            else: adj[fid].add(t); rev[t].add(fid)\n"
+      "        if not c[0].startswith(('arg', 'ref')): CCV['internal' if tgts else ('external' if safe_ext else 'unresolved')] += 1\n"
       "        if not safe_ext:\n"
-      "            rec['unresolved_calls'] = True\n"
+      "            rec['unresolved_calls'] = True; note_unresolved_py(rel, c)\n"
       "            if not is_arg: ext_cnt += 1\n"
       "        elif not tgts and not is_arg:\n"
       "            ext_cnt += 1\n"
@@ -963,19 +1087,21 @@
       "                    w = stack.pop(); on_st.remove(w); scc_of[w] = cid; comp.append(w)\n"
       "                    if w == u: break\n"
       "                sccs.append(sorted(comp))\n"
-      "scc_wave, cycle_count = {}, 0\n"
+      "scc_wave, scc_call_wave, cycle_count = {}, {}, 0\n"
       "for cid, comp in enumerate(sccs):\n"
       "    if len(comp) > 1 or any(nodes[u]['self_recursive'] for u in comp): cycle_count += 1\n"
-      "    mw = 1 if any(nodes[u]['unresolved_calls'] for u in comp) else 0\n"
+      "    mw, cw = (1 if any(nodes[u]['unresolved_calls'] for u in comp) else 0), 0\n"
       "    for u in comp:\n"
       "        for v in adj[u]:\n"
       "            cv = scc_of[v]\n"
-      "            if cv != cid: mw = max(mw, scc_wave.get(cv, 0) + 1)\n"
-      "    scc_wave[cid] = mw\n"
+      "            if cv != cid: mw = max(mw, scc_wave.get(cv, 0) + 1); cw = max(cw, scc_call_wave.get(cv, 0) + 1)\n"
+      "    scc_wave[cid], scc_call_wave[cid] = mw, cw\n"
       "rows, row_by_id, wave_map = [], {}, {}\n"
       "for fid, rec in nodes.items():\n"
       "    cid = scc_of[fid]; comp = sccs[cid]; in_cyc = len(comp) > 1; srec = rec['self_recursive']; wv = scc_wave[cid]\n"
       "    callees, callers = sorted(adj[fid]), sorted(rev[fid])\n"
+      "    _cw, _su = scc_call_wave[cid], any(nodes[u]['unresolved_calls'] for u in comp)\n"
+      "    _wr = 'leaf' if wv == 0 else ('unresolved-calls' if _cw == 0 else ('callees-and-unresolved-calls' if _su else 'callees'))\n"
       "    if rec['is_async'] or rec['has_yield'] or rec['has_dynamic']: grade = 'D'\n"
       "    elif in_cyc or srec: grade = 'C'\n"
       "    elif wv == 0 and (rec['has_loop'] or rec['loc'] >= 12 or (rec['nparams'] > 0 and rec['typed_params'] == rec['nparams'])): grade = 'A'\n"
@@ -987,10 +1113,10 @@
       "                             else ('wave 0 leaf: migrate first (zero internal callees)' if wv == 0\n"
       "                                   else 'wave ' + str(wv) + ' caller: migrate after lower-wave callees land')))))\n"
       "    row = {'id': fid, 'name': rec['name'], 'file': rec['file'], 'line': rec['line'], 'loc': rec['loc'],\n"
-      "           'nparams': rec['nparams'], 'typed_params': rec['typed_params'], 'has_loop': rec['has_loop'],\n"
+      "           'nparams': rec['nparams'], 'typed_params': rec['typed_params'], 'params': rec['params'], 'return_annotation': rec['return_annotation'], 'has_loop': rec['has_loop'],\n"
       "           'is_async': rec['is_async'], 'has_yield': rec['has_yield'], 'has_dynamic': rec['has_dynamic'],\n"
       "           'self_recursive': srec, 'unresolved_calls': rec['unresolved_calls'], 'scc_size': len(comp), 'scc_members': comp,\n"
-      "           'wave': wv, 'in_cycle': in_cyc, 'grade': grade, 'callees': callees, 'callers': callers,\n"
+      "           'wave': wv, 'call_wave': _cw, 'wave_reason': _wr, 'in_cycle': in_cyc, 'grade': grade, 'callees': callees, 'callers': callers,\n"
       "           'callee_count': len(callees), 'caller_count': len(callers), 'external_calls': rec['external_calls'], 'advice': adv}\n"
       "    rows.append(row); row_by_id[fid] = row; wave_map.setdefault(wv, []).append(row)\n"
       "grade_ord = {'A': 0, 'B': 1, 'C': 2, 'D': 3}\n"
@@ -1001,16 +1127,101 @@
       "    mrows = sorted([row_by_id[u] for u in comp], key=rkey)\n"
       "    if any(r['grade'] == 'D' for r in mrows): continue\n"
       "    p = mrows[0]; is_leaf = (scc_wave[cid] == 0 and len(comp) == 1 and not p['self_recursive'] and not p['unresolved_calls'])\n"
-      "    units.append({'wave': scc_wave[cid], 'scc_size': len(comp), 'is_leaf': is_leaf, 'members': comp,\n"
+      "    units.append({'wave': scc_wave[cid], 'call_wave': scc_call_wave[cid], 'wave_reason': p['wave_reason'], 'scc_size': len(comp), 'is_leaf': is_leaf, 'members': comp,\n"
       "                  'primary_id': p['id'], 'primary_name': p['name'], 'primary_file': p['file'], 'grade': p['grade']})\n"
       "units.sort(key=lambda u: (u['wave'], 0 if u['is_leaf'] else 1, grade_ord.get(u['grade'], 9), u['primary_id']))\n"
-      "waves_out = [{'wave': wv, 'count': len(wave_map[wv]), 'functions': [r['id'] for r in sorted(wave_map[wv], key=rkey)[:12]]} for wv in sorted(wave_map)]\n"
+      "waves_out = [{'wave': wv, 'count': len(wave_map[wv]), 'functions': [r['id'] for r in sorted(wave_map[wv], key=rkey)]} for wv in sorted(wave_map)]\n"
       "leaf_cnt = sum(1 for r in rows if r['grade'] != 'D' and r['wave'] == 0 and not r['in_cycle'] and not r['self_recursive'] and not r['unresolved_calls'])\n"
       "with open(out_json, 'w', encoding='utf-8') as fh:\n"
       "    json.dump({'mode': 'static-leaf-first', 'target': 'python', 'repo': repo, 'files_scanned': files_scanned,\n"
       "               'skipped_files': skipped_files, 'total_functions': len(rows), 'leaf_count': leaf_cnt,\n"
       "               'wave_count': len(waves_out), 'cycle_count': cycle_count, 'waves': waves_out,\n"
-      "               'actionable_units': units[:25], 'candidates': rows[:25], 'coalesce_seams': []}, fh)\n"))
+      "               'diagnostics': sorted(DIAGS, key=lambda d: (d['file'], d['line'], d['kind'], d['construct'])),\n"
+      "               'resolver_coverage': dict(COV, resolved_percent=(round(100.0 * (COV['in_repo'] + COV['external']) / COV['imports'], 1) if COV['imports'] else 100.0)),\n"
+      "               'internal_edges': sum(len(r['callees']) for r in rows), 'unresolved_call_nodes': sum(1 for r in rows if r['unresolved_calls']),\n"
+      "               'call_coverage': dict(CCV, call_sites=sum(CCV.values()), resolved_percent=(round(100.0 * (CCV['internal'] + CCV['external']) / sum(CCV.values()), 1) if sum(CCV.values()) else 100.0)),\n"
+      "               'nodes': rows, 'actionable_units': units, 'candidates': rows[:25], 'coalesce_seams': []}, fh)\n"))
+
+  ;; Returns the JS/TS static-scan diagnostics prologue (diagnostic sink, explicit aliases, import coverage).
+  (def- static-scan-node-diag () -> str
+    (cat
+      "const DIAGS = [], _diagSeen = new Set(), COV = { imports: 0, in_repo: 0, external: 0, unresolved: 0 }, CCV = { internal: 0, external: 0, unresolved: 0 };\n"
+      "const aliasExact = new Map(), aliasPfx = new Map(), _baseUrlSrc = [], _bindingSpecs = new Map(), _classLines = new Map(); let hasBaseUrl = false;\n"
+      "function diag(kind, file, line, construct, reason, override) {\n"
+      "  line = line || 1; const k = [kind, file, line, construct].join('\\x00');\n"
+      "  if (!_diagSeen.has(k)) { _diagSeen.add(k); DIAGS.push({ kind, file, line, construct, reason, override }); }\n"
+      "}\n"
+      "const _cleanSpec = s => String(s).replace(/\"/g, '').replace(/\\\\/g, '/');\n"
+      "const _aliasHint = spec => { const s = _cleanSpec(spec); return 'add (alias \"' + s + '\" external) under (scan (aliases ...)) in alien-migrate.sexp if it leaves the repo, or (alias \"' + s + '\" \"<repo-relative/path>\") to name the in-repo target'; };\n"
+      "const _CFG = (() => { try { return process.argv[4] ? JSON.parse(require('fs').readFileSync(process.argv[4], 'utf8')) : {}; } catch { return {}; } })(), _OVERRIDES = _CFG.aliases || [];\n"
+      "const _EXCLUDES = [...(_CFG.excludes || []), ...(process.argv[5] ? process.argv[5].split(',').filter(Boolean) : [])].map(p => new RegExp('^' + p.split('').map(c => c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.+^${}()|[\\]\\\\]/g, '\\\\$&')).join('') + '$'));\n"
+      "function _excluded(rel) { const ps = rel.split('/'); return _EXCLUDES.some(r => r.test(rel) || ps.some((_, i) => r.test(ps.slice(0, i + 1).join('/')))); }\n"
+      "function matchOverride(spec) {\n"
+      "  if (!spec || spec.startsWith('.') || spec.startsWith('/')) return null;\n"
+      "  let best = null, bestPre = -1;\n"
+      "  for (const [pat, tgt] of _OVERRIDES) {\n"
+      "    if (!pat.includes('*')) { if (pat === spec) return { target: tgt, pattern: pat }; continue; }\n"
+      "    const i = pat.indexOf('*'), pre = pat.slice(0, i), post = pat.slice(i + 1);\n"
+      "    if (spec.startsWith(pre) && spec.endsWith(post) && spec.length >= pre.length + post.length && pre.length > bestPre) {\n"
+      "      bestPre = pre.length; const cap = spec.slice(pre.length, post ? spec.length - post.length : spec.length);\n"
+      "      best = { target: tgt ? tgt.replace('*', cap) : '', pattern: pat };\n"
+      "    }\n"
+      "  }\n"
+      "  return best;\n"
+      "}\n"
+      "function resolveRepoPath(base) {\n"
+      "  if (fileSet.has(base)) return base;\n"
+      "  for (const ext of ['.ts','.tsx','.js','.jsx','.mjs','.cjs','.mts','.cts']) if (fileSet.has(base + ext)) return base + ext;\n"
+      "  for (const ext of ['.ts','.tsx','.js','.jsx','.mjs','.cjs']) if (fileSet.has(base + '/index' + ext)) return base + '/index' + ext;\n"
+      "  return null;\n"
+      "}\n"
+      "function overrideTarget(spec) {\n"
+      "  const ov = matchOverride(spec); if (!ov || !ov.target) return null;\n"
+      "  let t = ov.target.replace(/^\\.\\//, ''); if (t.startsWith('/')) return null;\n"
+      "  t = path.posix.normalize(t); return (t === '..' || t.startsWith('../')) ? null : resolveRepoPath(t);\n"
+      "}\n"
+      "function addAliasKey(k, file, line) {\n"
+      "  if (!k) return;\n"
+      "  if (k.includes('*')) { const p = k.slice(0, k.indexOf('*')); if (!aliasPfx.has(p)) aliasPfx.set(p, [file, line || 1]); }\n"
+      "  else for (const e of [k, k.endsWith('$') ? k.slice(0, -1) : k]) if (e && !aliasExact.has(e)) aliasExact.set(e, [file, line || 1]);\n"
+      "}\n"
+      "function noteOpaque(file, line, construct, reason) {\n"
+      "  if (!aliasPfx.has('')) aliasPfx.set('', [file, line || 1]);\n"
+      "  diag('alias-map-unreadable', file, line, construct, reason || 'this alias value falls outside the documented grammar, so the scanner cannot tell which bare specifiers it remaps and trusts none of them', 'declare the aliases this config would have provided under (scan (aliases ...)) in alien-migrate.sexp, for example (alias \"@/*\" \"src/*\") or (alias \"react\" external)');\n"
+      "}\n"
+      "function lineIndexer(tx) { const st = [0]; for (let i = 0; i < tx.length; i++) if (tx[i] === '\\n') st.push(i + 1); return idx => { let lo = 0, hi = st.length; while (lo + 1 < hi) { const m = (lo + hi) >> 1; if (st[m] <= idx) lo = m; else hi = m; } return lo + 1; }; }\n"
+      "const _pkgRoot = spec => { const p = spec.split('/'); return spec.startsWith('@') && p.length >= 2 ? p[0] + '/' + p[1] : p[0]; };\n"
+      "function aliasRiskInfo(spec, pkgRoot) {\n"
+      "  const parts = spec.split('/');\n"
+      "  for (let i = 1; i <= parts.length; i++) { const p = parts.slice(0, i).join('/'); if (aliasExact.has(p)) { const s = aliasExact.get(p); return '\"' + _cleanSpec(p) + '\" matches a key in ' + s[0] + ':' + s[1] + ', and the scanner reads alias keys but never targets'; } }\n"
+      "  for (let i = 1; i <= spec.length; i++) { const p = spec.slice(0, i); if (aliasPfx.has(p)) { const s = aliasPfx.get(p); return '\"' + _cleanSpec(p) + '*\" in ' + s[0] + ':' + s[1] + ' may remap this specifier, and the scanner reads alias keys but never targets'; } }\n"
+      "  if (aliasPfx.has('')) { const s = aliasPfx.get(''); return 'a config at ' + s[0] + ':' + s[1] + ' could not be read or maps every bare specifier, so no bare specifier except node: built-ins can be trusted'; }\n"
+      "  if (hasBaseUrl && (repoJsNames.has(pkgRoot) || repoJsNames.has(parts[parts.length - 1]))) return 'baseUrl or rootDirs' + (_baseUrlSrc.length ? ' in ' + _baseUrlSrc[0][0] + ':' + _baseUrlSrc[0][1] : '') + ' may resolve this name inside the repo';\n"
+      "  return '';\n"
+      "}\n"
+      "function noteSpecifier(file, line, spec, how) {\n"
+      "  COV.imports++;\n"
+      "  if (resolveRel(file, spec)) { COV.in_repo++; return; }\n"
+      "  if (isConfirmedExt(spec)) { COV.external++; return; }\n"
+      "  COV.unresolved++; const ov = matchOverride(spec); let reason, hint = _aliasHint(spec);\n"
+      "  if (ov && ov.target) reason = 'the declared alias target \"' + _cleanSpec(ov.target) + '\" was not found in the repo';\n"
+      "  else if (/\\.(css|scss|sass|less|json|svg|png|jpe?g|gif|webp|woff2?|ttf|eot|md|txt|wasm)$/i.test(spec)) { reason = 'this is a non-JS asset or data import, which the scanner does not model'; if (spec.startsWith('.')) hint = 'none: relative assets stay outside the call graph'; }\n"
+      "  else if (spec.startsWith('.')) { reason = 'no in-repo file matches this relative specifier, and the scanner does not rewrite a .js specifier onto a .ts source'; hint = 'none: relative specifiers cannot take aliases, so check the path or the generated file'; }\n"
+      "  else if (spec.startsWith('/')) { reason = 'absolute specifiers are not resolved against the repo'; hint = 'none: use a relative import, or a bare name with a declared alias'; }\n"
+      "  else { const risk = aliasRiskInfo(spec, _pkgRoot(spec)); reason = risk || (wsPkgs.has(_pkgRoot(spec)) ? 'this is a workspace or linked package, and package exports maps are not read' : 'this bare package is not a built-in and is not declared as a dependency in any package.json'); }\n"
+      "  diag('unresolved-import', file, line, how + ' \"' + _cleanSpec(spec) + '\"', reason, hint);\n"
+      "}\n"
+      "function noteUnresolvedJs(rec, cs, line) {\n"
+      "  const none = 'none: no alias can prove this callee; verify it by hand before migrating the function';\n"
+      "  const i = cs.indexOf(':'), pre = cs.slice(0, i), name = cs.slice(i + 1);\n"
+      "  if ((pre === 'N' && name === 'eval') || (pre === 'NEW' && name === 'Function')) return;\n"
+      "  if (pre === 'LIT') return diag('unresolved-call', rec.file, line, 'literal method .' + name + '()', 'this method is not in the safe-method set the scanner trusts on literals', none);\n"
+      "  if (pre === 'REQ') return diag('unresolved-call', rec.file, line, 'call of a required module', 'the required file has no default export the scanner can name', none);\n"
+      "  const what = (pre === 'CB' || pre === 'CBA' ? 'callback ' : pre === 'ARG' || pre === 'ARGA' ? 'reference to ' : pre === 'NEW' ? 'new ' : pre === 'JSX' ? 'component ' : 'call to ') + name;\n"
+      "  const spec = _bindingSpecs.get(rec.file + '\\x00' + name.split('.')[0]);\n"
+      "  if (spec) diag('unresolved-call', rec.file, line, what, 'the binding comes from \"' + _cleanSpec(spec) + '\", which the scanner could not fully resolve (see the import diagnostic for that specifier)', spec.startsWith('.') ? none : _aliasHint(spec));\n"
+      "  else diag('unresolved-call', rec.file, line, what, 'the scanner cannot confirm this callee is in the repo or external (unknown receiver, rebound name, or missing member are the usual causes)', none);\n"
+      "}\n"))
 
   ;; Returns part 1 of the linear-time JS/TS/JSX static tokenizer (zero npm deps, zero code exec).
   (def- static-scan-node-p1 () -> str
@@ -1163,7 +1374,8 @@
       "const files = [], wsPkgs = new Set(), depPkgs = new Set(), aliasRisk = []; let skippedFiles = 0;\n"
       "const NODE_BUILTINS = new Set(require('module').builtinModules);\n"
       "function addImp(map, k, v) { if (!map.has(k)) map.set(k, []); const a = map.get(k); if (!a.some(x => JSON.stringify(x) === JSON.stringify(v))) a.push(v); }\n"
-      "function readJsonLoose(fp) { try { return JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { return null; } }\n"
+            "function readJsonLoose(fp) { try { return JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { return null; } }\n"
+      "const _relFp = fp => path.relative(repo, fp).split(path.sep).join('/');\n"
       "const CFG_EXT = /\\.(jsonc?|json5|toml|[cm]?[jt]sx?)$/i;\n"
       "function isCfg(nm, fp) {\n"
       "  if (/^\\.(babelrc|swcrc)/i.test(nm) || /^bunfig/i.test(nm)) return true;\n"
@@ -1174,17 +1386,18 @@
       "}\n"
       "function walk(dir) {\n"
       "  for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name))) {\n"
-      "    if (ent.isSymbolicLink() || SKIP.has(ent.name)) continue;\n"
+      "    if (SKIP.has(ent.name) || _excluded(_relFp(path.join(dir, ent.name)))) continue; if (ent.isSymbolicLink()) { let _dir = false; try { _dir = fs.statSync(path.join(dir, ent.name)).isDirectory(); } catch {} if (_dir || EXTS.has(path.extname(ent.name)) || ent.name === 'package.json' || CFG_EXT.test(ent.name)) { skippedFiles++; diag('skipped-file', _relFp(path.join(dir, ent.name)), 1, 'symlink', 'the scanner does not follow symlinks, so nothing under this path is in the graph', 'none: scan the real path, or replace the link with the files'); } continue; }\n"
       "    const fp = path.join(dir, ent.name);\n"
       "    if (ent.isDirectory()) walk(fp);\n"
       "    else if (ent.isFile() && ent.name === 'package.json') {\n"
       "      const pj = readJsonLoose(fp);\n"
+      "      if (!pj) noteOpaque(_relFp(fp), 1, 'package.json', 'this package.json is not valid JSON, so its dependencies and alias sections cannot be read');\n"
       "      if (pj && typeof pj.name === 'string' && pj.name) wsPkgs.add(pj.name);\n"
       "      if (pj) for (const k of ['dependencies','devDependencies','peerDependencies','optionalDependencies']) if (pj[k] && typeof pj[k] === 'object') for (const [d, v] of Object.entries(pj[k])) if (typeof v !== 'string' || !/^(file:|link:|portal:|workspace:|\\.\\.?\\/)/.test(v)) depPkgs.add(d); else depPkgs.delete(d), wsPkgs.add(d);\n"
-      "      if (pj) for (const k of ['alias','_moduleAliases','babel','imports','browser','resolutions','overrides','pnpm','workspaces']) if (pj[k]) aliasRisk.push([fp, JSON.stringify(pj[k])]);\n"
+      "      if (pj) { let _pjt = ''; try { _pjt = fs.readFileSync(fp, 'utf8'); } catch {} const _lj = lineIndexer(_pjt); for (const k of ['alias','_moduleAliases','babel','imports','browser','resolutions','overrides','pnpm','workspaces']) if (pj[k]) { const _at = _pjt.indexOf('\"' + k + '\"'); aliasRisk.push([fp, JSON.stringify(pj[k]), _at >= 0 ? _lj(_at) : 1]); } }\n"
             "    } else if (ent.isFile() && isCfg(ent.name, fp)) {
 "
-      "      try { if (fs.statSync(fp).size <= 1048576) aliasRisk.push([fp, fs.readFileSync(fp, 'utf8')]); } catch {}\n"
+      "      try { if (fs.statSync(fp).size <= 1048576) aliasRisk.push([fp, fs.readFileSync(fp, 'utf8'), 1]); else noteOpaque(_relFp(fp), 1, 'build config', 'this recognized config is over 1 MiB, so the scanner did not read its alias map'); } catch { noteOpaque(_relFp(fp), 1, 'build config', 'this recognized config could not be read, so its alias map is unknown'); }\n"
       "      if (EXTS.has(path.extname(ent.name))) { const real = fs.realpathSync(fp); if (real === repo || real.startsWith(repoPfx)) files.push({ real, rel: path.relative(repo, real).split(path.sep).join('/') }); }\n"
       "    } else if (ent.isFile() && EXTS.has(path.extname(ent.name))) {\n"
       "      const real = fs.realpathSync(fp);\n"
@@ -1195,17 +1408,20 @@
       "walk(repo);\n"
       "const _seenCfg = new Set(), _cfgQ = aliasRisk.slice(); aliasRisk.length = 0;\n"
       "while (_cfgQ.length) {\n"
-      "  const [fp, tx] = _cfgQ.pop(); aliasRisk.push(tx);\n"
+      "  const [fp, tx, baseLine] = _cfgQ.pop(); aliasRisk.push([fp, tx, baseLine || 1]); const _lj = lineIndexer(tx);\n"
       "  for (const m of tx.matchAll(/[\"']?extends[\"']?\\s*:\\s*(?:\\[[^\\]]*\\]|[\"'][^\"']+[\"'])/g))\n"
-      "    for (const q of m[0].matchAll(/[\"'](\\.[^\"']+)[\"']/g)) {\n"
+      "    for (const q of m[0].matchAll(/[\"']([^\"']+)[\"']/g)) {\n"
+      "      if (q[1] === 'extends') continue;\n"
+      "      const _ln = (baseLine || 1) + _lj(m.index) - 1;\n"
+      "      if (!q[1].startsWith('.')) { noteOpaque(_relFp(fp), _ln, 'extends \"' + _cleanSpec(q[1]) + '\"', 'this config extends a package or absolute path rather than a relative file in the repo, so any aliases it inherits are unknown'); continue; }\n"
       "      let cand = path.resolve(path.dirname(fp), q[1]); if (!cand.endsWith('.json')) cand += '.json';\n"
-      "      if (!_seenCfg.has(cand)) { _seenCfg.add(cand); try { const _st = fs.lstatSync(cand), _real = fs.realpathSync(cand); if (_st.isFile() && !_st.isSymbolicLink() && (_real === repo || _real.startsWith(repoPfx)) && _st.size <= 1048576) _cfgQ.push([cand, fs.readFileSync(cand, 'utf8')]); } catch {} }\n"
+      "      if (!_seenCfg.has(cand)) { _seenCfg.add(cand); let _ok = false; try { const _st = fs.lstatSync(cand), _real = fs.realpathSync(cand); if (_st.isFile() && !_st.isSymbolicLink() && (_real === repo || _real.startsWith(repoPfx)) && _st.size <= 1048576) { _cfgQ.push([cand, fs.readFileSync(cand, 'utf8'), 1]); _ok = true; } } catch {} if (!_ok) noteOpaque(_relFp(fp), _ln, 'extends \"' + _cleanSpec(q[1]) + '\"', 'this inherited config is missing, outside the repo, a symlink, or over 1 MiB, so any aliases it holds are unknown'); }\n"
       "    }\n"
       "}\n"
-      "const aliasExact = new Set(), aliasPfx = new Set();\n"
-      "function aliasScan(T) {\n"
-      "  const P = (k, v) => T[k] && T[k].t !== 'str' && T[k].v === v, ID = k => T[k] && T[k].t === 'id', opaque = () => aliasPfx.add('');\n"
-      "  const key = k => { if (k.includes('*')) aliasPfx.add(k.slice(0, k.indexOf('*'))); else aliasExact.add(k.endsWith('$') ? k.slice(0, -1) : k); };\n"
+      "function aliasScan(T, srcFile, baseLine) {\n"
+      "  const P = (k, v) => T[k] && T[k].t !== 'str' && T[k].v === v, ID = k => T[k] && T[k].t === 'id';\n"
+      "  const opaque = (k, what) => noteOpaque(srcFile, baseLine + ((T[k] && T[k].l) || 1) - 1, what || 'alias value the scanner cannot read');\n"
+      "  const key = (k, at) => addAliasKey(k, srcFile, baseLine + (((at !== undefined && T[at]) ? T[at].l : 1) || 1) - 1);\n"
       "  const lit = new Map(), names = new Set(['alias','extraNodeModules']), seen = new Set();\n"
       "  for (let q = 0; q + 3 < T.length; q++) if (ID(q) && ['const','let','var'].includes(T[q].v) && ID(q+1)) { let e = q + 2; if (P(e, ':')) while (e < T.length && !P(e, '=') && !P(e, ';')) e++; if (P(e, '=') && (P(e+1, '{') || P(e+1, '['))) lit.set(T[q+1].v, e + 1); }\n"
       "  const same = new Map(); for (let q = 0; q + 3 < T.length; q++) if (ID(q) && ['const','let','var'].includes(T[q].v) && ID(q+1) && P(q+2, '=') && ID(q+3) && lit.has(T[q+3].v)) { lit.set(T[q+1].v, lit.get(T[q+3].v)); for (const [a, b] of [[T[q+1].v, T[q+3].v], [T[q+3].v, T[q+1].v]]) { if (!same.has(a)) same.set(a, []); same.get(a).push(b); } } const decl = new Set(); for (let q = 0; q + 1 < T.length; q++) if (ID(q) && ['const','let','var','import'].includes(T[q].v)) for (let e = q + 1; T[e] && !P(e, '=') && !P(e, ';') && T[e].v !== 'from' && T[e].t !== 'str' && e < q + 200; e++) if (ID(e)) decl.add(T[e].v);\n"
@@ -1216,75 +1432,69 @@
       "  const close = k => P(k, '(') ? matchDelim(T, k, '(', ')') : P(k, '[') ? matchDelim(T, k, '[', ']') : P(k, '{') ? matchDelim(T, k, '{', '}') : k;\n"
       "  const op = (k, c) => P(k, c + c) ? 2 : P(k, c) && P(k+1, c) ? 3 : 0;\n"
       "  const cond = (a, z) => { while (P(a, '(') && close(a) === z - 1) { a++; z--; } for (let k = a; k < z; k++) { k = close(k); if (P(k, '?') || op(k, '&') || op(k, '|') || op(k, '?')) return true; } return false; };\n"
-      "  const args = (o, _d) => { const c = close(o); for (let k = o + 1; k < c;) { let e = k; while (e < c && !P(e, ',')) e = close(e) + 1; if (P(k, '...')) opaque(); else expr(k, e, _d + 1); k = e + 1; } };\n"
+      "  const args = (o, _d) => { const c = close(o); for (let k = o + 1; k < c;) { let e = k; while (e < c && !P(e, ',')) e = close(e) + 1; if (P(k, '...')) opaque(k, 'spread argument in an alias value'); else expr(k, e, _d + 1); k = e + 1; } };\n"
       "  const isAssign = (a, z) => T[a] && T[a].v === 'Object' && P(a+1, '.') && T[a+2] && T[a+2].v === 'assign' && P(a+3, '(') && close(a+3) === z - 1;\n"
       "  const litEnd = a => { const c = close(a); return P(a, '[') && P(c+1, '.') && T[c+2] && T[c+2].v === 'filter' && P(c+3, '(') && T[c+4] && T[c+4].v === 'Boolean' && P(c+5, ')') ? c + 5 : c; };\n"
       "  const expr = (a, z, _d) => {\n"
-      "    if (_d > 64 || a >= z) return opaque();\n"
+      "    if (_d > 64 || a >= z) return opaque(a, 'empty or deeply nested alias value');\n"
       "    if (P(a, '(') && close(a) === z - 1) return expr(a + 1, z - 1, _d + 1);\n"
       "    if (inherited(a, z)) return;\n"
       "    if (isAssign(a, z)) return args(a + 3, _d);\n"
       "    for (let k = a; k < z; k++) { k = close(k); if (op(k, '?')) { if (op(k, '?') === 3) k++; continue; } if (P(k, '?')) { let c = k + 1; for (let n = 0; c < z; c++) { c = close(c); if (op(c, '?') === 3) { c++; continue; } if (P(c, '?')) n++; if (P(c, ':') && n-- === 0) break; } expr(k + 1, c, _d + 1); return expr(c + 1, z, _d + 1); } }\n"
-      "    for (const cs of ['|?', '&']) for (let k = z - 1; k > a; k--) { if (P(k, ')') || P(k, ']') || P(k, '}')) { const m = matchDelim(T, k, '', ''); if (m >= k) return opaque(); k = m; continue; } for (const c of cs) { const w = P(k, c + c) ? 1 : P(k, c) && P(k-1, c) ? 2 : 0; if (w) { if (c !== '&') expr(a, k - w + 1, _d + 1); return expr(k + 1, z, _d + 1); } } }\n"
+      "    for (const cs of ['|?', '&']) for (let k = z - 1; k > a; k--) { if (P(k, ')') || P(k, ']') || P(k, '}')) { const m = matchDelim(T, k, '', ''); if (m >= k) return opaque(k); k = m; continue; } for (const c of cs) { const w = P(k, c + c) ? 1 : P(k, c) && P(k-1, c) ? 2 : 0; if (w) { if (c !== '&') expr(a, k - w + 1, _d + 1); return expr(k + 1, z, _d + 1); } } }\n"
       "    if ((P(a, '{') || P(a, '[')) && (litEnd(a) === z - 1 || (T[close(a)+1] && ['as','satisfies'].includes(T[close(a)+1].v)))) return body(a, _d + 1);\n"
       "    if (z === a + 1) { if (ID(a)) use(a, _d + 1); return; }\n"
-      "    opaque();\n"
+      "    opaque(a, 'computed or imported alias value');\n"
       "  };\n"
       "  const stop = v => { let k = v; for (; T[k]; k++) { if (P(k, ',') || P(k, ';') || P(k, ')') || P(k, ']') || P(k, '}')) break; if (k > v && T[k].l > T[k-1].l && ID(k) && (ID(k-1) || T[k-1].t === 'str' || T[k-1].t === 'num' || P(k-1, ')') || P(k-1, ']') || P(k-1, '}'))) break; k = close(k); } return k; };\n"
-      "  const body = (o, _d = 0) => { if (_d > 64) { opaque(); return; }\n"
+      "  const body = (o, _d = 0) => { if (_d > 64) { opaque(o, 'deeply nested alias value'); return; }\n"
       "    if (seen.has(o)) return; seen.add(o); const c = matchDelim(T, o, T[o].v, T[o].v === '{' ? '}' : ']');\n"
       "    if (P(o, '[')) for (let k = o + 1; k < c;) { let e = k; while (e < c && !P(e, ',')) e = close(e) + 1; if (!P(k, '...') && cond(k, e)) expr(k, e, _d + 1); k = e + 1; }\n"
-      "    if (P(o, '[')) for (let k = o + 1; k < c; k++) { if (P(k, '{') || P(k, '[') || P(k, '(')) { k = matchDelim(T, k, T[k].v, T[k].v === '{' ? '}' : T[k].v === '[' ? ']' : ')'); continue; } if (ID(k) && (k === o + 1 || P(k-1, ',')) && (P(k+1, ',') || k + 1 === c)) { if (lit.has(T[k].v)) body(lit.get(T[k].v), _d+1); else opaque(); } }\n"
-      "    if (P(c+1, '.') && T[c+2] && ['concat','map','flatMap'].includes(T[c+2].v)) opaque();\n"
+      "    if (P(o, '[')) for (let k = o + 1; k < c; k++) { if (P(k, '{') || P(k, '[') || P(k, '(')) { k = matchDelim(T, k, T[k].v, T[k].v === '{' ? '}' : T[k].v === '[' ? ']' : ')'); continue; } if (ID(k) && (k === o + 1 || P(k-1, ',')) && (P(k+1, ',') || k + 1 === c)) { if (lit.has(T[k].v)) body(lit.get(T[k].v), _d+1); else opaque(k, 'alias array entry that is not a local literal'); } }\n"
+      "    if (P(c+1, '.') && T[c+2] && ['concat','map','flatMap'].includes(T[c+2].v)) opaque(c+2, 'alias array built with concat, map, or flatMap');\n"
       "    for (let k = o + 1; k < c; k++) {\n"
-      "      if (T[k].t === 'str' && /[\\^(+?|]/.test(T[k].v) && P(k+1, ':')) opaque();\n"
-      "      if (P(k, '[') && (P(k-1, '{') || P(k-1, ',')) && P(matchDelim(T, k, '[', ']') + 1, ':')) opaque();\n"
-      "      if (T[k].v === 'name' && P(k+1, ':') && T[k+2] && T[k+2].t === 'str') key(T[k+2].v);\n"
-      "      if (P(k, '...') || (P(k, '.') && P(k+1, '.') && P(k+2, '.'))) { let m = k + (P(k, '...') ? 1 : 3); let e = m, ok = false; for (let d = 0; e < c; e++) { if (d === 0 && P(e, ',')) break; if (P(e, '(') || P(e, '[') || P(e, '{')) d++; if (P(e, ')') || P(e, ']') || P(e, '}')) d--;  } ok = inherited(m, e); if (!ok && cond(m, e)) { expr(m, e, _d + 1); ok = true; } if (!ok) { if (P(m, '{') || P(m, '[')) body(m, _d+1); else if (e === m + 1 && ID(m)) use(m, _d + 1); else opaque(); } k = e - 1; }\n"
+      "      if (T[k].t === 'str' && /[\\^(+?|]/.test(T[k].v) && P(k+1, ':')) opaque(k, 'regex-like alias key');\n"
+      "      if (P(k, '[') && (P(k-1, '{') || P(k-1, ',')) && P(matchDelim(T, k, '[', ']') + 1, ':')) opaque(k, 'computed alias key');\n"
+      "      if (T[k].v === 'name' && P(k+1, ':') && T[k+2] && T[k+2].t === 'str') key(T[k+2].v, k+2);\n"
+      "      if (P(k, '...') || (P(k, '.') && P(k+1, '.') && P(k+2, '.'))) { let m = k + (P(k, '...') ? 1 : 3); let e = m, ok = false; for (let d = 0; e < c; e++) { if (d === 0 && P(e, ',')) break; if (P(e, '(') || P(e, '[') || P(e, '{')) d++; if (P(e, ')') || P(e, ']') || P(e, '}')) d--;  } ok = inherited(m, e); if (!ok && cond(m, e)) { expr(m, e, _d + 1); ok = true; } if (!ok) { if (P(m, '{') || P(m, '[')) body(m, _d+1); else if (e === m + 1 && ID(m)) use(m, _d + 1); else opaque(m, 'spread alias value the scanner cannot read'); } k = e - 1; }\n"
       "    }\n"
       "  };\n"
-      "  const use = (v, _d = 0) => { if (_d <= 64) { const z = stop(v); if (cond(v, z) || isAssign(v, z)) return expr(v, z, _d + 1); } if (P(v, '{') || P(v, '[')) { const _c = litEnd(v); const _n = T[_c+1]; if (_n && ![';',',','}',']',')','as','satisfies'].includes(_n.v) && !(_n.l > T[_c].l && (_n.t === 'id' || _n.t === 'str' || _n.t === 'num' || P(_c+1, '@')))) opaque(); return body(v, _d); } if (ID(v) && lit.has(T[v].v) && !P(v+1, '(') && !P(v+1, '.')) { names.add(T[v].v); if (T[v+1] && ['&&','||','??','&','|','?'].includes(T[v+1].v)) opaque(); return body(lit.get(T[v].v), _d + 1); } if (T[v] && T[v].t !== 'str' && T[v].t !== 'num' && !['true','false','null','undefined'].includes(T[v].v)) { opaque(); } };\n"
-      "  for (let q = 1; q + 1 < T.length; q++) if (P(q, '(') && (['defineProperty','defineProperties'].includes(T[q-1].v) || (P(q-2, '.') && T[q-3] && T[q-3].v === 'Reflect' && ['set','defineProperty'].includes(T[q-1].v)))) { const c = matchDelim(T, q, '(', ')'); for (let k = q + 1; k < c; k++) if (T[k].v === 'alias') { opaque(); break; } }\n"
-      "  for (let n = 0, _p = 0; n !== names.size && _p < 64; _p++) { if (_p === 63) opaque(); n = names.size; for (const st = [...names]; st.length;) for (const b of same.get(st.pop()) || []) if (!names.has(b)) { names.add(b); st.push(b); }\n"
+      "  const use = (v, _d = 0) => { if (_d <= 64) { const z = stop(v); if (cond(v, z) || isAssign(v, z)) return expr(v, z, _d + 1); } if (P(v, '{') || P(v, '[')) { const _c = litEnd(v); const _n = T[_c+1]; if (_n && ![';',',','}',']',')','as','satisfies'].includes(_n.v) && !(_n.l > T[_c].l && (_n.t === 'id' || _n.t === 'str' || _n.t === 'num' || P(_c+1, '@')))) opaque(v, 'alias literal combined with another expression'); return body(v, _d); } if (ID(v) && lit.has(T[v].v) && !P(v+1, '(') && !P(v+1, '.')) { names.add(T[v].v); if (T[v+1] && ['&&','||','??','&','|','?'].includes(T[v+1].v)) opaque(v, 'local alias literal combined with another expression'); return body(lit.get(T[v].v), _d + 1); } if (T[v] && T[v].t !== 'str' && T[v].t !== 'num' && !['true','false','null','undefined'].includes(T[v].v)) { opaque(v, 'computed or imported alias value'); } };\n"
+      "  for (let q = 1; q + 1 < T.length; q++) if (P(q, '(') && (['defineProperty','defineProperties'].includes(T[q-1].v) || (P(q-2, '.') && T[q-3] && T[q-3].v === 'Reflect' && ['set','defineProperty'].includes(T[q-1].v)))) { const c = matchDelim(T, q, '(', ')'); for (let k = q + 1; k < c; k++) if (T[k].v === 'alias') { opaque(q-1, 'property mutation of an alias map'); break; } }\n"
+      "  for (let n = 0, _p = 0; n !== names.size && _p < 64; _p++) { if (_p === 63) opaque(0, 'alias names chained too deeply'); n = names.size; for (const st = [...names]; st.length;) for (const b of same.get(st.pop()) || []) if (!names.has(b)) { names.add(b); st.push(b); }\n"
       "    for (let q = 0; q < T.length; q++) {\n"
       "      if (!names.has(T[q].v)) continue; const isA = T[q].v === 'alias' || T[q].v === 'extraNodeModules'; let r = q + 1;\n"
       "      if (T[q].t === 'str') { if (P(q-1, '[') && P(r, ']')) r++; else if (!P(r, ':')) continue; } else if (!ID(q)) continue;\n"
       "      if (isA && P(q-1, '.') && (P(r, ';') || (T[r] && T[r].l > T[q].l && !P(r, '.')))) { let b = q - 1; while (b > 1 && (P(b, '.') || P(b, '?.') || (ID(b) && (P(b-1, '.') || P(b-1, '?.'))))) b--; if (P(b-1, '=') && ID(b-2)) names.add(T[b-2].v); }\n"
       "      if (isA && (P(r, '|') || P(r, '?') || P(r, '&') || P(r, '||') || P(r, '??') || P(r, '&&'))) { let e = r; while (P(e, '|') || P(e, '?') || P(e, '&') || P(e, '||') || P(e, '??') || P(e, '&&')) e++; if (P(e, '=')) use(e + 1); }\n"
       "      if (!isA && ID(q) && P(r, '=') && !P(r+1, '=') && !P(r+1, '>') && !P(q-1, 'const') && !P(q-1, 'let') && !P(q-1, 'var') && !P(q-1, '.')) use(r + 1);\n"
-      "      if (isA && ID(q) && P(r, '(') && !P(q-1, '.')) { const c = matchDelim(T, r, '(', ')'); if (P(r+1, '{')) { for (let k = r + 2; k < c; k++) if (T[k].v === 'entries') { if (P(k+1, ':')) use(k + 2); else opaque(); break; } } else if (c > r + 1) use(r + 1); }\n"
+      "      if (isA && ID(q) && P(r, '(') && !P(q-1, '.')) { const c = matchDelim(T, r, '(', ')'); if (P(r+1, '{')) { for (let k = r + 2; k < c; k++) if (T[k].v === 'entries') { if (P(k+1, ':')) use(k + 2); else opaque(k, 'alias entries the scanner cannot read'); break; } } else if (c > r + 1) use(r + 1); }\n"
       "      if (isA && P(r, ':') && T[q-1] && ['const','let','var'].includes(T[q-1].v)) { let e = r + 1; while (T[e] && !P(e, ';') && !(P(e, '=') && !P(e+1, '>'))) e = close(e) + 1; if (P(e, '=')) use(e + 1); }\n"
       "      else if (isA && (P(r, ':') || (P(r, '=') && !P(r+1, '=')))) use(r + 1);\n"
-      "      else if (isA && (P(r, ',') || P(r, '}')) && (P(q-1, '{') || P(q-1, ',')) && !(P(r, '}') && P(r+1, '='))) { if (lit.has('alias')) body(lit.get('alias')); else if (!P(q-2, 'const')) { let e = r; while (T[e] && !P(e, '}')) e++; if (!P(e+1, '=') && !(T[e+1] && T[e+1].v === 'from')) opaque(); } }\n"
+      "      else if (isA && (P(r, ',') || P(r, '}')) && (P(q-1, '{') || P(q-1, ',')) && !(P(r, '}') && P(r+1, '='))) { if (lit.has('alias')) body(lit.get('alias')); else if (!P(q-2, 'const')) { let e = r; while (T[e] && !P(e, '}')) e++; if (!P(e+1, '=') && !(T[e+1] && T[e+1].v === 'from')) opaque(q, 'shorthand alias without a local literal'); } }\n"
       "      if (P(r, ',')) for (let b = q - 1; b > q - 10 && b > 1; b--) if (P(b, '(')) { if (T[b-1].v === 'assign') { let k = r + 1; const c = matchDelim(T, b, '(', ')'); while (k < c) { use(k); let d = 0; for (; k < c; k++) { if (d === 0 && P(k, ',')) break; if (P(k, '(') || P(k, '[') || P(k, '{')) d++; if (P(k, ')') || P(k, ']') || P(k, '}')) d--; } k++; } } break; }\n"
-      "      if (P(r, '[')) { const c = matchDelim(T, r, '[', ']'); if (P(c+1, '=') && !P(c+2, '=')) { if (T[r+1].t === 'str' && c === r + 2) key(T[r+1].v); else opaque(); } }\n"
+      "      if (P(r, '[')) { const c = matchDelim(T, r, '[', ']'); if (P(c+1, '=') && !P(c+2, '=')) { if (T[r+1].t === 'str' && c === r + 2) key(T[r+1].v, r+1); else opaque(r, 'computed alias assignment'); } }\n"
       "      while (P(r, '.') || P(r, '?.')) {\n"
       "        if (!T[r+1]) break;\n"
-      "        if (T[r+1].v === 'set' && P(r+2, '(')) { if (T[r+3] && T[r+3].t === 'str' && P(r+4, ',')) key(T[r+3].v); else opaque(); r = matchDelim(T, r+2, '(', ')') + 1; }\n"
+      "        if (T[r+1].v === 'set' && P(r+2, '(')) { if (T[r+3] && T[r+3].t === 'str' && P(r+4, ',')) key(T[r+3].v, r+3); else opaque(r+1, 'alias.set with a non-literal key'); r = matchDelim(T, r+2, '(', ')') + 1; }\n"
       "        else if (['merge','push','unshift'].includes(T[r+1].v) && P(r+2, '(')) { use(r + 3); r = matchDelim(T, r+2, '(', ')') + 1; }\n"
       "        else if (P(r+2, '(')) r = matchDelim(T, r+2, '(', ')') + 1;\n"
-      "        else { if (P(r+2, '=') && !P(r+3, '=')) key(T[r+1].v); break; }\n"
+      "        else { if (P(r+2, '=') && !P(r+3, '=')) key(T[r+1].v, r+1); break; }\n"
       "      }\n"
       "    }\n"
       "  }\n"
-      "} let hasBaseUrl = false;\n"
-      "for (const tx of aliasRisk) {\n"
-      "  if (/[\"']?baseUrl[\"']?\\s*:/.test(tx) || /[\"']?rootDirs[\"']?\\s*:/.test(tx)) hasBaseUrl = true;\n"
-      "  for (const m of tx.matchAll(/[\"'`]([^\"'`\\n]{1,256})[\"'`]\\s*:/g)) { const v = m[1]; if (v.includes('*')) aliasPfx.add(v.slice(0, v.indexOf('*'))); else aliasExact.add(v); }\n"
-      "  for (const m of tx.matchAll(/(^|[^\\w$])(?:find|from)\\s*:\\s*[\"'`]([^\"'`\\n]{1,256})[\"'`]/g)) aliasExact.add(m[2]);\n"
-      "  for (const m of tx.matchAll(/(^|[^\\w$])([A-Za-z_$][\\w$-]*)\\s*:/g)) aliasExact.add(m[2]);\n"
-      "  { const _ct = lexJS(tx, false); aliasScan(_ct);\n"
-      "  for (let q = 0; q + 2 < _ct.length; q++) { if (_ct[q].t === 'p' && _ct[q].v === '\\\\' && _ct[q+1] && /^u([0-9a-fA-F]{4}|$)/.test(_ct[q+1].v)) aliasPfx.add(''); if (_ct[q+1] && _ct[q+1].v === ':' && (_ct[q].t === 'str' || _ct[q].t === 'id')) { const _k = _ct[q].v; if (_k.includes('*')) aliasPfx.add(_k.slice(0, _k.indexOf('*'))); else { aliasExact.add(_k); if (_k.endsWith('$')) aliasExact.add(_k.slice(0, -1)); } }  if (_ct[q].v === '[' && _ct[q+1].v === 'find' && _ct[q+2].v === ']') aliasPfx.add(''); if (_ct[q].v === 'find' && _ct[q+1].v === ':') { if (_ct[q+2].t === 'str' && _ct[q+2].v && !_ct[q+2].v.includes('\\n') && _ct[q+3] && [',','}'].includes(_ct[q+3].v)) aliasExact.add(_ct[q+2].v); else aliasPfx.add(''); } } }\n"
+      "}\n"
+      "for (const [_cfp, tx, _cbase] of aliasRisk) { const _cfile = _relFp(_cfp), _lj = lineIndexer(tx);\n"
+      "  { const _bm = /[\"']?(?:baseUrl|rootDirs)[\"']?\\s*:/.exec(tx); if (_bm) { hasBaseUrl = true; if (!_baseUrlSrc.length) _baseUrlSrc.push([_cfile, _cbase + _lj(_bm.index) - 1]); } }\n"
+      "  for (const m of tx.matchAll(/[\"'`]([^\"'`\\n]{1,256})[\"'`]\\s*:/g)) addAliasKey(m[1], _cfile, _cbase + _lj(m.index) - 1);\n"
+      "  for (const m of tx.matchAll(/(^|[^\\w$])(?:find|from)\\s*:\\s*[\"'`]([^\"'`\\n]{1,256})[\"'`]/g)) addAliasKey(m[2], _cfile, _cbase + _lj(m.index) - 1);\n"
+      "  for (const m of tx.matchAll(/(^|[^\\w$])([A-Za-z_$][\\w$-]*)\\s*:/g)) addAliasKey(m[2], _cfile, _cbase + _lj(m.index) - 1);\n"
+      "  { const _ct = lexJS(tx, false); aliasScan(_ct, _cfile, _cbase);\n"
+      "  for (let q = 0; q + 2 < _ct.length; q++) { if (_ct[q].t === 'p' && _ct[q].v === '\\\\' && _ct[q+1] && /^u([0-9a-fA-F]{4}|$)/.test(_ct[q+1].v)) noteOpaque(_cfile, _cbase + _ct[q].l - 1, 'identifier written with a unicode escape'); if (_ct[q+1] && _ct[q+1].v === ':' && (_ct[q].t === 'str' || _ct[q].t === 'id')) { addAliasKey(_ct[q].v, _cfile, _cbase + _ct[q].l - 1); }  if (_ct[q].v === '[' && _ct[q+1].v === 'find' && _ct[q+2].v === ']') noteOpaque(_cfile, _cbase + _ct[q].l - 1, 'computed find key in an alias entry'); if (_ct[q].v === 'find' && _ct[q+1].v === ':') { if (_ct[q+2].t === 'str' && _ct[q+2].v && !_ct[q+2].v.includes('\\n') && _ct[q+3] && [',','}'].includes(_ct[q+3].v)) addAliasKey(_ct[q+2].v, _cfile, _cbase + _ct[q].l - 1); else noteOpaque(_cfile, _cbase + _ct[q].l - 1, 'alias find pattern that is not a plain string'); } } }\n"
       "}\n"
       "const repoJsNames = new Set();\n"
       "for (const f of files) for (const seg of f.rel.split('/')) repoJsNames.add(seg.replace(/\\.[^.]+$/, ''));\n"
-      "function aliasRisky(spec, pkgRoot) {\n"
-      "  if (aliasExact.has(pkgRoot)) return true;\n"
-      "  const parts = spec.split('/');\n"
-      "  for (let i = 1; i <= parts.length; i++) if (aliasExact.has(parts.slice(0, i).join('/'))) return true;\n"
-      "  for (let i = 0; i <= spec.length; i++) if (aliasPfx.has(spec.slice(0, i))) return true;\n"
-      "  return hasBaseUrl && (repoJsNames.has(pkgRoot) || repoJsNames.has(parts[parts.length-1]));\n"
-      "}\n"
+      "const aliasRisky = (spec, pkgRoot) => !!aliasRiskInfo(spec, pkgRoot);\n"
       "const fileSet = new Set(files.map(f => f.rel));\n"
       "const extCache = new Map();\n"
       "function isConfirmedExt(spec) {\n"
@@ -1293,18 +1503,17 @@
       "  if (spec && !spec.startsWith('.') && !spec.startsWith('/')) {\n"
       "    const mod = require('module'), parts = spec.split('/');\n"
       "    const pkgRoot = spec.startsWith('@') && parts.length >= 2 ? (parts[0] + '/' + parts[1]) : parts[0];\n"
-      "    if (spec.startsWith('node:')) r = mod.isBuiltin ? mod.isBuiltin(spec) : NODE_BUILTINS.has(spec.slice(5));\n"
+      "    const _ov = matchOverride(spec);\n"
+      "    if (_ov) r = !_ov.target;\n"
+      "    else if (spec.startsWith('node:')) r = mod.isBuiltin ? mod.isBuiltin(spec) : NODE_BUILTINS.has(spec.slice(5));\n"
       "    else if (!aliasRisky(spec, pkgRoot)) r = (mod.isBuiltin ? mod.isBuiltin(spec) : NODE_BUILTINS.has(spec)) || (depPkgs.has(pkgRoot) && !wsPkgs.has(pkgRoot));\n"
       "  }\n"
       "  extCache.set(spec, r); return r;\n"
       "}\n"
       "function resolveRel(fromRel, spec) {\n"
-      "  if (!spec || !spec.startsWith('.')) return null;\n"
-      "  const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec));\n"
-      "  if (fileSet.has(base)) return base;\n"
-      "  for (const ext of ['.ts','.tsx','.js','.jsx','.mjs','.cjs','.mts','.cts']) if (fileSet.has(base + ext)) return base + ext;\n"
-      "  for (const ext of ['.ts','.tsx','.js','.jsx','.mjs','.cjs']) if (fileSet.has(base + '/index' + ext)) return base + '/index' + ext;\n"
-      "  return null;\n"
+      "  if (!spec) return null;\n"
+      "  if (!spec.startsWith('.')) return overrideTarget(spec);\n"
+      "  return resolveRepoPath(path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec)));\n"
       "}\n"
       "function matchDelim(toks, i, open, close) {\n"
       "  if (!toks._match) {\n"
@@ -1359,7 +1568,7 @@
       "  return i;\n"
       "}\n"
       "function parseParams(toks, lp, rp) {\n"
-      "  const ps = new Set(), defRanges = []; let cnt = 0, d = 0, want = true, defStart = -1;\n"
+      "  const ps = new Set(), defRanges = [], plist = [], typed = []; let cnt = 0, d = 0, want = true, defStart = -1;\n"
       "  for (let k = lp + 1; k < rp; k++) {\n"
       "    const tk = toks[k];\n"
       "    if (tk.t === 'p' && (tk.v === '(' || tk.v === '[' || tk.v === '{' || tk.v === '<')) d++;\n"
@@ -1368,10 +1577,10 @@
       "      if (defStart >= 0) { defRanges.push([defStart, k - 1]); defStart = -1; }\n"
       "      want = true;\n"
       "    } else if (d === 0 && tk.t === 'p' && tk.v === '=' && defStart < 0) { defStart = k + 1; }\n"
-      "    else if (d === 0 && want && tk.t === 'id' && !KW.has(tk.v)) { ps.add(tk.v); cnt++; want = false; }\n"
+      "    else if (d === 0 && want && tk.t === 'id' && !KW.has(tk.v)) { ps.add(tk.v); plist.push({ name: tk.v, annotation: '', kind: 'positional' }); cnt++; want = false; let _q = k + 1; if (toks[_q] && toks[_q].v === '?') _q++; if (toks[_q] && toks[_q].v === ':') { _q++; if (toks[_q] && toks[_q].t === 'id') { let _ty = toks[_q].v, _e = _q + 1; if (toks[_e] && toks[_e].v === '[' && toks[_e+1] && toks[_e+1].v === ']') { _ty = 'array'; _e += 2; } if (['Array','ReadonlyArray'].includes(_ty)) _ty = 'array'; if (['string','array','number','boolean'].includes(_ty) && !(toks[_e] && (toks[_e].v === '|' || toks[_e].v === '&'))) typed.push(tk.v); } } }\n"
       "  }\n"
       "  if (defStart >= 0) defRanges.push([defStart, rp - 1]);\n"
-      "  return { cnt, ps, defRanges };\n"
+      "  return { cnt, ps, defRanges, plist, typed };\n"
       "}\n"
       "const nodes = new Map(), byFile = new Map(), fileImps = new Map(), fileDef = new Map(), classBases = new Map(), classesInFile = new Map(), fileDecls = new Map(), fileAliases = new Map(), fileWrites = new Map();\n"
       "let scannedCount = 0;\n"
@@ -1381,10 +1590,10 @@
       "    const fd = fs.openSync(f.real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));\n"
       "    try {\n"
       "      const st = fs.fstatSync(fd);\n"
-      "      if (!st.isFile() || st.size > 4194304) { skippedFiles++; continue; }\n"
+      "      if (!st.isFile() || st.size > 4194304) { skippedFiles++; diag('skipped-file', f.rel, 1, 'source file', 'the file is not a regular file or is over 4 MiB, so the scanner did not read it', 'none: split the file or scan it on its own'); continue; }\n"
       "      raw = fs.readFileSync(fd, 'utf8');\n"
       "    } finally { fs.closeSync(fd); }\n"
-      "  } catch { skippedFiles++; continue; }\n"
+      "  } catch { skippedFiles++; diag('skipped-file', f.rel, 1, 'source file', 'the scanner could not read this file', 'none: check the encoding and permissions'); continue; }\n"
       "  scannedCount++;\n"
       "  const isJsx = f.rel.endsWith('.jsx') || f.rel.endsWith('.tsx');\n"
       "  const toks = lexJS(raw, isJsx), failAng = new Set(), fm = new Map();\n"
@@ -1397,7 +1606,7 @@
       "    if (!toks[e] || toks[e].v !== '=') return false;\n"
       "    const sp = toks[k+2].v, tr = resolveRel(f.rel, sp), pv = toks[e-1];\n"
       "    if (pv && pv.t === 'id' && !KW.has(pv.v) && !(toks[e-2] && toks[e-2].v === '.')) {\n"
-      "      if (tr) { addImp(src.ns, pv.v, tr); addImp(src.def, pv.v, tr); } else if (isConfirmedExt(sp)) src.ext.add(pv.v); else src.unres.add(pv.v);\n"
+      "      if (tr) { addImp(src.ns, pv.v, tr); addImp(src.def, pv.v, tr); } else if (isConfirmedExt(sp)) src.ext.add(pv.v); else src.unres.add(pv.v); _bindingSpecs.set(f.rel + '\\x00' + pv.v, sp);\n"
       "      return true;\n"
       "    }\n"
       "    if (pv && pv.v === '}') {\n"
@@ -1405,7 +1614,7 @@
       "      for (let m = a + 1; m < e - 1; m++) if (toks[m].t === 'id') {\n"
       "        let al = toks[m].v; const orig = toks[m].v;\n"
       "        if (toks[m+1] && toks[m+1].v === ':' && toks[m+2] && toks[m+2].t === 'id') { al = toks[m+2].v; m += 2; }\n"
-      "        if (tr) addImp(src.named, al, [tr, orig]); else if (isConfirmedExt(sp)) src.ext.add(al); else src.unres.add(al);\n"
+      "        if (tr) addImp(src.named, al, [tr, orig]); else if (isConfirmedExt(sp)) src.ext.add(al); else src.unres.add(al); _bindingSpecs.set(f.rel + '\\x00' + al, sp);\n"
       "      }\n"
       "      return true;\n"
       "    }\n"
@@ -1415,6 +1624,12 @@
       "  for (let q = 0; q < toks.length; q++) {\n"
       "    const tk = toks[q], nx = toks[q+1];\n"
       "    if (tk.v === 'require') recordRequire(q, imps);\n"
+      "    if (tk.t === 'id' && !(toks[q-1] && (toks[q-1].v === '.' || toks[q-1].v === '?.'))) {\n"
+      "      if (tk.v === 'require' && nx && nx.v === '(') { if (toks[q+2] && toks[q+2].t === 'str') noteSpecifier(f.rel, tk.l, toks[q+2].v, 'require'); else diag('dynamic-construct', f.rel, tk.l, 'require with a non-literal argument', 'a computed module name cannot be resolved statically', 'none: keep a thin host adapter around this boundary'); }\n"
+      "      else if (tk.v === 'import' && nx && nx.v === '(') diag('dynamic-construct', f.rel, tk.l, 'import(...)', 'a dynamic import cannot be resolved statically', 'none: keep a thin host adapter around this boundary');\n"
+      "      else if (tk.v === 'eval' && nx && nx.v === '(') diag('dynamic-construct', f.rel, tk.l, 'eval(...)', 'dynamic code cannot be resolved statically', 'none: keep a thin host adapter around this boundary');\n"
+      "      else if (tk.v === 'new' && nx && nx.t === 'id' && nx.v === 'Function') diag('dynamic-construct', f.rel, tk.l, 'new Function(...)', 'dynamic code cannot be resolved statically', 'none: keep a thin host adapter around this boundary');\n"
+      "    }\n"
       "    if (tk.t === 'id' && ['const','let','var','function','class'].includes(tk.v) && nx) {\n"
       "      if (nx.t === 'id') {\n"
       "        decls.add(nx.v);\n"
@@ -1439,19 +1654,22 @@
       "    const fid = f.rel + ':' + name;\n"
       "    if (nodes.has(fid)) { if (isDef) fileDef.set(f.rel, fid); return fid; }\n"
       "    const endLine = toks[Math.min(bodyEnd, toks.length - 1)] ? toks[Math.min(bodyEnd, toks.length - 1)].l : lineStart;\n"
-      "    const calls = new Set(), locs = new Set(pinfo.ps), nfns = new Set(), proven = new Map(), provenBad = new Set(), badWrites = new Set();\n"
+      "    const calls = new Map(), addCall = (cs, ln) => { if (!calls.has(cs)) calls.set(cs, new Set()); calls.get(cs).add(ln); }, locs = new Set(pinfo.ps), nfns = new Set(), proven = new Map(), provenBad = new Set(), badWrites = new Set();\n"
       "    const limps = { named: new Map(), ns: new Map(), def: new Map(), ext: new Set(), unres: new Set() };\n"
       "    let hasLoop = false, hasYield = isGen, hasDyn = false, unres = false;\n"
+      "    const bad = (ln, what) => { unres = true; CCV.unresolved++; diag('unresolved-call', f.rel, ln, what, 'the scanner cannot name the callee statically, so it refuses the edge', 'none: no alias can prove this callee; verify it by hand before migrating the function'); };\n"
+      "    for (const _n of (pinfo.typed || [])) proven.set(_n, '');\n"
       "    function scanRange(sIdx, eIdx) {\n"
       "      let patEnd2 = -1;\n"
       "      for (let k = sIdx; k <= eIdx && k < toks.length; k++) {\n"
       "        const tk = toks[k], nx = toks[k + 1], pv = k > sIdx ? toks[k - 1] : null;\n"
       "        if (k <= patEnd2 && tk.t === 'id') { locs.add(tk.v); provenBad.add(tk.v); }\n"
-      "        if (tk.t === 'jsx_comp') { calls.add('JSX:' + tk.v); continue; }\n"
+      "        if (tk.t === 'jsx_comp') { addCall('JSX:' + tk.v, tk.l); continue; }\n"
       "        if (tk.t === 'id' && (tk.v === 'for' || tk.v === 'while' || tk.v === 'do')) hasLoop = true;\n"
       "        if (tk.t === 'id' && tk.v === 'yield') hasYield = true;\n"
       "        if (tk.t === 'id' && tk.v === 'eval' && nx && nx.t === 'p' && nx.v === '(') hasDyn = true;\n"
       "        if (tk.t === 'id' && tk.v === 'new' && nx && nx.t === 'id' && nx.v === 'Function') hasDyn = true;\n"
+      "        if (tk.t === 'id' && tk.v === 'import' && nx && nx.v === '(' && !(pv && (pv.v === '.' || pv.v === '?.'))) { hasDyn = true; unres = true; }\n"
       "        if (tk.t === 'id' && tk.v === 'function' && nx && nx.t === 'id') { nfns.add(nx.v); locs.add(nx.v); }\n"
       "        if (tk.t === 'id' && (tk.v === 'const' || tk.v === 'let' || tk.v === 'var') && nx) {\n"
       "          if (nx.t === 'id') {\n"
@@ -1485,7 +1703,7 @@
       "        if (tk.t === 'id' && (tk.v === 'const' || tk.v === 'let' || tk.v === 'var') && nx && nx.v === '[' && k > patEnd2) patEnd2 = matchDelim(toks, k+1, '[', ']');\n"
       "        if (tk.t === 'id' && nx && ['&&','||','??','+','-','*','/','%','&','|','^'].includes(nx.v) && toks[k+2] && toks[k+2].v === '=') badWrites.add(tk.v);\n"
       "        if (k > patEnd2 && (tk.v === '{' || tk.v === '[') && !(pv && (['const','let','var'].includes(pv.v) || (pv.t === 'id' && !KW.has(pv.v)) || pv.v === '.' || pv.v === ']'))) { const _rb = matchDelim(toks, k, tk.v, tk.v === '{' ? '}' : ']'); if (toks[_rb+1] && toks[_rb+1].v === '=') { collectPat(toks, k, _rb, badWrites); patEnd2 = Math.max(patEnd2, _rb); } }\n"
-      "        if (tk.t === 'id' && !KW.has(tk.v) && nx && nx.v === '=' && pv && pv.v !== '.' && !['const','let','var'].includes(pv.v)) { let r = k+2; while (toks[r] && toks[r].v === '(') r++; provenBad.add(tk.v); if (toks[r] && toks[r].v !== 'require') badWrites.add(tk.v); }\n"
+      "        if (tk.t === 'id' && !KW.has(tk.v) && nx && nx.v === '=' && (!pv || (pv.v !== '.' && !['const','let','var'].includes(pv.v)))) { let r = k+2; while (toks[r] && toks[r].v === '(') r++; provenBad.add(tk.v); if (toks[r] && toks[r].v !== 'require') badWrites.add(tk.v); }\n"
       "        const _cbLp = (() => {\n"
       "          if (!(tk.t === 'id' && ['map','filter','forEach','find','findIndex','some','every','reduce','sort','then','catch','flatMap'].includes(tk.v) && pv && (pv.v === '.' || pv.v === '?.'))) return -1;\n"
       "          let q = k+1; if (toks[q] && toks[q].v === '?.') q++; if (toks[q] && toks[q].v === '<') { const gt = matchAngle(toks, q, failAng); if (gt < 0) return -1; q = gt+1; } if (toks[q] && toks[q].v === '?.') q++;\n"
@@ -1496,13 +1714,13 @@
       "          if (a0.t === 'id' && (a0.v === 'function' || (a0.v === 'async' && a1 && (a1.v === 'function' || (a1.v === '(' && toks[matchDelim(toks, _cbLp+2, '(', ')')+1] && ['=>',':'].includes(toks[matchDelim(toks, _cbLp+2, '(', ')')+1].v)) || (a1.t === 'id' && toks[_cbLp+3] && toks[_cbLp+3].v === '=>'))))) {}\n"
       "          else if (a0.t === 'id' && a1 && a1.v === '=>') {}\n"
       "          else if (a0.v === '(' && (() => { const _r = matchDelim(toks, _cbLp+1, '(', ')'); let q = _r+1; if (toks[q] && toks[q].v === ':') while (toks[q] && toks[q].v !== '=>' && q < _r+32) q++; return toks[q] && toks[q].v === '=>'; })()) {}\n"
-      "          else if (a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) calls.add('CB:' + a0.v);\n"
-      "          else if (a0.t === 'id' && a1 && (a1.v === '.' || a1.v === '?.') && toks[_cbLp+3] && toks[_cbLp+3].t === 'id' && toks[_cbLp+4] && (toks[_cbLp+4].v === ',' || toks[_cbLp+4].v === ')')) calls.add('CBA:' + a0.v + '.' + toks[_cbLp+3].v);\n"
-      "          else unres = true;\n"
+      "          else if (a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) addCall('CB:' + a0.v, tk.l);\n"
+      "          else if (a0.t === 'id' && a1 && (a1.v === '.' || a1.v === '?.') && toks[_cbLp+3] && toks[_cbLp+3].t === 'id' && toks[_cbLp+4] && (toks[_cbLp+4].v === ',' || toks[_cbLp+4].v === ')')) addCall('CBA:' + a0.v + '.' + toks[_cbLp+3].v, tk.l);\n"
+      "          else bad(tk.l, 'callback expression that is not a plain name or chain');\n"
       "        }\n"
       "        if (_cbLp > 0 && tk.v === 'then') { const _rp = matchDelim(toks, _cbLp, '(', ')');\n"
       "          for (let q = _cbLp+1; q < _rp; q++) { const v = toks[q].v; if ('([{'.includes(v)) { q = matchDelim(toks, q, v, v === '(' ? ')' : v === '[' ? ']' : '}'); continue; }\n"
-      "            if (v === ',') { const a0 = toks[q+1], a1 = toks[q+2]; if (a0 && a1 && a1.v === '=>') {} else if (a0 && a0.v === '(' && toks[matchDelim(toks, q+1, '(', ')')+1] && toks[matchDelim(toks, q+1, '(', ')')+1].v === '=>') {} else if (a0 && a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) calls.add('CB:' + a0.v); else if (a0 && a0.v !== ')') unres = true; break; } } }\n"
+      "            if (v === ',') { const a0 = toks[q+1], a1 = toks[q+2]; if (a0 && a1 && a1.v === '=>') {} else if (a0 && a0.v === '(' && toks[matchDelim(toks, q+1, '(', ')')+1] && toks[matchDelim(toks, q+1, '(', ')')+1].v === '=>') {} else if (a0 && a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) addCall('CB:' + a0.v, tk.l); else if (a0 && a0.v !== ')') bad(tk.l, 'callback expression that is not a plain name or chain'); break; } } }\n"
       "        const _fromLp = (() => { if (!(tk.t === 'id' && tk.v === 'from' && pv && (pv.v === '.' || pv.v === '?.') && toks[k-2] && toks[k-2].v === 'Array')) return -1; let q = k+1; if (toks[q] && toks[q].v === '?.') q++; if (toks[q] && toks[q].v === '<') { const gt = matchAngle(toks, q, failAng); if (gt < 0) return -1; q = gt+1; } if (toks[q] && toks[q].v === '?.') q++; return toks[q] && toks[q].v === '(' ? q : -1; })();\n"
       "        if (_fromLp > 0) {\n"
       "          const _rp = matchDelim(toks, _fromLp, '(', ')'); let _dp = 0;\n"
@@ -1511,27 +1729,27 @@
       "            else if (v === ',' && _dp === 0) { const a0 = toks[q+1], a1 = toks[q+2];\n"
       "              if (a0 && a1 && a1.v === '=>') {}\n"
       "              else if (a0 && a0.v === '(' && toks[matchDelim(toks, q+1, '(', ')')+1] && toks[matchDelim(toks, q+1, '(', ')')+1].v === '=>') {}\n"
-      "              else if (a0 && a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) calls.add('CB:' + a0.v);\n"
-      "              else unres = true;\n"
+      "              else if (a0 && a0.t === 'id' && !KW.has(a0.v) && a1 && (a1.v === ',' || a1.v === ')')) addCall('CB:' + a0.v, tk.l);\n"
+      "              else bad(tk.l, 'callback expression that is not a plain name or chain');\n"
       "              break; }\n"
       "          }\n"
       "        }\n"
-      "        if (tk.v === 'require' && !recordRequire(k, limps) && toks[k+2] && toks[k+2].t === 'str' && !isConfirmedExt(toks[k+2].v)) unres = true;\n"
+      "        if (tk.v === 'require' && !recordRequire(k, limps) && toks[k+2] && toks[k+2].t === 'str' && !isConfirmedExt(toks[k+2].v)) bad(tk.l, 'require result the scanner cannot bind to a name');\n"
       "        if (tk.t === 'id' && tk.v === 'require' && nx && nx.t === 'p' && nx.v === '(') {\n"
       "          if (!toks[k + 2] || toks[k + 2].t !== 'str') unres = true;\n"
       "          else if (toks[k + 3] && toks[k + 3].v === ')' && toks[k + 4] && toks[k + 4].v === '(') {\n"
-      "            const sp = toks[k + 2].v, tr = resolveRel(f.rel, sp); if (tr) calls.add('REQ:' + tr); else if (!isConfirmedExt(sp)) unres = true;\n"
+      "            const sp = toks[k + 2].v, tr = resolveRel(f.rel, sp); if (tr) addCall('REQ:' + tr, tk.l); else if (!isConfirmedExt(sp)) unres = true;\n"
       "          }\n"
       "          continue;\n"
       "        }\n"
       "        if (tk.t === 'id' && tk.v === 'new' && nx && nx.t === 'id') {\n"
-      "          if (toks[k + 2] && toks[k + 2].v === '.' && toks[k + 3] && toks[k + 3].t === 'id') calls.add('NEW:' + nx.v + '.' + toks[k + 3].v);\n"
-      "          else calls.add('NEW:' + nx.v);\n"
+      "          if (toks[k + 2] && toks[k + 2].v === '.' && toks[k + 3] && toks[k + 3].t === 'id') addCall('NEW:' + nx.v + '.' + toks[k + 3].v, tk.l);\n"
+      "          else addCall('NEW:' + nx.v, tk.l);\n"
       "          continue;\n"
       "        }\n"
-      "        if (tk.t === 'p' && (tk.v === ')' || tk.v === ']') && nx && nx.t === 'p' && (nx.v === '(' || (nx.v === '?.' && toks[k + 2] && toks[k + 2].v === '('))) { unres = true; }\n"
-      "        if (tk.t === 'id' && !KW.has(tk.v) && (!pv || (pv.v !== '.' && pv.v !== '?.' && !['function','const','let','var','class'].includes(pv.v))) && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) calls.add('ARG:' + tk.v);\n"
-      "        if (tk.t === 'id' && !KW.has(tk.v) && pv && (pv.v === '.' || pv.v === '?.') && k >= sIdx + 2 && toks[k-2].t === 'id' && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) calls.add('ARGA:' + toks[k-2].v + '.' + tk.v);\n"
+      "        if (tk.t === 'p' && (tk.v === ')' || tk.v === ']') && nx && nx.t === 'p' && (nx.v === '(' || (nx.v === '?.' && toks[k + 2] && toks[k + 2].v === '('))) { bad(tk.l, 'call of a call or subscript result'); }\n"
+      "        if (tk.t === 'id' && !KW.has(tk.v) && (!pv || (pv.v !== '.' && pv.v !== '?.' && !['function','const','let','var','class'].includes(pv.v))) && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) addCall('ARG:' + tk.v, tk.l);\n"
+      "        if (tk.t === 'id' && !KW.has(tk.v) && pv && (pv.v === '.' || pv.v === '?.') && k >= sIdx + 2 && toks[k-2].t === 'id' && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) addCall('ARGA:' + toks[k-2].v + '.' + tk.v, tk.l);\n"
       "        if (tk.t === 'id' && (!KW.has(tk.v) || (pv && (pv.v === '.' || pv.v === '?.'))) && nx && nx.t === 'p') {\n"
       "          let lp = -1;\n"
       "          if (nx.v === '(') lp = k + 1;\n"
@@ -1542,17 +1760,17 @@
       "          }\n"
       "          if (lp > 0) {\n"
       "            if (pv && pv.t === 'id' && pv.v === 'new') continue;\n"
-      "            if (!pv || pv.t !== 'p' || (pv.v !== '.' && pv.v !== '?.')) calls.add('N:' + tk.v);\n"
-      "            else if (k >= sIdx + 2 && toks[k - 2].t === 'id') calls.add('A:' + toks[k - 2].v + '.' + tk.v);\n"
-      "            else if (k >= sIdx + 2 && (toks[k - 2].t === 'str' || toks[k - 2].t === 're')) calls.add('LIT:' + tk.v);\n"
-      "            else unres = true;\n"
+      "            if (!pv || pv.t !== 'p' || (pv.v !== '.' && pv.v !== '?.')) addCall('N:' + tk.v, tk.l);\n"
+      "            else if (k >= sIdx + 2 && toks[k - 2].t === 'id') addCall('A:' + toks[k - 2].v + '.' + tk.v, tk.l);\n"
+      "            else if (k >= sIdx + 2 && (toks[k - 2].t === 'str' || toks[k - 2].t === 're')) addCall('LIT:' + tk.v, tk.l);\n"
+      "            else bad(tk.l, 'method call on a receiver that is not a name');\n"
       "          }\n"
       "        }\n"
       "      }\n"
       "    }\n"
       "    for (const [ds, de] of (pinfo.defRanges || [])) scanRange(ds, de);\n"
       "    scanRange(bodyStart, bodyEnd);\n"
-      "    const rec = { id: fid, name, file: f.rel, line: lineStart, loc: Math.max(1, endLine - lineStart + 1), nparams: pinfo.cnt,\n"
+      "    const rec = { id: fid, name, file: f.rel, line: lineStart, loc: Math.max(1, endLine - lineStart + 1), nparams: pinfo.cnt, params: pinfo.plist || Array.from(pinfo.ps).map(n => ({ name: n, annotation: '', kind: 'positional' })), return_annotation: '',\n"
       "      typed_params: 0, has_loop: hasLoop, has_yield: hasYield, is_async: isAsync, has_dynamic: hasDyn,\n"
       "      self_recursive: false, unresolved_calls: unres, _calls: calls, _locals: locs, _nfns: nfns, _proven: new Map(Array.from(proven).filter(([k]) => !provenBad.has(k))), _limps: limps, _writes: badWrites };\n"
       "    nodes.set(fid, rec); fm.set(name, fid); if (isDef) fileDef.set(f.rel, fid); return fid;\n"
@@ -1596,7 +1814,7 @@
       "    if (tk.t === 'p' && tk.v === '}') { if (depth > 0) depth--; i++; continue; }\n"
       "    if (depth === 0 && tk.t === 'id' && tk.v === 'import') {\n"
       "      let k = i + 1; const nmB = []; let nsB = null, defB = null;\n"
-      "      if (toks[k] && toks[k].t === 'str') { i = k + 1; continue; }\n"
+      "      if (toks[k] && toks[k].t === 'str') { noteSpecifier(f.rel, tk.l, toks[k].v, 'side-effect import'); i = k + 1; continue; }\n"
       "      if (toks[k] && toks[k].t === 'id' && toks[k].v === 'type') k++;\n"
       "      if (toks[k] && toks[k].t === 'id' && toks[k].v !== 'from') {\n"
       "        defB = toks[k].v; k++;\n"
@@ -1615,7 +1833,7 @@
       "      }\n"
       "      while (k < toks.length && !(toks[k].t === 'id' && toks[k].v === 'from') && !(toks[k].t === 'p' && toks[k].v === ';') && !(k > i + 1 && toks[k].l > toks[k - 1].l && toks[k].t === 'id' && ['export','function','const','let','var','class','import'].includes(toks[k].v))) k++;\n"
       "      if (toks[k] && toks[k].v === 'from' && toks[k + 1] && toks[k + 1].t === 'str') {\n"
-      "        const sp = toks[k + 1].v, tr = resolveRel(f.rel, sp);\n"
+      "        const sp = toks[k + 1].v, tr = resolveRel(f.rel, sp); noteSpecifier(f.rel, tk.l, sp, 'import'); for (const _b of [defB, nsB, ...nmB.map(x => x[0])]) if (_b) _bindingSpecs.set(f.rel + '\\x00' + _b, sp);\n"
       "        if (tr) { if (defB) addImp(imps.def, defB, tr); if (nsB) addImp(imps.ns, nsB, tr); for (const [a, o] of nmB) addImp(imps.named, a, [tr, o]); }\n"
       "        else if (isConfirmedExt(sp)) { if (defB) imps.ext.add(defB); if (nsB) imps.ext.add(nsB); for (const [a] of nmB) imps.ext.add(a); }\n"
       "        else { if (defB) imps.unres.add(defB); if (nsB) imps.unres.add(nsB); for (const [a] of nmB) imps.unres.add(a); }\n"
@@ -1645,7 +1863,7 @@
       "      if (toks[k] && toks[k].v === 'extends' && toks[k + 1] && toks[k + 1].t === 'id') {\n"
       "        let bex = toks[k + 1].v; k += 2;\n"
       "        if (toks[k] && toks[k].v === '.' && toks[k + 1] && toks[k + 1].t === 'id') { bex += '.' + toks[k + 1].v; k += 2; }\n"
-      "        classBases.set(f.rel + ':' + cnm, bex);\n"
+      "        classBases.set(f.rel + ':' + cnm, bex); _classLines.set(f.rel + ':' + cnm, [f.rel, cnm, tk.l]);\n"
       "      }\n"
       "      while (k < toks.length && !(toks[k].t === 'p' && toks[k].v === '{')) k++;\n"
       "      if (toks[k] && toks[k].v === '{') {\n"
@@ -1795,12 +2013,13 @@
       "  for (const tr of (src.ns.get(obj) || [])) { const tfm = byFile.get(tr); if (tfm && tfm.has(attr)) tgts.push(tfm.get(attr)); else unres = true; }\n"
       "  return { tgts, unres, ext, matched: tgts.length > 0 || unres || ext };\n"
       "}\n"
+      "for (const [_ck, _bex] of classBases) { const _ci = _classLines.get(_ck); if (!_ci) continue; const _fi = fileImps.get(_ci[0]), _h = _bex.split('.')[0]; if (!resolveClassRefs(_ci[0], _bex, { named: new Map(), ns: new Map() }, _fi).length && !JS_BUILTINS.has(_h) && !(_fi.ext.has(_h) && !_fi.unres.has(_h))) { const _sp = _bindingSpecs.get(_ci[0] + '\\x00' + _h); diag('unresolved-class-base', _ci[0], _ci[2], 'base ' + _bex + ' of class ' + _ci[1], 'this base does not resolve to an in-repo class or a confirmed external, so inherited methods cannot be confirmed', (_sp && !_sp.startsWith('.')) ? _aliasHint(_sp) : 'none: no alias can prove this base; verify inherited methods by hand'); } }\n"
       "const adj = new Map(), rev = new Map();\n"
       "for (const fid of nodes.keys()) { adj.set(fid, new Set()); rev.set(fid, new Set()); }\n"
       "for (const [fid, rec] of nodes.entries()) {\n"
       "  let ext = 0; const fm = byFile.get(rec.file), imps = fileImps.get(rec.file), limps = rec._limps;\n"
       "  const clsNm = rec.name.includes('.') ? rec.name.split('.')[0] : '';\n"
-      "  for (const cs of rec._calls) {\n"
+      "  for (const [cs, _cls] of rec._calls) {\n"
       "    const tgts = []; let safeExt = false, isArg = false;\n"
       "    if (cs.startsWith('LIT:')) {\n"
       "      if (JS_SAFE_METHODS.has(cs.slice(4))) safeExt = true;\n"
@@ -1845,7 +2064,8 @@
       "      }\n"
       "    }\n"
       "    for (const t of tgts) { if (t === fid) rec.self_recursive = true; else { adj.get(fid).add(t); rev.get(t).add(fid); } }\n"
-      "    if (!safeExt) { rec.unresolved_calls = true; if (!isArg) ext++; }\n"
+      "    if (!cs.startsWith('ARG')) CCV[tgts.length ? 'internal' : (safeExt ? 'external' : 'unresolved')] += _cls.size;\n"
+      "    if (!safeExt) { rec.unresolved_calls = true; for (const _ln of _cls) noteUnresolvedJs(rec, cs, _ln); if (!isArg) ext++; }\n"
       "    else if (tgts.length === 0 && !isArg) ext++;\n"
       "  }\n"
       "  rec.external_calls = ext;\n"
@@ -1876,12 +2096,12 @@
       "    }\n"
       "  }\n"
       "}\n"
-      "const sccWave = new Map(); let cycleCount = 0;\n"
+      "const sccWave = new Map(), sccCallWave = new Map(); let cycleCount = 0;\n"
       "for (let cid = 0; cid < sccs.length; cid++) {\n"
       "  if (sccs[cid].length > 1 || sccs[cid].some(u => nodes.get(u).self_recursive)) cycleCount++;\n"
-      "  let mw = sccs[cid].some(u => nodes.get(u).unresolved_calls) ? 1 : 0;\n"
-      "  for (const u of sccs[cid]) for (const v of adj.get(u)) { const cv = sccOf.get(v); if (cv !== cid) mw = Math.max(mw, (sccWave.get(cv) || 0) + 1); }\n"
-      "  sccWave.set(cid, mw);\n"
+      "  let mw = sccs[cid].some(u => nodes.get(u).unresolved_calls) ? 1 : 0, cw = 0;\n"
+      "  for (const u of sccs[cid]) for (const v of adj.get(u)) { const cv = sccOf.get(v); if (cv !== cid) { mw = Math.max(mw, (sccWave.get(cv) || 0) + 1); cw = Math.max(cw, (sccCallWave.get(cv) || 0) + 1); } }\n"
+      "  sccWave.set(cid, mw); sccCallWave.set(cid, cw);\n"
       "}\n"
       "const rows = [], rowById = new Map(), wmap = new Map(), go = { A: 0, B: 1, C: 2, D: 3 };\n"
       "for (const [fid, rec] of nodes.entries()) {\n"
@@ -1889,9 +2109,9 @@
       "  const callees = Array.from(adj.get(fid)).sort(), callers = Array.from(rev.get(fid)).sort();\n"
       "  const grade = (rec.is_async || rec.has_yield || rec.has_dynamic) ? 'D' : ((inCyc || srec) ? 'C' : (wv === 0 && (rec.has_loop || rec.loc >= 12) ? 'A' : 'B'));\n"
       "  const advice = grade === 'D' ? 'async/yield/dynamic boundary: keep thin host adapter' : (inCyc ? 'mutual recursion SCC: migrate cycle together in wave ' + wv : (srec ? 'direct recursion: migrate with bounded loop/stack in wave ' + wv : (rec.unresolved_calls ? 'unresolved in-repo call: verify callees before migrating in wave ' + wv : (wv === 0 ? 'wave 0 leaf: migrate first (zero internal callees)' : 'wave ' + wv + ' caller: migrate after lower-wave callees land'))));\n"
-      "  const row = { id: fid, name: rec.name, file: rec.file, line: rec.line, loc: rec.loc, nparams: rec.nparams, typed_params: 0,\n"
+      "  const row = { id: fid, name: rec.name, file: rec.file, line: rec.line, loc: rec.loc, nparams: rec.nparams, typed_params: 0, params: rec.params, return_annotation: rec.return_annotation,\n"
       "    has_loop: rec.has_loop, is_async: rec.is_async, has_yield: rec.has_yield, has_dynamic: rec.has_dynamic,\n"
-      "    self_recursive: srec, unresolved_calls: rec.unresolved_calls, scc_size: comp.length, scc_members: comp, wave: wv, in_cycle: inCyc, grade, callees, callers,\n"
+      "    self_recursive: srec, unresolved_calls: rec.unresolved_calls, scc_size: comp.length, scc_members: comp, wave: wv, call_wave: sccCallWave.get(cid), wave_reason: wv === 0 ? 'leaf' : (sccCallWave.get(cid) === 0 ? 'unresolved-calls' : (comp.some(u => nodes.get(u).unresolved_calls) ? 'callees-and-unresolved-calls' : 'callees')), in_cycle: inCyc, grade, callees, callers,\n"
       "    callee_count: callees.length, caller_count: callers.length, external_calls: rec.external_calls, advice };\n"
       "  rows.push(row); rowById.set(fid, row);\n"
       "  if (!wmap.has(wv)) wmap.set(wv, []); wmap.get(wv).push(row);\n"
@@ -1903,29 +2123,162 @@
       "  const comp = sccs[cid], mrows = comp.map(u => rowById.get(u)).sort(cmp);\n"
       "  if (mrows.some(r => r.grade === 'D')) continue;\n"
       "  const p = mrows[0], isLeaf = sccWave.get(cid) === 0 && comp.length === 1 && !p.self_recursive && !p.unresolved_calls;\n"
-      "  units.push({ wave: sccWave.get(cid), scc_size: comp.length, is_leaf: isLeaf, members: comp,\n"
+      "  units.push({ wave: sccWave.get(cid), call_wave: sccCallWave.get(cid), wave_reason: p.wave_reason, scc_size: comp.length, is_leaf: isLeaf, members: comp,\n"
       "    primary_id: p.id, primary_name: p.name, primary_file: p.file, grade: p.grade });\n"
       "}\n"
       "units.sort((a, b) => a.wave - b.wave || (a.is_leaf === b.is_leaf ? 0 : (a.is_leaf ? -1 : 1)) || go[a.grade] - go[b.grade] || a.primary_id.localeCompare(b.primary_id));\n"
-      "const wavesOut = Array.from(wmap.keys()).sort((a, b) => a - b).map(wv => { const wr = wmap.get(wv).sort(cmp); return { wave: wv, count: wr.length, functions: wr.slice(0, 12).map(r => r.id) }; });\n"
+      "const wavesOut = Array.from(wmap.keys()).sort((a, b) => a - b).map(wv => { const wr = wmap.get(wv).sort(cmp); return { wave: wv, count: wr.length, functions: wr.map(r => r.id) }; });\n"
       "const out = { mode: 'static-leaf-first', target: tgtLabel || 'node', repo, files_scanned: scannedCount,\n"
       "  skipped_files: skippedFiles, total_functions: rows.length,\n"
       "  leaf_count: rows.filter(r => r.grade !== 'D' && r.wave === 0 && !r.in_cycle && !r.self_recursive && !r.unresolved_calls).length,\n"
       "  wave_count: wavesOut.length, cycle_count: cycleCount, waves: wavesOut,\n"
-      "  actionable_units: units.slice(0, 25), candidates: rows.slice(0, 25), coalesce_seams: [] };\n"
+      "  diagnostics: DIAGS.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.construct.localeCompare(b.construct)),\n"
+      "  resolver_coverage: { ...COV, resolved_percent: COV.imports ? Math.round(1000 * (COV.in_repo + COV.external) / COV.imports) / 10 : 100.0 },\n"
+      "  internal_edges: rows.reduce((n, r) => n + r.callees.length, 0), unresolved_call_nodes: rows.filter(r => r.unresolved_calls).length,\n"
+      "  call_coverage: { ...CCV, call_sites: CCV.internal + CCV.external + CCV.unresolved, resolved_percent: (CCV.internal + CCV.external + CCV.unresolved) ? Math.round(1000 * (CCV.internal + CCV.external) / (CCV.internal + CCV.external + CCV.unresolved)) / 10 : 100.0 },\n"
+      "  nodes: rows, actionable_units: units, candidates: rows.slice(0, 25), coalesce_seams: [] };\n"
       "fs.writeFileSync(outJson, JSON.stringify(out), 'utf8');\n"))
 
-  ;; Runs pure static bottom-up leaf-first call-graph scan (executes zero target code) for gradual wholesale migration.
-  (def run-static-scan ((target str) (host-bin str) (repo-dir str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (let ((is-py (or (equal target "python") (equal target "py")))
-          (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
-                       (equal target "ts") (equal target "typescript")
-                       (equal target "wasm") (equal target "wasm32"))))
+  ;; Counts `*` bytes in s0[i..n), since an alias pattern may carry at most one capture.
+  (def- count-stars ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (count-stars s0 (fx+ i 1) n (if (fx= (at s0 i) 42) (fx+ acc 1) acc))))
+
+  ;; True when every byte of s0[i..n) is printable ASCII other than a quote or backslash.
+  (def- config-str-loop ((s0 str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((or (fx< (at s0 i) 32) (fx> (at s0 i) 126) (fx= (at s0 i) 34) (fx= (at s0 i) 92)) nil)
+      (t (config-str-loop s0 (fx+ i 1) n))))
+
+  ;; Returns why one alias pattern and target pair is invalid, or "" when the pair is usable.
+  (def- alias-entry-err ((pat str) (tgt str) (ext bool)) -> str
+    (let ((ps (count-stars pat 0 (len pat) 0))
+          (ts (count-stars tgt 0 (len tgt) 0)))
+      (cond
+        ((or (fx= (len pat) 0) (not (config-str-loop pat 0 (len pat))))
+         "alias pattern must be a nonempty printable string")
+        ((or (s/starts-with pat ".") (s/starts-with pat "/"))
+         (cat "alias pattern must name a bare specifier, not a relative or absolute path: " pat))
+        ((fx> ps 1)
+         (cat "alias pattern may contain at most one *: " pat))
+        ((and (not ext) (or (fx= (len tgt) 0) (not (config-str-loop tgt 0 (len tgt)))))
+         (cat "alias target for " pat " must be a nonempty printable string or the symbol external"))
+        ((and (not ext) (not (fx= ps ts)))
+         (cat "alias target for " pat " must contain exactly as many * captures as the pattern"))
+        (t ""))))
+
+  ;; Parses `(alias "pattern" "target"|external)` entries fail-closed into #(ok pairs-vec err).
+  (def- parse-alias-entries ((xs any) (seen (map str bool)) (acc (vec any))) -> (vec any)
+    (cond
+      ((null xs) (vec t acc ""))
+      ((not (pairp xs)) (vec nil acc "aliases must be a proper list"))
+      (t
+       (let ((item (car xs)))
+         (if (or (not (pairp item)) (not (eq (car item) 'alias))
+                 (not (pairp (cdr item))) (not (pairp (cdr (cdr item))))
+                 (not (null (cdr (cdr (cdr item))))))
+           (vec nil acc "each alias must have shape (alias \"pattern\" \"target\") or (alias \"pattern\" external)")
+           (let* ((raw-pat (car (cdr item)))
+                  (raw-tgt (car (cdr (cdr item))))
+                  (pat (if (stringp raw-pat) raw-pat ""))
+                  (ext (eq raw-tgt 'external))
+                  (tgt (if (stringp raw-tgt) raw-tgt ""))
+                  (err (cond
+                         ((not (stringp raw-pat)) "alias pattern must be a string")
+                         ((not (or ext (stringp raw-tgt))) "alias target must be a string or the symbol external")
+                         ((get seen pat) (cat "duplicate alias pattern: " pat))
+                         (t (alias-entry-err pat tgt ext)))))
+             (if (fx> (len err) 0)
+               (vec nil acc err)
+               (parse-alias-entries (cdr xs) (put seen pat t)
+                 (vec-push acc (vec pat (if ext "" tgt)))))))))))
+
+  ;; Parses `(exclude "pattern" ...)` strings fail-closed into #(ok patterns-vec err).
+  (def- parse-exclude-entries ((xs any) (acc (vec any))) -> (vec any)
+    (cond
+      ((null xs) (vec t acc ""))
+      ((not (pairp xs)) (vec nil acc "exclude must be a proper list"))
+      ((not (stringp (car xs))) (vec nil acc "exclude patterns must be strings"))
+      ((or (fx= (len (car xs)) 0) (not (config-str-loop (car xs) 0 (len (car xs))))
+           (s/starts-with (car xs) "/") (s/starts-with (car xs) "../") (equal (car xs) ".."))
+       (vec nil acc (cat "exclude pattern must be a repo-relative path pattern: " (car xs))))
+      (t (parse-exclude-entries (cdr xs) (vec-push acc (car xs))))))
+
+  ;; Walks `(scan ...)` clauses into #(ok aliases excludes err), one aliases and one exclude clause at most.
+  (def- parse-scan-clauses-loop ((cs any) (aliases (vec any)) (excludes (vec any))
+                                 (seen-a bool) (seen-e bool)) -> (vec any)
+    (cond
+      ((null cs) (vec t aliases excludes ""))
+      ((or (not (pairp cs)) (not (pairp (car cs))))
+       (vec nil aliases excludes "scan config clauses must be (aliases ...) or (exclude ...)"))
+      ((eq (car (car cs)) 'aliases)
+       (if seen-a
+         (vec nil aliases excludes "scan config allows exactly one (aliases ...) clause")
+         (let ((r (parse-alias-entries (cdr (car cs)) (make-map) (vec))))
+           (if (at r 0)
+             (parse-scan-clauses-loop (cdr cs) (at r 1) excludes t seen-e)
+             (vec nil aliases excludes (at r 2))))))
+      ((eq (car (car cs)) 'exclude)
+       (if seen-e
+         (vec nil aliases excludes "scan config allows exactly one (exclude ...) clause")
+         (let ((r (parse-exclude-entries (cdr (car cs)) (vec))))
+           (if (at r 0)
+             (parse-scan-clauses-loop (cdr cs) aliases (at r 1) seen-a t)
+             (vec nil aliases excludes (at r 2))))))
+      (t (vec nil aliases excludes "scan config clauses must be (aliases ...) or (exclude ...)"))))
+
+  ;; Extracts aliases and excludes from one `(scan ...)` form, allowing no clauses at all.
+  (def- parse-scan-clauses ((cs any)) -> (vec any)
+    (parse-scan-clauses-loop cs (vec) (vec) nil nil))
+
+  ;; Loads the migration config at path into #(ok config-json err); an empty path means no config.
+  (def- load-scan-config ((path str)) -> (vec any) (!fs-ro !try)
+    (cond
+      ((fx= (len path) 0) (vec t "{\"aliases\": [], \"excludes\": []}" ""))
+      ((fx= (len (s/trim (sh/read-file-or path ""))) 0)
+       (vec nil "{\"aliases\": [], \"excludes\": []}" (cat "scan config is empty or unreadable: " path)))
+      (t
+       (let ((pr (xa-try (lambda () (parse-lisp (sh/read-file-or path ""))))))
+         (cond
+           ((not (eq (at pr 0) 'ok))
+            (vec nil "{\"aliases\": [], \"excludes\": []}" (cat "syntax error in scan config: " path)))
+           ((or (not (pairp (at pr 1))) (not (null (cdr (at pr 1)))))
+            (vec nil "{\"aliases\": [], \"excludes\": []}" "scan config must contain exactly one (alien-migrate ...) form"))
+           (t
+            (let ((form (car (at pr 1))))
+              (cond
+                ((or (not (pairp form)) (not (eq (car form) 'alien-migrate)))
+                 (vec nil "{\"aliases\": [], \"excludes\": []}" "scan config top-level form must be (alien-migrate (scan (aliases ...)))"))
+                ((null (cdr form)) (vec t "{\"aliases\": [], \"excludes\": []}" ""))
+                ((or (not (pairp (cdr form))) (not (null (cdr (cdr form))))
+                     (not (pairp (car (cdr form)))) (not (eq (car (car (cdr form))) 'scan)))
+                 (vec nil "{\"aliases\": [], \"excludes\": []}" "scan config allows exactly one (scan ...) clause"))
+                (t
+                 (let ((ar (parse-scan-clauses (cdr (car (cdr form))))))
+                   (if (at ar 0)
+                     (vec t (j/encode (put (put (make-map) "aliases" (at ar 1)) "excludes" (at ar 2))) "")
+                     (vec nil "{\"aliases\": [], \"excludes\": []}" (cat "invalid scan config " path ": " (at ar 3))))))))))))))
+
+  ;; Runs pure static leaf-first scan with an explicit migration config path ("" discovers alien-migrate.sexp).
+  (def run-static-scan-config ((target str) (host-bin str) (repo-dir str) (cfg-path str) (exclude-csv str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((is-py (or (equal target "python") (equal target "py")))
+           (is-node (or (equal target "node") (equal target "js") (equal target "javascript")
+                        (equal target "ts") (equal target "typescript")
+                        (equal target "wasm") (equal target "wasm32")))
+           (found (sh/path-join repo-dir "alien-migrate.sexp"))
+           (cfg-eff (cond ((fx> (len cfg-path) 0) cfg-path) ((sh/file-p found) found) (t "")))
+           (cfg-r (if (and (fx> (len cfg-path) 0) (not (sh/file-p cfg-path)))
+                    (vec nil "{\"aliases\": [], \"excludes\": []}" (cat "scan config not found: " cfg-path))
+                    (load-scan-config cfg-eff))))
       (cond
         ((not (or is-py is-node))
          (vec nil (cat "scan target '" target "' is planned; implemented targets are python, node, and wasm") (map)))
         ((not (sh/dir-p repo-dir))
          (vec nil (cat "scan repo directory not found: " repo-dir) (map)))
+        ((not (at cfg-r 0))
+         (vec nil (at cfg-r 2) (map)))
         (t
          (let* ((bin (bld/resolve-host-bin host-bin))
                 (canon-tgt (if (or (equal target "wasm") (equal target "wasm32")) "wasm" "node"))
@@ -1933,11 +2286,16 @@
            (if (or (fx= (len tmp) 0) (not (sh/dir-p tmp)))
              (vec nil "failed to create scan temporary directory (check TMPDIR)" (map))
              (let* ((out-j (sh/path-join tmp "static_scan.json"))
-                    (r (if is-py
-                         (sh/exec-cmd (list bin "-I" "-c" (cat (static-scan-py-p1) (static-scan-py-p1a) (static-scan-py-p1b) (static-scan-py-p2) (static-scan-py-p2a) (static-scan-py-p2b) (static-scan-py-p3))
-                                            repo-dir out-j) "")
-                         (sh/exec-cmd (list bin "-e" (cat (static-scan-node-p1) (static-scan-node-p2) (static-scan-node-p2a) (static-scan-node-p2b) (static-scan-node-p2c) (static-scan-node-p3) (static-scan-node-p3b))
-                                            repo-dir out-j canon-tgt) "")))
+                    (cfg-j (sh/path-join tmp "scan_aliases.json"))
+                    (wc (sh/write-atomic cfg-j (at cfg-r 1) nil))
+                    (r (cond
+                         ((not wc) (vec 1 "" "failed to write the scan alias config"))
+                         (is-py
+                          (sh/exec-cmd (list bin "-I" "-c" (cat (static-scan-py-diag) (static-scan-py-p1) (static-scan-py-p1a) (static-scan-py-p1b) (static-scan-py-p2) (static-scan-py-p2a) (static-scan-py-p2b) (static-scan-py-p3))
+                                             repo-dir out-j cfg-j exclude-csv) ""))
+                         (t
+                          (sh/exec-cmd (list bin "-e" (cat (static-scan-node-diag) (static-scan-node-p1) (static-scan-node-p2) (static-scan-node-p2a) (static-scan-node-p2b) (static-scan-node-p2c) (static-scan-node-p3) (static-scan-node-p3b))
+                                             repo-dir out-j canon-tgt cfg-j exclude-csv) ""))))
                     (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))
                     (_rm (sh/rm-rf tmp)))
                (if (not (fx= (at r 0) 0))
@@ -1945,7 +2303,11 @@
                  (let ((dec (j/decode (s/trim raw-j))))
                    (if (not (eq (car dec) 'ok))
                      (vec nil "failed to decode static scan JSON output" (map))
-                     (vec t "ok" (cdr dec))))))))))))
+                     (vec t "ok" (cdr dec) raw-j)))))))))))
+
+  ;; Runs pure static leaf-first scan, discovering alien-migrate.sexp at the repo root when one exists.
+  (def run-static-scan ((target str) (host-bin str) (repo-dir str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (run-static-scan-config target host-bin repo-dir "" ""))
 
   ;; Runs profile-guided seam discovery for target (python or node) over repo-dir using workload snippet.
   (def run-scan ((target str) (host-bin str) (repo-dir str) (workload str) (host-path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
@@ -1977,7 +2339,7 @@
                  (let ((dec (j/decode (s/trim raw-j))))
                    (if (not (eq (car dec) 'ok))
                      (vec nil "failed to decode scan JSON output" (map))
-                     (vec t "ok" (cdr dec))))))))))))
+                     (vec t "ok" (cdr dec) raw-j)))))))))))
 
   ;; Formats candidate rows into crisp bullet items (calls for Python cProfile, samples for Node V8 profiler).
   (def- fmt-candidate-rows ((rows (vec any)) (i i64) (n i64) (is-node bool) (acc (list str))) -> (list str)
@@ -2051,6 +2413,18 @@
         (fmt-wave-summary ws (fx+ i 1) n
           (cons (cat "- Wave " (str wv) label ": " (str cnt) " function(s)" preview "\n") acc)))))
 
+  ;; Formats the shown static-scan diagnostics; the JSON array always holds all of them.
+  (def- fmt-diagnostics ((ds (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (let ((d (at ds i)))
+        (fmt-diagnostics ds (fx+ i 1) n
+          (cons (cat "- [" (j/jget-str d "kind" "?") "] " (j/jget-str d "file" "") ":"
+                     (str (j/jget-int d "line" 0)) " " (j/jget-str d "construct" "") "\n"
+                     "  - Why: " (j/jget-str d "reason" "") "\n"
+                     "  - Override: " (j/jget-str d "override" "") "\n")
+                acc)))))
+
   ;; Formats decoded scan JSON map (static leaf-first or profiled) into a clean ASCII bullet report.
   (def format-scan-report ((m (map str any))) -> str
     (if (equal (j/jget-str m "mode" "") "static-leaf-first")
@@ -2063,15 +2437,40 @@
              (cc (j/jget-int m "cycle_count" 0))
              (ws (j/jget-vec m "waves" (vec)))
              (cands (j/jget-vec m "candidates" (vec)))
+             (diags (j/jget-vec m "diagnostics" (vec)))
+             (cov (j/jget-map m "resolver_coverage" (make-map)))
+             (ccov (j/jget-map m "call_coverage" (make-map)))
              (a1 (list (cat "=== alien-migrate Static Leaf-First Migration Scan (target=" tgt ") ===\n"
                             "- Target repo: " repo "\n"
                             "- Files scanned: " (str fs) "\n"
                             "- Functions discovered: " (str tf) " (" (str lc) " Wave-0 pure leaves across "
-                            (str wc) " wave(s), " (str cc) " mutual-recursion SCC(s))\n\n"
+                            (str wc) " wave(s), " (str cc) " mutual-recursion SCC(s))\n"
+                            "- Resolver coverage: " (s/fmt-f64-1 (j/jget-f64 cov "resolved_percent" 100.0))
+                            "% of " (str (j/jget-int cov "imports" 0)) " import(s) resolved ("
+                            (str (j/jget-int cov "in_repo" 0)) " in repo, "
+                            (str (j/jget-int cov "external" 0)) " external, "
+                            (str (j/jget-int cov "unresolved" 0)) " unresolved)\n"
+                            "- Call coverage: " (s/fmt-f64-1 (j/jget-f64 ccov "resolved_percent" 100.0))
+                            "% of " (str (j/jget-int ccov "call_sites" 0)) " call site(s) resolved ("
+                            (str (j/jget-int ccov "internal" 0)) " internal, "
+                            (str (j/jget-int ccov "external" 0)) " external, "
+                            (str (j/jget-int ccov "unresolved" 0)) " unresolved; "
+                            (str (j/jget-int m "internal_edges" 0)) " internal edge(s), "
+                            (str (j/jget-int m "unresolved_call_nodes" 0)) " node(s) with unresolved calls)\n\n"
                             "Bottom-Up Wholesale Migration Waves:\n")))
              (a2 (fmt-wave-summary ws 0 (len ws) a1))
-             (a3 (cons "\nPrioritized Leaf-First Migration Order:\n" a2)))
-        (concat-rev (fmt-static-rows cands 0 (len cands) a3)))
+             (a3 (cons "\nPrioritized Leaf-First Migration Order:\n" a2))
+             (a4 (fmt-static-rows cands 0 (len cands) a3))
+             (shown (if (fx> (len diags) 100) 100 (len diags)))
+             (a5 (cons (cat "\nDiagnostics (" (str (len diags)) "):\n"
+                            (cond
+                              ((fx= (len diags) 0) "- none: every import and call edge was resolved or confirmed external\n")
+                              ((fx> (len diags) 100)
+                               (cat "- showing the first 100 of " (str (len diags))
+                                    "; the JSON diagnostics array holds all of them (use --json)\n"))
+                              (t "")))
+                       a4)))
+        (concat-rev (fmt-diagnostics diags 0 shown a5)))
       (let* ((tgt (j/jget-str m "target" "python"))
              (is-node (or (equal tgt "node") (equal tgt "wasm")))
              (repo (j/jget-str m "repo" ""))
