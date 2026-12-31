@@ -53,6 +53,25 @@
 (def- tool-err-p ((r any)) -> bool
   (and (mapp r) (j/jget-bool (j/jget-map r "result" (make-map)) "isError" nil)))
 
+;; Decodes a tool response's JSON text into a map, or an empty map when it isn't one.
+(def- tool-json ((r any)) -> (map str any)
+  (if (not (mapp r))
+    (make-map)
+    (let* ((cont (j/jget-vec (j/jget-map r "result" (make-map)) "content" (vec)))
+           (txt (if (fx> (len cont) 0) (j/jget-str (at cont 0) "text" "") ""))
+           (d (j/decode txt)))
+      (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (make-map)))))
+
+;; Builds functions f(i)..f(n-1) as a call chain, so n functions give n waves in one file.
+(def- chain-src ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (s/join-nonempty (reverse acc) "")
+    (chain-src (fx+ i 1) n
+      (cons (if (fx= i 0)
+              "def f0(x):\n    return x\n"
+              (cat "def f" (str i) "(x):\n    return f" (str (fx- i 1)) "(x)\n"))
+            acc))))
+
 ;; Checks that tools/list exposes all 12 tools, compact schema, and explicit JSON boolean readOnly/destructive/openWorld annotations.
 (def- check-tools-list-loop ((ts (vec any)) (i i64) (n i64)) -> bool
   (if (fx>= i n)
@@ -137,7 +156,12 @@
          (_w4 (sh/write-atomic (sh/path-join pdir "stats_s.als")
                 (sh/read-file-or "examples/math_stats/stats_s.als" "") nil))
          (_w5 (sh/write-atomic (sh/path-join pdir "migrate.sexp")
-                (sh/read-file-or "examples/math_stats/migrate.sexp" "") nil)))
+                (sh/read-file-or "examples/math_stats/migrate.sexp" "") nil))
+         (_m4 (sh/mkdir-p (sh/path-join tmp "chain")))
+         (_w6 (sh/write-atomic (sh/path-join tmp "chain/a.py") (chain-src 0 130 nil) nil))
+         (_m5 (sh/mkdir-p (sh/path-join tmp "cycle")))
+         (_w7 (sh/write-atomic (sh/path-join tmp "cycle/a.py")
+                "def a(x):\n    return b(x) + x.unknown()\ndef b(x):\n    return a(x)\n" nil)))
     (vec rdir refd pdir)))
 
 ;; Builds the JSON-RPC 2.0 request stream exercising all 17 MCP tools, prompts, and negative controls.
@@ -238,7 +262,14 @@
     (req-line 37 "tools/call" (call-params "migrate_status" (put (make-map) "repo" rdir)))
     (req-line 38 "tools/call" (call-params "migrate_accept" (put (make-map) "repo" rdir)))
     (req-line 39 "tools/call" (call-params "migrate_scan" (put (put (make-map) "repo" rdir) "exclude" "work.py")))
-    (req-line 40 "tools/call" (call-params "migrate_scan" (put (put (put (make-map) "repo" rdir) "workload" "1+1") "exclude" "work.py")))))
+    (req-line 40 "tools/call" (call-params "migrate_scan" (put (put (put (make-map) "repo" rdir) "workload" "1+1") "exclude" "work.py")))
+    (req-line 41 "tools/call" (call-params "migrate_scan" (put (make-map) "repo" (sh/path-join tmp "chain"))))
+    (req-line 42 "tools/call" (call-params "migrate_scan" (put (make-map) "repo" (sh/path-join tmp "cycle"))))
+    (req-line 43 "tools/call" (call-params "migrate_scan" (put (put (make-map) "repo" rdir) "static" (j/json-bool nil))))
+    (req-line 44 "tools/call" (call-params "migrate_bench"
+                                (put (put (put (put (put (make-map)
+                                  "out" mout) "fn" "dot_f64") "setup" "x = 1")
+                                  "baseline_stmt" "x") "alien_stmt" "x")))))
 
 ;; Verifies core MCP initialize, ping, tools/list, prompts, and primary tool call responses (ids 1..20).
 (def- verify-mcp-core ((pr (vec any)) (rs (vec any)) (has-pit bool) (sout str) (iout str) (pj str)) -> bool (!io !fs-ro)
@@ -267,7 +298,7 @@
                    (and (tool-err-p r16) (s/contains (j/encode r16) "alien-pit binary not found")))))
     (and
       (chk (fx= (at pr 0) 0) "mcp server: exits 0 cleanly on EOF")
-      (chk (fx= (len rs) 43) (cat "mcp framing: 43 responses (notification emitted none), got " (str (len rs))))
+      (chk (fx= (len rs) 47) (cat "mcp framing: 47 responses (notification emitted none), got " (str (len rs))))
       (chk (and (mapp r1) (equal (j/jget-str (j/jget-map (j/jget-map r1 "result" (make-map)) "serverInfo" (make-map)) "name" "") "alien-migrate"))
            "mcp initialize: returns serverInfo alien-migrate")
       (chk (and (mapp r2) (has r2 "result")) "mcp ping: returns empty result")
@@ -321,7 +352,11 @@
          (r37 (find-by-id rs 37 0 (len rs)))
          (r38 (find-by-id rs 38 0 (len rs)))
          (r39 (find-by-id rs 39 0 (len rs)))
-         (r40 (find-by-id rs 40 0 (len rs))))
+         (r40 (find-by-id rs 40 0 (len rs)))
+         (deep (tool-json (find-by-id rs 41 0 (len rs))))
+         (cyc (tool-json (find-by-id rs 42 0 (len rs))))
+         (r43 (find-by-id rs 43 0 (len rs)))
+         (r44 (find-by-id rs 44 0 (len rs))))
     (and
       (chk (s/contains (at pr 1) "-32700") "mcp negative: invalid JSON returns -32700")
       (chk (and (mapp r17) (fx= (j/jget-int (j/jget-map r17 "error" (make-map)) "code" 0) -32601))
@@ -376,7 +411,23 @@
       (chk (tool-ok-contains-p r37 "Drift since the plan: none")
            "mcp ledger: migrate_status reports a clean rescan")
       (chk (tool-err-p r38)
-           "mcp ledger: migrate_accept refuses to run without receipts"))))
+           "mcp ledger: migrate_accept refuses to run without receipts")
+      (chk (and (fx= (len (j/jget-vec deep "call_waves" (vec))) 100)
+                (fx= (len (j/jget-vec deep "waves" (vec))) 100)
+                (fx= (j/jget-int deep "call_waves_shown" 0) 100)
+                (fx= (j/jget-int deep "waves_shown" 0) 100)
+                (fx= (j/jget-int deep "call_wave_count" 0) 130)
+                (fx= (j/jget-int deep "wave_count" 0) 130)
+                (fx= (j/jget-int (j/jget-map deep "call_waves_tail" (make-map)) "wave_rows" 0) 30)
+                (fx= (j/jget-int (j/jget-map deep "call_waves_tail" (make-map)) "count" 0) 30)
+                (fx= (j/jget-int (j/jget-map deep "call_waves_tail" (make-map)) "last_wave" 0) 129)
+                (fx= (j/jget-int (j/jget-map deep "waves_tail" (make-map)) "count" 0) 30)
+                (fx= (j/jget-int cyc "unresolved_call_nodes" 0) 1)
+                (fx= (j/jget-int (at (j/jget-vec cyc "call_waves" (vec (make-map))) 0) "unresolved_nodes" 0) 1)
+                (tool-err-p r43) (tool-err-p r44)
+                (s/contains (at pr 1) "static=false requires workload")
+                (s/contains (at pr 1) "bench receipt binding needs spec, out, and fn together"))
+           "mcp v0.7.0: deep graphs bound wave rows with an honest tail, unresolved counts agree, and static=false or a partial bench binding is refused like the CLI"))))
 
 ;; Runs all MCP protocol, prompt, tool, and negative-control checks.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)

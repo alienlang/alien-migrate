@@ -30,8 +30,8 @@ dropping an explanation would recreate the exact problem this contract
 exists to remove, so the display bound is stated rather than implied.
 
 - `kind` is one of `alias-map-unreadable`, `unresolved-import`,
-  `unresolved-call`, `unresolved-class-base`, `dynamic-construct`, or
-  `skipped-file`.
+  `unresolved-call`, `unresolved-class-base`, `dynamic-construct`,
+  `duplicate-definition`, or `skipped-file`.
 - `file` and `line` locate the construct with a repo-relative path and a
   one-based line. Import diagnostics point at the import or `require` site,
   call diagnostics point at the call site, and alias-map diagnostics point
@@ -54,10 +54,25 @@ imports, and it's 100.0 when a repo has no imports to resolve.
 The JSON graph is complete, whatever the repo's size. Only the human view
 keeps a cap, and it says so in its shape rather than hiding the rest.
 
-- `nodes` holds every function the scan found, in the same row shape and
+- `nodes` holds every node the scan found, in the same row shape and
   migration order as `candidates`, so its length always equals
   `total_functions`. Callees, callers, and `scc_members` are never cut, and
-  every id they name is itself a row in `nodes`.
+  every id they name is itself a row in `nodes`. One node stands for each
+  qualified name in a file, though, so a repeated definition isn't a second
+  node. A Python property and its setter, a TS getter and its setter, and
+  plain redefinitions are unsupported as separate nodes: each collision gets
+  a `duplicate-definition` diagnostic naming the other line, `total_functions`
+  counts graph nodes rather than definitions, and edits to the definition
+  that didn't stand aren't tracked by the ledger. Python keeps the later
+  definition and JS keeps the earlier one, which is what the diagnostic says.
+  Rename or split the definitions when each one needs its own node.
+- `line` and `loc` bound the source span a consumer hashes or shows.
+  Decorators sit inside it in both languages. A JS or TS block body ends at
+  its last body token, so a closing brace on its own line isn't included,
+  while an expression body ends at its last expression token. A multi-line
+  string or template literal counts through its closing quote or backtick,
+  with or without a semicolon, so a template that ends a body isn't cut at
+  its last interpolation.
 - `actionable_units` holds every actionable component, each wave lists all
   of its functions, and `diagnostics` is whole. `candidates` keeps the first
   25 rows as the display view that the text report and older consumers use,
@@ -108,12 +123,19 @@ alone.
   `unresolved-calls`, `callees`, or `callees-and-unresolved-calls`. A
   consumer building a work queue should order by `call_wave` and treat
   `unresolved-calls` nodes as unknowns to verify, not as the first ring of
-  callers. Actionable units carry the same two fields.
+  callers. Actionable units carry the same two fields. The reason describes
+  placement between components only, so a self-recursive function or a pure
+  mutual-recursion component with no outside callees says `leaf` even though
+  it isn't a pure leaf. Read `in_cycle`, `self_recursive`, `is_leaf`, and
+  `leaf_count` for that claim, and don't widen the reason into one.
 - `call_coverage` counts call sites as internal, external, or unresolved,
   with their total and resolved percent, alongside `internal_edges` (unique
   callee edges) and `unresolved_call_nodes`. Plain argument and reference
   mentions aren't call sites, while callbacks are, so the percent has an
-  honest denominator.
+  honest denominator. Repeated calls on one line are repeated sites in both
+  languages, even though their diagnostics collapse, and a site with any
+  unresolved branch counts as unresolved rather than resolved by its
+  confirmed target.
 - Wave 0 leaves have zero internal callees, no unresolved calls, no cycle,
   and no async, yield, or dynamic boundary.
 - Any unresolved call pushes its whole strongly connected component to at
@@ -132,6 +154,8 @@ works the same way when a setup falls outside the documented grammar.
 The scanner reads `alien-migrate.sexp` at the repo root when it exists, and
 `scan --config <path>` points at a config somewhere else. A malformed config
 fails the scan with a clear error rather than falling back to guessing.
+Config symbols fold case, so `EXTERNAL` means `external`, while strings keep
+the case they're written in.
 
 ```lisp
 (alien-migrate
@@ -171,10 +195,17 @@ call, stated once:
 
 - `(exclude "tests" "bench/*" "*.test.ts")` in the same `(scan ...)` form
   drops matching paths, and `scan --exclude tests,bench` adds patterns for
-  one run. A pattern matches a repo-relative path or any leading directory
-  of it, `*` crosses slashes, and `?` matches one character. Excluded files
-  aren't scanned, aren't counted as skipped, and don't contribute configs,
-  so an excluded test config can't demote a real import either.
+  one run. Both sources and both languages use one glob rule, normalized
+  before either scanner sees it. A comma-separated item is trimmed, leading
+  `./` segments and trailing slashes come off, and a pattern then matches a
+  repo-relative path or any leading directory of it. Only `*`, which crosses
+  slashes, and `?`, which matches one character, are special. Brackets and
+  every other character are literal, so `src/[1].py` names that file rather
+  than a character class. An empty, absolute, or escaping pattern such as
+  `../elsewhere` or `./../elsewhere` fails the scan from the config, the CLI,
+  and MCP alike. Excluded files aren't scanned, aren't counted as skipped,
+  and don't contribute configs, so an excluded test config can't demote a
+  real import either.
 - There's no include list. Excluding the noise keeps the default honest,
   and scanning a package directory directly still works when that's the
   real boundary.
@@ -190,13 +221,15 @@ Supported constructs:
 
 - Direct top-level functions, async functions, classes, and the direct
   methods of those classes become graph nodes. Decorators and argument
-  defaults count as part of the function that carries them.
+  defaults count as part of the function that carries them, including its
+  `line`/`loc` span and the calls its decorators make.
 - Nested functions, lambdas, and nested classes aren't separate nodes, but
   their bodies are scanned and their calls belong to the enclosing function.
   Local scopes, parameters, and local imports are tracked per scope.
-- Absolute imports, relative imports at any level, `as` bindings, and star
-  imports all resolve through the repo's module index. The index understands
-  packages with `__init__.py`, namespace-style directories, a leading `src.`
+- Absolute imports, relative imports at any level inside the package, `as`
+  bindings, and star imports all resolve through the repo's module index.
+  The index understands packages with `__init__.py`, namespace-style
+  directories, a leading `src.`
   or `lib.` prefix, package roots, and sibling modules in the same directory.
 - Guarded module imports inside `if`, `try`, `with`, and `match` count every
   branch, because static scan can't know which branch a deployment takes.
@@ -232,8 +265,12 @@ Refused with a diagnostic:
   get their own unresolved diagnostics, so the loss is visible at both ends.
 - An import whose module or named symbol can't be found in the repo and can't
   be confirmed external gets an `unresolved-import` diagnostic. That covers
-  missing relative modules, missing names in an existing module, generated
-  modules that aren't on disk, and C extensions with no Python source.
+  missing relative modules, a relative level that escapes past the repo or
+  package root, missing names in an existing module, a re-export chain that's
+  broken or past 32 levels, generated modules that aren't on disk, and C
+  extensions with no Python source. Coverage resolves imported names rather
+  than trusting the first module that mentions them, so a long chain can't
+  report 100% while its call refuses.
 - Calls the resolver can't confirm get an `unresolved-call` diagnostic at the
   call site. The usual cases are methods on parameters and other unknown
   receivers, missing attributes on known classes, calls of call results or
@@ -284,7 +321,11 @@ Supported constructs:
   methods in a top-level declaration, classes with direct methods and arrow
   fields, default exports, `module.exports`, and `exports.name` become
   nodes. Decorators, overload signatures without bodies, and ambient
-  declarations don't.
+  declarations don't become nodes of their own, although ordinary class
+  member decorators (`@twice`, `@a.b(1) @c`, a computed tail) sit inside the
+  method or arrow field span they decorate. A class decorator doesn't enter
+  every method span, and decorator expressions aren't call edges, so a
+  decorating wrapper needs the same hand check as other hidden work.
 - Static string-literal imports with default, named, renamed, namespace, or
   side-effect form resolve at the top level, and literal `require` resolves
   at the top level and inside functions. Type-only imports resolve like value
@@ -312,7 +353,9 @@ Supported constructs:
   a dotted component resolving through its first two parts. Lowercase host
   tags don't produce edges, and JSX in `.js` or `.ts` files isn't lexed as JSX.
 - TypeScript type annotations, generics, and `as` or `satisfies` tails are
-  skipped well enough to find the declarations around them. One simple shape
+  skipped well enough to find the declarations around them, including a
+  function type such as `const f: (s: string) => string = (s) => ...` on a
+  top-level declaration or a class field. One simple shape
   does serve as receiver evidence: a parameter annotated exactly `string`,
   `number`, `boolean`, an array type such as `string[]`, or `Array<...>` is
   proven until something rebinds it, which is what keeps `rtrim(str: string)`
@@ -342,9 +385,11 @@ Refused with a diagnostic:
   `let impl = require("node:os"); if (x) impl = slow;` stay honest.
 - A class base that doesn't resolve to an in-repo class, a built-in, or a
   confirmed external import gets an `unresolved-class-base` diagnostic.
-- Dynamic `import(...)`, `eval(...)`, `new Function(...)`, and `require`
+- Dynamic `import(...)`, `eval(...)`, `new Function(...)`, and bare `require`
   with a non-literal argument get a `dynamic-construct` diagnostic. Inside a
-  scanned function they also keep that function out of Wave 0.
+  scanned function they also keep that function out of Wave 0. A method that
+  happens to be named `require`, such as `obj.require("foo")`, is an ordinary
+  method call instead.
 
 Unsupported, with no detection claim:
 
@@ -393,8 +438,9 @@ The scanner recognizes these config files:
   object, or that imports a known bundler. Alias setups in scripts that never
   mention a bundler by name can escape the scanner, and that blind spot is
   unsupported rather than chased.
-- Relative `extends` targets of recognized configs, followed as JSON inside
-  the repo. TOML and JSON5 configs go through the same JS-shaped lexer, so
+- Relative `extends` targets of recognized configs, followed inside the
+  repo as JSON or JSONC. An extensionless target tries `.json` first and then
+  `.jsonc`. TOML and JSON5 configs go through the same JS-shaped lexer, so
   only their key-shaped text counts.
 
 Within a recognized config, every object key counts as an alias-risk key, and
@@ -414,8 +460,11 @@ reads for keys are these:
   or `config.resolve.alias || {}`, where no declaration of `config` exists in
   the file. Keys added beside the inherited value are still read.
 - Direct writes in ordinary shapes: `config.resolve.alias.react = "..."`,
-  a string bracket assignment, `alias.set("k", ...)`, and literal arguments
-  to `merge`, `push`, or `unshift` on an alias value.
+  a string bracket assignment, `.set("k", ...)` on an inherited bundler chain
+  such as webpack-chain's `config.resolve.alias.set(...)`, and literal
+  arguments to `merge`, `push`, or `unshift` on an alias value. A locally
+  declared `const alias = new Map()` isn't one of these shapes, even with
+  literal `alias.set(...)` calls, so it makes the map opaque.
 - `baseUrl` and `rootDirs`, which put any bare specifier that matches a repo
   file or directory name at risk rather than naming specific keys.
 
@@ -425,9 +474,11 @@ Refused with a diagnostic:
   opaque, and the scanner emits an `alias-map-unreadable` diagnostic at that
   construct. Imported or shared alias objects, spreads of imported values,
   function calls that build aliases, computed keys, concatenated or template
-  `find` values, regex `find` patterns in any spelling, `concat`, `map`, or
-  `flatMap` on an alias array, and identifiers written with unicode escapes
-  all count as unreadable.
+  `find` values inside an alias literal, regex `find` patterns there in any
+  spelling, `concat`, `map`, or `flatMap` on an alias array, and identifiers
+  written with unicode escapes all count as unreadable. A `find:` property
+  elsewhere in the config, such as a test runner's, doesn't make the alias
+  map opaque, although its key still counts as alias risk like every key.
 - `Object.defineProperty`, `defineProperties`, `Reflect.set`, and
   `Reflect.defineProperty` calls that mention `alias` make the map opaque
   with the same diagnostic. The scanner refuses them rather than simulating

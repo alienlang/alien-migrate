@@ -71,8 +71,16 @@ size:
 
 - Counts and coverage first: files, functions, leaves, cycles, internal edges,
   unresolved-call nodes, and import and call coverage with their denominators.
-- Call waves with an unresolved count each, conservative waves as counts only,
-  and totals by `wave_reason`. Order work by `call_wave`, because conservative
+- The first 100 call waves with an unresolved-node count each, the first 100
+  conservative waves as counts only, and totals by `wave_reason`. A deeper
+  graph doesn't grow the reply: `call_wave_count` and `wave_count` keep the
+  true totals, `call_waves_shown` and `waves_shown` say how many rows came
+  back, and a `call_waves_tail` or `waves_tail` bucket collapses the rest
+  into its row count, first and last wave, and node count (plus unresolved
+  nodes for call waves). The tail is null when nothing dropped. Per-wave
+  `unresolved_nodes` counts nodes whose own calls didn't resolve, so the rows
+  and tail sum to `unresolved_call_nodes`, even when a cycle lifts a clean
+  member's `wave_reason`. Order work by `call_wave`, because conservative
   Wave 1 mixes unresolved calls in with true callers.
 - The scanner's 25 display candidates, stripped to scalars. A hub node's edges
   alone can run to thousands, so edges stay in the file.
@@ -93,7 +101,13 @@ to a file as well.
 
 This was measured on webpack rather than argued from sizes. The scan took
 10.01 s, the reply came back at 61,265 bytes, and the file held all 34,472
-nodes and 134,093 diagnostics.
+nodes and 134,093 diagnostics. That timing predates the wave-row bound above,
+which the suite now covers with a synthetic 130-wave chain instead.
+
+Argument refusals match the CLI, too. `static: false` without a `workload`
+doesn't quietly become a static scan, and `migrate_bench` needs `spec`, `out`,
+and `fn` together when it gets any of them, so it can't return a receipt that
+looks bound and isn't.
 
 ## Tool Safety Annotations
 

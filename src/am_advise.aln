@@ -273,15 +273,19 @@
              (cond
                ((mapp seam)
                 (if is-static
-                  (let ((wv (j/jget-int seam "wave" 0))
-                        (sc (j/jget-int seam "scc_size" 1))
-                        (lf (j/jget-bool seam "is_leaf" nil)))
-                    (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", Wave " (str wv)
+                  (let* ((wv (j/jget-int seam "wave" 0))
+                         (sc (j/jget-int seam "scc_size" 1))
+                         (lf (j/jget-bool seam "is_leaf" nil))
+                         (cw (j/jget-int seam "call_wave" wv))
+                         (wr (j/jget-str seam "wave_reason" "unknown")))
+                    (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", call wave " (str cw)
+                         ", wave_reason " wr ", conservative wave " (str wv)
                          (cond
-                           ((fx> sc 1) (cat " SCC (" (str sc) " functions)"))
-                           (lf " leaf")
-                           ((fx= wv 0) " recursive leaf")
-                           (t " caller"))
+                           ((fx> sc 1) (cat "; SCC (" (str sc) " functions)"))
+                           (lf "; confirmed leaf")
+                           ((equal wr "unresolved-calls") "; unknown to verify, not a leaf or a first-ring caller")
+                           ((fx= wv 0) "; recursive function, not a pure leaf")
+                           (t "; caller"))
                          ")"))
                   (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", "
                        (s/fmt-f64-2 (j/jget-f64 seam "cum_ms" 0.0)) " ms inclusive)")))
