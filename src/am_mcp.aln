@@ -1,5 +1,5 @@
 ;;; src/am_mcp.aln -- Pure-Alien stdio JSON-RPC 2.0 MCP server for alien-migrate.
-;;; Exposes 10 convert-and-optimize tools and 2 prompt templates over newline-delimited stdio.
+;;; Exposes the convert-and-optimize and migration-ledger tools and 2 prompt templates over newline-delimited stdio.
 (module am_mcp
   (export run-mcp-server)
   (import str :as s)
@@ -17,6 +17,7 @@
   (import am_init :as ini)
   (import am_pack :as pck)
   (import am_svg :as svg)
+  (import am_ledger :as led)
 
   ;; Returns MCP server semantic version string.
   (def- server-version () -> str "0.6.0")
@@ -26,7 +27,10 @@
     (cat "alien-migrate converts codebase slices to Alien bottom-up from Wave-0 leaves for gradual wholesale migration (100% zero-C across Python, Node.js, and WebAssembly). "
          "Workflow: migrate_doctor -> migrate_scan (static leaf-first default) -> migrate_advise -> migrate_init -> migrate_build (-O2, --verify-ir) -> "
          "migrate_verify (0 mismatches) -> migrate_suite_parity -> migrate_mutate (optional alien-pit gate) -> "
-         "migrate_bench -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render."))
+         "migrate_bench -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render. "
+         "For a migration that outlives a session, migrate_plan freezes the graph into a committable ledger, "
+         "migrate_next hands out one node, migrate_accept records it only against bound verify and bench receipts, "
+         "and migrate_status reports drift."))
 
   ;; Resolves Python executable from tool args, PYTHON3 env, or python3.
   (def- arg-python ((args (map str any))) -> str (!fs-ro !exec)
@@ -86,8 +90,8 @@
                     "openWorldHint" (j/json-bool ow))))
       (put (put (put (put (make-map) "name" name) "description" desc) "inputSchema" schema2) "annotations" ann)))
 
-  ;; Builds the compact tools/list array covering all 13 convert-and-optimize MCP tools.
-  (def- build-tools-list () -> (vec any)
+  ;; Builds the core convert-and-optimize MCP tools.
+  (def- build-core-tools () -> (vec any)
     (vec
       (tool-def "migrate_scan"
         "Static bottom-up leaf-first call-graph scan (default, zero execution), or optional cProfile/V8 scan when workload is supplied."
@@ -142,12 +146,13 @@
         (vec "spec" "dist") nil t t)
       (tool-def "migrate_verify"
         "Run differential fuzzing across semantic cliffs (imports and executes built and reference modules)."
-        (put (put (put (put (put (put (put (make-map)
+        (put (put (put (put (put (put (put (put (make-map)
           "spec" (prop "string" "Path to migrate.sexp manifest"))
           "out" (prop "string" "Build output directory"))
           "ref" (prop "string" "Reference host module name"))
           "ref_dir" (prop "string" "Optional directory containing ref module"))
           "fuzz_cases" (prop "integer" "Number of random fuzz cases (default 200)"))
+          "json_out" (prop "string" "Optional path for the build-bound receipt migrate_accept checks"))
           "python" (prop "string" "Optional Python interpreter path"))
           "node" (prop "string" "Optional Node.js executable path"))
         (vec "spec" "out" "ref") nil t t)
@@ -160,7 +165,10 @@
         (vec "work_dir" "fallback_env" "cmd") nil t t)
       (tool-def "migrate_bench"
         "Run interleaved A/B benchmark reporting medians, p95, CV%, call delta, and host heap delta."
-        (put (put (put (put (put (put (put (put (put (put (put (make-map)
+        (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+          "spec" (prop "string" "Optional manifest; with out and fn, binds the receipt to the build"))
+          "out" (prop "string" "Optional build output directory for receipt binding"))
+          "fn" (prop "string" "Optional export measured, required with spec and out"))
           "setup" (prop "string" "Host setup code"))
           "baseline_stmt" (prop "string" "Baseline host expression"))
           "alien_stmt" (prop "string" "Alien-backed host expression"))
@@ -215,6 +223,60 @@
         "Check server-configured Alien compiler, alien-ir-verify, alien-render, host linker, Python abi3, Node N-API, alien-pit, and zero-C readiness."
         (make-map)
         (vec) t nil nil)))
+
+  ;; Builds the four migration-ledger MCP tools.
+  (def- build-ledger-tools () -> (vec any)
+    (vec
+      (tool-def "migrate_plan"
+        "Freeze the static call graph and waves into a committable ledger; force re-plans and keeps unchanged accepted work."
+        (put (put (put (put (put (put (put (make-map)
+          "repo" (prop "string" "Repository root"))
+          "ledger" (prop "string" "Ledger path (default repo/migration.sexp)"))
+          "target" (prop "string" "python, node, or wasm"))
+          "force" (prop "boolean" "Re-plan an existing ledger"))
+          "include_tests" (prop "boolean" "Treat test files as code"))
+          "python" (prop "string" "Optional Python path"))
+          "node" (prop "string" "Optional Node.js path"))
+        (vec "repo") nil t nil)
+      (tool-def "migrate_next"
+        "Work packet for the next node in wave order: source span, draft contract, tests, render view."
+        (put (put (put (put (put (make-map)
+          "repo" (prop "string" "Repository root"))
+          "ledger" (prop "string" "Ledger path"))
+          "id" (prop "string" "Optional node id instead of the queue head"))
+          "python" (prop "string" "Optional Python path"))
+          "node" (prop "string" "Optional Node.js path"))
+        (vec "repo") t nil nil)
+      (tool-def "migrate_accept"
+        "Record a node as migrated only against verify and bench receipts that match the current build."
+        (put (put (put (put (put (put (put (put (put (put (make-map)
+          "repo" (prop "string" "Repository root"))
+          "ledger" (prop "string" "Ledger path"))
+          "id" (prop "string" "Ledger node id"))
+          "spec" (prop "string" "Path to migrate.sexp"))
+          "out" (prop "string" "Build output directory"))
+          "verify" (prop "string" "Bound verify receipt path"))
+          "bench" (prop "string" "Bound bench receipt path"))
+          "export" (prop "string" "Optional export name when the slice renames it"))
+          "python" (prop "string" "Optional Python path"))
+          "node" (prop "string" "Optional Node.js path"))
+        (vec "repo" "id" "spec" "out" "verify" "bench") nil t nil)
+      (tool-def "migrate_status"
+        "Rescan and report drift, seams remaining, and progress by wave and by lines."
+        (put (put (put (put (make-map)
+          "repo" (prop "string" "Repository root"))
+          "ledger" (prop "string" "Ledger path"))
+          "python" (prop "string" "Optional Python path"))
+          "node" (prop "string" "Optional Node.js path"))
+        (vec "repo") t nil nil)))
+
+  ;; Appends a vector of tools onto another in order.
+  (def- append-tools ((xs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len xs)) acc (append-tools xs (fx+ i 1) (vec-push acc (at xs i)))))
+
+  ;; Builds the compact tools/list array covering all 17 MCP tools.
+  (def- build-tools-list () -> (vec any)
+    (append-tools (build-ledger-tools) 0 (build-core-tools)))
 
   ;; Helper building a prompt argument descriptor map.
   (def- prompt-arg ((name str) (desc str) (req bool)) -> (map str any)
@@ -447,9 +509,20 @@
                (let* ((spec (at pr 1))
                       (hbin (if (node-target-p (sp/slicespec-target spec)) (arg-node args) (arg-python args)))
                       (vr (vrf/run-diff-fuzz hbin spec out-d ref-d ref-m (if (fx> n-f 0) n-f 200))))
-                 (if (at vr 0)
-                   (tool-reply (j/encode-pretty (at vr 2)) nil)
-                   (tool-reply (cat (at vr 1) "\n" (j/encode-pretty (at vr 2))) t))))))))
+                 (if (not (at vr 0))
+                   (tool-reply (cat (at vr 1) "\n" (j/encode-pretty (at vr 2))) t)
+                   (let* ((jout (j/jget-str args "json_out" ""))
+                          (bound (if (fx> (len jout) 0)
+                                   (led/bind-verify-receipt (arg-python args) (arg-node args) spec-p out-d ref-m (put (at vr 2) "ref_dir" ref-d))
+                                   (vec t (at vr 2) "")))
+                          (wok (if (and (at bound 0) (fx> (len jout) 0))
+                                 (sh/write-atomic jout (cat (j/encode-pretty (at bound 1)) "\n") nil)
+                                 t)))
+                     (cond
+                       ((not (at bound 0))
+                        (tool-reply (cat "verification passed, but its receipt could not be bound to the build: " (at bound 2)) t))
+                       ((not wok) (tool-reply (cat "failed to write verify JSON: " jout) t))
+                       (t (tool-reply (j/encode-pretty (at bound 1)) nil)))))))))))
       (t (tool-reply (cat "unknown tool: " name) t))))
 
   ;; Executes migrate_mutate via am_mutate, returning structured JSON + ASCII summary_report.
@@ -498,12 +571,20 @@
                        (if (fx> rds 0) rds 7) (if (fx> inn 0) inn 50) lbl)))
              (if (not (at r 0))
                (tool-reply (at r 1) t)
-               (let ((wok (if (fx> (len jout) 0)
-                            (sh/write-atomic jout (cat (j/encode-pretty (at r 2)) "\n") nil)
-                            t)))
-                 (if wok
-                   (tool-reply (j/encode-pretty (at r 2)) nil)
-                   (tool-reply (cat "failed to write bench JSON: " jout) t))))))))
+               (let* ((spec-p (j/jget-str args "spec" ""))
+                      (bound (if (fx> (len spec-p) 0)
+                               (led/bind-bench-receipt (arg-python args) (arg-node args) spec-p
+                                 (j/jget-str args "out" "") (j/jget-str args "fn" "")
+                                 (put (put (put (at r 2) "setup" setup) "baseline_stmt" bst) "alien_stmt" ast))
+                               (vec t (at r 2) "")))
+                      (wok (if (and (at bound 0) (fx> (len jout) 0))
+                             (sh/write-atomic jout (cat (j/encode-pretty (at bound 1)) "\n") nil)
+                             t)))
+                 (cond
+                   ((not (at bound 0))
+                    (tool-reply (cat "benchmark ran, but its receipt could not be bound to the build: " (at bound 2)) t))
+                   ((not wok) (tool-reply (cat "failed to write bench JSON: " jout) t))
+                   (t (tool-reply (j/encode-pretty (at bound 1)) nil)))))))))
       ((equal name "migrate_scorecard")
        (exec-tool-scorecard args))
       ((equal name "migrate_render")
@@ -540,17 +621,60 @@
          (tool-reply (j/encode-pretty enriched) (not (at dr 0)))))
       (t (tool-reply (cat "unknown tool: " name) t))))
 
+  ;; Resolves the ledger path from tool args, defaulting to migration.sexp inside the repo.
+  (def- arg-ledger ((args (map str any)) (repo str)) -> str
+    (let ((p (j/jget-str args "ledger" "")))
+      (if (fx> (len p) 0) p (sh/path-join repo "migration.sexp"))))
+
+  ;; Turns a ledger result into a tool reply, treating drift as an error the agent must act on.
+  (def- ledger-reply ((res (vec any))) -> (map str any)
+    (if (at res 0)
+      (tool-reply (at res 1) (j/jget-bool (at res 2) "drift" nil))
+      (tool-reply (at res 1) t)))
+
+  ;; Executes the ledger tools: migrate_plan, migrate_next, migrate_accept, and migrate_status.
+  (def- exec-tool-ledger ((name str) (args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
+    (let* ((repo (j/jget-str args "repo" ""))
+           (path (arg-ledger args repo))
+           (py (arg-python args))
+           (nd (arg-node args)))
+      (cond
+        ((fx= (len repo) 0) (tool-reply "repo is required" t))
+        ((equal name "migrate_plan")
+         (ledger-reply (led/plan-ledger (j/jget-str args "target" "python") py nd repo path
+                         (j/jget-bool args "force" nil) (j/jget-bool args "include_tests" nil))))
+        ((equal name "migrate_next")
+         (ledger-reply (led/next-work py nd repo path (j/jget-str args "id" ""))))
+        ((equal name "migrate_status")
+         (ledger-reply (led/status-ledger py nd repo path)))
+        ((equal name "migrate_accept")
+         (let ((id (j/jget-str args "id" ""))
+               (spec (j/jget-str args "spec" ""))
+               (out (j/jget-str args "out" ""))
+               (vrf-p (j/jget-str args "verify" ""))
+               (bnc-p (j/jget-str args "bench" "")))
+           (if (or (fx= (len id) 0) (fx= (len spec) 0) (fx= (len out) 0)
+                   (fx= (len vrf-p) 0) (fx= (len bnc-p) 0))
+             (tool-reply "id, spec, out, verify, and bench are required" t)
+             (ledger-reply (led/accept-node py nd repo path id spec out vrf-p bnc-p
+                             (j/jget-str args "export" ""))))))
+        (t (tool-reply (cat "unknown tool: " name) t)))))
+
   ;; Dispatches a tools/call request safely inside xa-try so failures never kill the MCP loop.
   (def- dispatch-tool-call ((params (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
     (let* ((nm (j/jget-str params "name" ""))
            (args (j/jget-map params "arguments" (make-map)))
            (res (xa-try
                   (lambda ()
-                    (if (or (equal nm "migrate_scan") (equal nm "migrate_advise")
-                            (equal nm "migrate_init") (equal nm "migrate_build")
-                            (equal nm "migrate_pack") (equal nm "migrate_verify"))
-                      (exec-tool-group-a nm args)
-                      (exec-tool-group-b nm args))))))
+                    (cond
+                      ((or (equal nm "migrate_scan") (equal nm "migrate_advise")
+                           (equal nm "migrate_init") (equal nm "migrate_build")
+                           (equal nm "migrate_pack") (equal nm "migrate_verify"))
+                       (exec-tool-group-a nm args))
+                      ((or (equal nm "migrate_plan") (equal nm "migrate_next")
+                           (equal nm "migrate_accept") (equal nm "migrate_status"))
+                       (exec-tool-ledger nm args))
+                      (t (exec-tool-group-b nm args)))))))
       (if (eq (at res 0) 'ok)
         (at res 1)
         (tool-reply (cat "tool execution error: " (str (at res 1))) t))))

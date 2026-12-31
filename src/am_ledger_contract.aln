@@ -1,0 +1,418 @@
+;;; src/am_ledger_contract.aln -- Draft migrate.sexp contracts from static annotations.
+;;; Static only: Python is read with ast.parse, JS/TS with a header scan; target code never runs,
+;;; and a missing or ambiguous type becomes a TODO plus a plain note, never a guessed boundary type.
+(module am_ledger_contract
+  (export draft-contract last-name-component)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_spec :as sp)
+  (import am_init :as ini)
+  (import am_build :as bld)
+
+  ;; Returns the component after the last dot in qname (the host export candidate).
+  (def last-name-component ((qname str)) -> str
+    (let ((p (s/last-index-of qname ".")))
+      (if (fx>= p 0) (sub qname (fx+ p 1) (len qname)) qname)))
+
+  ;; Returns the inline Python AST signature reader (ast.parse only, zero target execution).
+  (def- py-signature-script () -> str
+    (cat
+      "import ast, json, os, sys, tokenize\n"
+      "repo, rel, qname = sys.argv[1:4]\n"
+      "try:\n"
+      "    src = tokenize.open(os.path.join(repo, rel)).read()\n"
+      "    tree = ast.parse(src)\n"
+      "except Exception as e:\n"
+      "    print(json.dumps({'found': False, 'error': str(e)}))\n"
+      "    raise SystemExit\n"
+      "found, is_method = None, False\n"
+      "for st in tree.body:\n"
+      "    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name == qname:\n"
+      "        found, is_method = st, False\n"
+      "    elif isinstance(st, ast.ClassDef):\n"
+      "        for m in st.body:\n"
+      "            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name + '.' + m.name == qname:\n"
+      "                found, is_method = m, True\n"
+      "if found is None:\n"
+      "    print(json.dumps({'found': False, 'error': 'definition not found by AST walk'}))\n"
+      "    raise SystemExit\n"
+      "def ann(a):\n"
+      "    if a is None:\n"
+      "        return ''\n"
+      "    if isinstance(a, ast.Constant) and isinstance(a.value, str):\n"
+      "        return a.value.strip()\n"
+      "    return ast.unparse(a)\n"
+      "args = found.args\n"
+      "pos = list(args.posonlyargs) + list(args.args)\n"
+      "kinds = ['positional-only'] * len(args.posonlyargs) + ['positional'] * len(args.args)\n"
+      "defs = [False] * (len(pos) - len(args.defaults)) + [True] * len(args.defaults)\n"
+      "params = [{'name': a.arg, 'annotation': ann(a.annotation), 'kind': k, 'has_default': d}\n"
+      "          for a, k, d in zip(pos, kinds, defs)]\n"
+      "if args.vararg:\n"
+      "    params.append({'name': args.vararg.arg, 'annotation': ann(args.vararg.annotation),\n"
+      "                   'kind': 'vararg', 'has_default': False})\n"
+      "for a, d in zip(args.kwonlyargs, args.kw_defaults):\n"
+      "    params.append({'name': a.arg, 'annotation': ann(a.annotation), 'kind': 'keyword-only',\n"
+      "                   'has_default': d is not None})\n"
+      "if args.kwarg:\n"
+      "    params.append({'name': args.kwarg.arg, 'annotation': ann(args.kwarg.annotation),\n"
+      "                   'kind': 'kwarg', 'has_default': False})\n"
+      "print(json.dumps({'found': True, 'is_method': is_method,\n"
+      "                  'is_async': isinstance(found, ast.AsyncFunctionDef),\n"
+      "                  'decorators': [ast.unparse(d) for d in found.decorator_list],\n"
+      "                  'params': params, 'returns': ann(found.returns)}))\n"
+      ""))
+
+  ;; Returns the inline JS/TS header signature reader (comments and literals are blanked first).
+  (def- js-signature-script () -> str
+    (cat
+      "const fs = require('fs'), path = require('path');\n"
+      "const [repo, rel, qname, lineS, locS] = process.argv.slice(1);\n"
+      "function out(o) { console.log(JSON.stringify(o)); }\n"
+      "let lines;\n"
+      "try { lines = fs.readFileSync(path.join(repo, rel), 'utf8').split(/\\r?\\n/); }\n"
+      "catch (e) { out({ found: false, error: String(e && e.message || e) }); process.exit(0); }\n"
+      "const line = parseInt(lineS, 10), loc = parseInt(locS, 10);\n"
+      "const src = lines.slice(line - 1, line - 1 + loc).join('\\n');\n"
+      "// Blank comments and string/template literals, preserving offsets, so\n"
+      "// brackets inside them cannot confuse the header scan.\n"
+      "function blank(s) {\n"
+      "  const a = s.split(''); let i = 0;\n"
+      "  while (i < a.length) {\n"
+      "    const c = a[i], d = a[i + 1] || '';\n"
+      "    if (c === '/' && d === '/') { while (i < a.length && a[i] !== '\\n') a[i++] = ' '; }\n"
+      "    else if (c === '/' && d === '*') { a[i] = a[i + 1] = ' '; i += 2; while (i < a.length && !(a[i] === '*' && a[i + 1] === '/')) { if (a[i] !== '\\n') a[i] = ' '; i++; } if (i < a.length) { a[i] = a[i + 1] = ' '; i += 2; } }\n"
+      "    else if (c === '\"' || c === \"'\" || c === '`') {\n"
+      "      const q = c; a[i++] = ' ';\n"
+      "      while (i < a.length && a[i] !== q) { if (a[i] === '\\\\') { a[i] = ' '; i++; } if (i < a.length && a[i] !== '\\n') a[i] = ' '; i++; }\n"
+      "      if (i < a.length) a[i++] = ' ';\n"
+      "    } else i++;\n"
+      "  }\n"
+      "  return a.join('');\n"
+      "}\n"
+      "const s = blank(src);\n"
+      "function matchAt(i, open, close) {\n"
+      "  let d = 0;\n"
+      "  for (let k = i; k < s.length; k++) {\n"
+      "    if (s[k] === open) d++;\n"
+      "    else if (s[k] === close) { d--; if (d === 0) return k; }\n"
+      "  }\n"
+      "  return -1;\n"
+      "}\n"
+      "function splitTop(t) {\n"
+      "  const parts = []; let d = 0, start = 0;\n"
+      "  for (let i = 0; i < t.length; i++) {\n"
+      "    const c = t[i];\n"
+      "    if ('([{<'.includes(c)) d++;\n"
+      "    else if (')]}>'.includes(c)) d = Math.max(0, d - 1);\n"
+      "    else if (c === ',' && d === 0) { parts.push(t.slice(start, i)); start = i + 1; }\n"
+      "  }\n"
+      "  parts.push(t.slice(start));\n"
+      "  return parts.map(x => x.trim()).filter(x => x.length > 0);\n"
+      "}\n"
+      "function findTop(t, ch) {\n"
+      "  let d = 0;\n"
+      "  for (let i = 0; i < t.length; i++) {\n"
+      "    const c = t[i];\n"
+      "    if ('([{<'.includes(c)) d++;\n"
+      "    else if (')]}>'.includes(c)) d = Math.max(0, d - 1);\n"
+      "    else if (c === ch && d === 0) return i;\n"
+      "  }\n"
+      "  return -1;\n"
+      "}\n"
+      "const isAsync = /(^|[^A-Za-z0-9_$])async([^A-Za-z0-9_$]|$)/.test(s.split('\\n')[0] || '');\n"
+      "// A bare single-parameter arrow has no parentheses to find.\n"
+      "const lp = s.indexOf('(');\n"
+      "const arrow = s.indexOf('=>');\n"
+      "if (lp < 0 || (arrow >= 0 && arrow < lp)) {\n"
+      "  const m = s.match(/(?:^|[^A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\\s*=>/);\n"
+      "  if (m && arrow >= 0) {\n"
+      "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, decorators: [],\n"
+      "          params: [{ name: m[1], annotation: '', kind: 'positional', has_default: false }], returns: '' });\n"
+      "  } else out({ found: false, error: 'no parameter list in recorded span' });\n"
+      "  process.exit(0);\n"
+      "}\n"
+      "const rp = matchAt(lp, '(', ')');\n"
+      "if (rp < 0) { out({ found: false, error: 'unbalanced parameter list' }); process.exit(0); }\n"
+      "const params = [];\n"
+      "for (let raw of splitTop(s.slice(lp + 1, rp))) {\n"
+      "  let kind = 'positional', hasDefault = false;\n"
+      "  raw = raw.replace(/^(public|private|protected|readonly|override)\\s+/, '');\n"
+      "  raw = raw.replace(/^(public|private|protected|readonly|override)\\s+/, '');\n"
+      "  if (raw.startsWith('...')) { kind = 'vararg'; raw = raw.slice(3).trim(); }\n"
+      "  const eq = findTop(raw, '=');\n"
+      "  let head = raw;\n"
+      "  if (eq >= 0 && raw[eq + 1] !== '>') { hasDefault = true; head = raw.slice(0, eq).trim(); }\n"
+      "  const colon = findTop(head, ':');\n"
+      "  let name = colon >= 0 ? head.slice(0, colon).trim() : head.trim();\n"
+      "  const annotation = colon >= 0 ? head.slice(colon + 1).trim() : '';\n"
+      "  if (name.endsWith('?')) { kind = 'optional'; name = name.slice(0, -1).trim(); }\n"
+      "  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) kind = 'destructured';\n"
+      "  params.push({ name, annotation, kind, has_default: hasDefault });\n"
+      "}\n"
+      "let returns = '';\n"
+      "let k = rp + 1;\n"
+      "while (k < s.length && /\\s/.test(s[k])) k++;\n"
+      "if (s[k] === ':') {\n"
+      "  let d = 0, e = k + 1;\n"
+      "  while (e < s.length) {\n"
+      "    const c = s[e];\n"
+      "    if (d === 0 && (c === '{' || (c === '=' && s[e + 1] === '>'))) break;\n"
+      "    if ('([<'.includes(c)) d++;\n"
+      "    else if (')]>'.includes(c)) d = Math.max(0, d - 1);\n"
+      "    e++;\n"
+      "  }\n"
+      "  returns = s.slice(k + 1, e).trim();\n"
+      "}\n"
+      "out({ found: true, is_method: qname.includes('.'), is_async: isAsync, decorators: [], params, returns });\n"
+      ""))
+
+  ;; Runs the static signature reader for one node, returning #(ok signature-map err).
+  (def- read-signature ((target str) (host-bin str) (repo str) (node (map str any))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((bin (bld/resolve-host-bin host-bin))
+           (file (j/jget-str node "file" ""))
+           (name (j/jget-str node "name" ""))
+           (r (if (equal target "python")
+                (sh/exec-cmd (list bin "-I" "-c" (py-signature-script) repo file name) "")
+                (sh/exec-cmd (list bin "-e" (js-signature-script) repo file name
+                                   (str (j/jget-int node "line" 1)) (str (j/jget-int node "loc" 1))) ""))))
+      (if (not (fx= (at r 0) 0))
+        (vec nil nil (cat "static signature reader failed: " (s/trim (at r 2))))
+        (let ((dec (j/decode (s/trim (at r 1)))))
+          (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+            (vec t (cdr dec) "")
+            (vec nil nil "static signature reader returned invalid JSON"))))))
+
+  ;; Drops whitespace bytes from an annotation so exact-match type lookup is stable.
+  (def- strip-spaces-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (strip-spaces-loop s0 (fx+ i 1) n
+          (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) sb (strbuf-push-byte! sb b))))))
+
+  ;; Finds the first top-level comma in s0[i..n), tracking bracket depth, or -1 when there is none.
+  (def- top-comma-loop ((s0 str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (at s0 i)))
+        (cond
+          ((and (fx= depth 0) (fx= b 44)) i)
+          ((or (fx= b 91) (fx= b 40) (fx= b 123)) (top-comma-loop s0 (fx+ i 1) n (fx+ depth 1)))
+          ((or (fx= b 93) (fx= b 41) (fx= b 125)) (top-comma-loop s0 (fx+ i 1) n (fx- depth 1)))
+          (t (top-comma-loop s0 (fx+ i 1) n depth))))))
+
+  ;; Normalizes one annotation: whitespace and module prefixes go, and Annotated[T, ...] unwraps to T.
+  (def- norm-annotation ((raw str)) -> str
+    (let* ((a0 (strip-spaces-loop raw 0 (len raw) (strbuf-new (len raw))))
+           (a1 (cond
+                 ((s/starts-with a0 "typing.") (sub a0 7 (len a0)))
+                 ((s/starts-with a0 "builtins.") (sub a0 9 (len a0)))
+                 (t a0))))
+      (if (and (s/starts-with a1 "Annotated[") (s/ends-with a1 "]"))
+        (let* ((inner (sub a1 10 (fx- (len a1) 1)))
+               (c (top-comma-loop inner 0 (len inner) 0)))
+          (norm-annotation (if (fx>= c 0) (sub inner 0 c) inner)))
+        a1)))
+
+  ;; Maps one Python annotation to #(boundary-type problem); empty type means do not guess.
+  (def- map-py-type ((a str) (raw str) (is-ret bool)) -> (vec str)
+    (cond
+      ((fx= (len a) 0) (vec "" "no annotation, so the boundary type is missing"))
+      ((equal a "int") (vec "i64" ""))
+      ((equal a "float") (vec "f64" ""))
+      ((equal a "bool") (vec "bool" ""))
+      ((equal a "bytes") (vec (if is-ret "bytes-out" "bytes") ""))
+      ((equal a "str") (vec (if is-ret "str-out" "str") ""))
+      ((and is-ret (or (equal a "None") (equal a "NoneType"))) (vec "void" ""))
+      ((or (equal a "bytearray") (equal a "memoryview"))
+       (vec "" (cat "annotation " raw " does not say whether the buffer is read, mutated, or which format it holds")))
+      ((or (equal a "Any") (equal a "object") (s/contains a "|")
+           (s/starts-with a "Optional[") (s/starts-with a "Union["))
+       (vec "" (cat "annotation " raw " admits more than one boundary type")))
+      (t (vec "" (cat "annotation " raw " has no unambiguous migrate.sexp boundary type")))))
+
+  ;; Maps one TS annotation to #(boundary-type problem); number stays ambiguous on purpose.
+  (def- map-js-type ((a str) (raw str) (is-ret bool)) -> (vec str)
+    (cond
+      ((fx= (len a) 0) (vec "" "no type annotation, so the boundary type is missing"))
+      ((equal a "number")
+       (vec "" "TS number does not say integer or float, or which width, so it cannot pick i64/i32/f64/f32"))
+      ((equal a "bigint") (vec "i64" ""))
+      ((equal a "boolean") (vec "bool" ""))
+      ((equal a "string") (vec (if is-ret "str-out" "str") ""))
+      ((or (equal a "Uint8Array") (equal a "Buffer")) (vec (if is-ret "bytes-out" "bytes") ""))
+      ((and (not is-ret) (equal a "Float64Array")) (vec "f64-slice" ""))
+      ((and (not is-ret) (equal a "Float32Array")) (vec "f32-slice" ""))
+      ((and (not is-ret) (equal a "BigInt64Array")) (vec "i64-slice" ""))
+      ((and is-ret (or (equal a "void") (equal a "undefined"))) (vec "void" ""))
+      ((s/starts-with a "Promise<")
+       (vec "" (cat "annotation " raw " is asynchronous and the boundary is synchronous")))
+      ((or (equal a "any") (equal a "unknown") (s/contains a "|"))
+       (vec "" (cat "annotation " raw " admits more than one boundary type")))
+      (t (vec "" (cat "annotation " raw " has no unambiguous migrate.sexp boundary type")))))
+
+  ;; Dispatches annotation mapping by target.
+  (def- map-type ((target str) (raw str) (is-ret bool)) -> (vec str)
+    (let ((a (norm-annotation raw)))
+      (if (equal target "python") (map-py-type a raw is-ret) (map-js-type a raw is-ret))))
+
+  ;; True when a string vector contains x.
+  (def- vec-has-str ((v (vec any)) (x str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len v)) nil)
+      ((equal (str (at v i)) x) t)
+      (t (vec-has-str v x (fx+ i 1)))))
+
+  ;; Explains a parameter kind migrate.sexp cannot express, or "" for plain positional parameters.
+  (def- kind-problem ((kind str) (nm str)) -> str
+    (cond
+      ((equal kind "positional") "")
+      ((equal kind "positional-only") "")
+      ((equal kind "vararg") (cat "parameter " nm " is variadic, and migrate.sexp has no variadic boundary"))
+      ((equal kind "kwarg") (cat "parameter " nm " collects keywords, and migrate.sexp has no keyword boundary"))
+      ((equal kind "keyword-only") (cat "parameter " nm " is keyword-only, and the generated wrapper takes it positionally"))
+      ((equal kind "optional") (cat "parameter " nm " is optional, and migrate.sexp has no optional boundary type"))
+      ((equal kind "destructured") (cat "parameter " nm " is destructured, so its boundary fields are not stated"))
+      (t (cat "parameter " nm " has kind " kind ", which migrate.sexp cannot express"))))
+
+  ;; Drafts parameters from index i, returning #(params-text notes-rev complete).
+  ;; The drafter keeps a TODO-type placeholder for anything ambiguous rather than dropping the parameter.
+  (def- draft-params ((target str) (ps (vec any)) (i i64) (seen (map str bool))
+                      (acc (list str)) (notes (list str)) (complete bool)) -> (vec any)
+    (if (fx>= i (len ps))
+      (vec (s/join-nonempty (reverse acc) " ") notes complete)
+      (let* ((p (at ps i))
+             (raw-nm (j/jget-str p "name" ""))
+             (nm (ini/norm-ident raw-nm "arg"))
+             (kind (j/jget-str p "kind" "positional"))
+             (ann (j/jget-str p "annotation" ""))
+             (mr (map-type target ann nil))
+             (ty (at mr 0))
+             (kp (kind-problem kind raw-nm))
+             (n1 (if (fx> (len (at mr 1)) 0) (cons (cat "parameter " raw-nm ": " (at mr 1) ".") notes) notes))
+             (n2 (if (fx> (len kp) 0) (cons (cat kp ".") n1) n1))
+             (n3 (if (j/jget-bool p "has_default" nil)
+                   (cons (cat "parameter " raw-nm " has a default, and migrate.sexp cannot carry it; keep the default in a host adapter.") n2)
+                   n2))
+             (n4 (if (not (equal nm raw-nm))
+                   (cons (cat "parameter " raw-nm " is not a valid boundary identifier, so the draft calls it " nm "; keyword callers would break.") n3)
+                   n3))
+             (n5 (if (has seen nm) (cons (cat "parameter name " nm " appears more than once after normalization.") n4) n4))
+             (ok (and complete (fx> (len ty) 0) (fx= (len kp) 0)
+                      (not (j/jget-bool p "has_default" nil)) (equal nm raw-nm) (not (has seen nm)))))
+        (draft-params target ps (fx+ i 1) (put seen nm t)
+          (cons (cat "(" nm " " (if (fx> (len ty) 0) ty "TODO-type") ")") acc) n5 ok))))
+
+  ;; Drops the first parameter of a vector (self or cls), keeping order.
+  (def- vec-drop-first ((v (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len v)) acc (vec-drop-first v (fx+ i 1) (vec-push acc (at v i)))))
+
+  ;; Collects decorator notes, returning #(notes-rev saw-non-staticmethod).
+  (def- decorator-notes ((ds (vec any)) (i i64) (notes (list str)) (bad bool)) -> (vec any)
+    (if (fx>= i (len ds))
+      (vec notes bad)
+      (let ((d (str (at ds i))))
+        (if (equal d "staticmethod")
+          (decorator-notes ds (fx+ i 1)
+            (cons "the function is a staticmethod, so the draft is a plain function and the class attribute needs rewiring." notes) bad)
+          (decorator-notes ds (fx+ i 1)
+            (cons (cat "decorator " d " has runtime behavior the boundary cannot carry; keep it in a host adapter.") notes) t)))))
+
+  ;; Emits the migrate.sexp draft text, labelled incomplete whenever anything was left unresolved.
+  (def- emit-contract ((slice str) (target str) (export str) (params-text str)
+                       (ret str) (complete bool)) -> str
+    (cat (if complete
+           ";; Draft contract: every boundary type below comes from a static annotation.\n"
+           (cat ";; INCOMPLETE DRAFT: do not build this as written. Resolve every TODO-type\n"
+                ";; and every contract note first; missing or ambiguous types are never guessed.\n"))
+         "(migrate-slice\n"
+         "  (name \"" slice "\")\n"
+         "  (target " target ")\n"
+         "  (mode alien-s)\n"
+         "  (source \"" slice ".als\")\n"
+         "  (host-module \"" slice "\")\n"
+         (if (equal target "wasm") "" "  (fallback-env \"ALIEN_MIGRATE_FALLBACK\")\n")
+         "  (opt \"-O2\")\n"
+         "  (verify-ir t)\n"
+         "  (exports\n"
+         "    (fn \"" export "\"\n"
+         "      (c-name \"" (ini/norm-c-ident export) "\")\n"
+         "      (params" (if (fx> (len params-text) 0) (cat " " params-text) "") ")\n"
+         "      (return " ret "))))\n"))
+
+  ;; Converts a reversed note list into an ordered JSON vector.
+  (def- notes-vec ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (notes-vec (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Drafts one node's contract from its static signature, returning #(ok draft-map err).
+  ;; The draft is complete only when annotations state the whole boundary and the manifest validates.
+  (def draft-contract ((target str) (host-bin str) (repo str) (node (map str any))) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((sr (read-signature target host-bin repo node)))
+      (if (not (at sr 0))
+        sr
+        (let* ((sig (at sr 1))
+               (name (j/jget-str node "name" ""))
+               (raw-export (last-name-component name))
+               (export (ini/norm-ident raw-export "kernel"))
+               (slice (ini/norm-slice-name (cat export "_slice") "hot_slice")))
+          (if (not (j/jget-bool sig "found" nil))
+            (let* ((err (j/jget-str sig "error" "signature not found"))
+                   (note (cat "the static reader could not find the signature for " name " (" err "), so no types were drafted.")))
+              (vec t (put (put (put (put (put (put (make-map)
+                "complete" (j/json-bool nil))
+                "contract" ";; INCOMPLETE DRAFT: no signature was found, so no contract was drafted.\n")
+                "notes" (vec note))
+                "slice" slice)
+                "export" export)
+                "signature" sig) ""))
+            (let* ((ds (j/jget-vec sig "decorators" (vec)))
+                   (is-static (vec-has-str ds "staticmethod" 0))
+                   (is-method (j/jget-bool sig "is_method" nil))
+                   (ps0 (j/jget-vec sig "params" (vec)))
+                   (first-nm (if (fx> (len ps0) 0) (j/jget-str (at ps0 0) "name" "") ""))
+                   (drop-self (and (equal target "python") is-method (not is-static) (fx> (len ps0) 0)))
+                   (ps (if drop-self (vec-drop-first ps0 1 (vec)) ps0))
+                   (pr (draft-params target ps 0 (make-map) nil nil t))
+                   (rr (map-type target (j/jget-str sig "returns" "") t))
+                   (ret-ty (at rr 0))
+                   (dn (decorator-notes ds 0 (at pr 1) nil))
+                   (n1 (at dn 0))
+                   (n2 (if (fx> (len (at rr 1)) 0) (cons (cat "return value: " (at rr 1) ".") n1) n1))
+                   (is-gen (vec-has-str (j/jget-vec node "flags" (vec)) "yield" 0))
+                   (n2b (if is-gen
+                          (cons "the function yields, so its real return is an iterator and the boundary cannot carry it; materialize in a host adapter." n2)
+                          n2))
+                   (n3 (if (j/jget-bool sig "is_async" nil)
+                         (cons "the function is async and the boundary is synchronous; keep a thin host adapter around any migrated core." n2b)
+                         n2b))
+                   (n4 (cond
+                         (drop-self
+                          (cons (cat "the draft drops " first-nm ", because annotations do not say which instance state the method reads; extract those fields in a host adapter.") n3))
+                         ((and is-method (not is-static))
+                          (cons "annotations do not say which instance state the method reads through this; extract those fields in a host adapter." n3))
+                         (t n3)))
+                   (n5 (if (not (equal export raw-export))
+                         (cons (cat "the name " raw-export " is not a valid boundary identifier, so the draft exports " export " and callers need rewiring.") n4)
+                         n4))
+                   (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not (at dn 1))
+                                   (not (j/jget-bool sig "is_async" nil)) (not is-gen)
+                                   (not (and is-method (not is-static)))
+                                   (equal export raw-export)))
+                   (ret (if (fx> (len ret-ty) 0) ret-ty "TODO-type"))
+                   (cand (emit-contract slice target export (at pr 0) ret complete0))
+                   (vr (if complete0 (sp/parse-slice-spec cand) (vec nil nil "")))
+                   (complete (and complete0 (at vr 0)))
+                   (n6 (if (and complete0 (not (at vr 0)))
+                         (cons (cat "the annotated signature does not form a valid manifest: " (at vr 2) ".") n5)
+                         n5))
+                   (contract (if (eq complete complete0) cand (emit-contract slice target export (at pr 0) ret complete))))
+              (vec t (put (put (put (put (put (put (make-map)
+                "complete" (j/json-bool complete))
+                "contract" contract)
+                "notes" (notes-vec (reverse n6) (vec)))
+                "slice" slice)
+                "export" export)
+                "signature" sig) "")))))))
+)
