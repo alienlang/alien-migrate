@@ -65,3 +65,14 @@ never claim a speedup without an interleaved A/B JSON receipt.
 2. If `alien_cv_pct > 10%`, increase `--rounds` / `--inner` before trusting medians.
 3. If speedup `< 3.0x` on a coarse slice or host call reduction `< 50%`, coalesce further across the FFI boundary and repeat.
 4. Run `migrate_scorecard` (with optional `svg_dir` for paired `390px` dark and light SVGs), `migrate_pack` for zero-C `.whl` or npm distribution, and `migrate_render` for read-only team review.
+
+## Long Migrations: Use the Ledger
+
+When the migration won't finish in one session, the ledger is the state, and
+you shouldn't reconstruct it from notes. Run `migrate_plan` once and commit
+`migration.sexp`, take work from `migrate_next`, and record it with
+`migrate_accept`, which only accepts verify and bench receipts bound to the
+current build. Start each later session with `migrate_status`, because drift
+under an accepted slice means its proof is stale. See
+`docs/migration-ledger.md` for the limits, starting with the scanner's
+25-row cap.

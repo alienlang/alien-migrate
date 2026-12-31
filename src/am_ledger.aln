@@ -1,0 +1,1324 @@
+;;; src/am_ledger.aln -- Committable migration ledger for migrations that take weeks.
+;;; `plan` freezes the static graph, `next` hands out one work packet, `accept` records only
+;;; receipt-backed work, and `status` rescans for drift. See docs/migration-ledger.md for the
+;;; supported scope, including what the ledger deliberately does not handle yet.
+(module am_ledger
+  (export plan-ledger next-work accept-node status-ledger
+          bind-verify-receipt bind-bench-receipt)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import crypto_hash :as ch)
+  (import am_spec :as sp)
+  (import am_scan :as scn)
+  (import am_bench :as bnc)
+  (import am_build :as bld)
+  (import am_ledger_contract :as ctr)
+
+  ;; Returns the ledger format version this build reads and writes.
+  (def- ledger-format () -> i64 1)
+
+  ;; Picks the host binary that matches a canonical target.
+  (def- host-bin-for ((target str) (py-bin str) (node-bin str)) -> str
+    (if (equal target "python") py-bin node-bin))
+
+  ;; True when a string vector contains x.
+  (def- vec-has ((v (vec any)) (x str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len v)) nil)
+      ((equal (str (at v i)) x) t)
+      (t (vec-has v x (fx+ i 1)))))
+
+  ;; Converts a list of strings to a JSON vector in order.
+  (def- strs-vec ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (strs-vec (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Converts a JSON vector to a list of strings, stringifying anything unexpected.
+  (def- vec-strs ((v (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len v)) (reverse acc) (vec-strs v (fx+ i 1) (cons (str (at v i)) acc))))
+
+  ;; Hashes text as lowercase hex SHA-256.
+  (def- sha256-hex ((text str)) -> str
+    (s/bytes-to-hex (ch/digest text)))
+
+  ;; True when a repo-relative path stays inside the repo (no absolute path, no parent segment).
+  (def- safe-rel-path-p ((p str)) -> bool
+    (and (fx> (len p) 0)
+         (not (s/starts-with p "/"))
+         (not (s/contains p "\\"))
+         (not (equal p ".."))
+         (not (s/starts-with p "../"))
+         (not (s/contains p "/../"))
+         (not (s/ends-with p "/.."))))
+
+  ;; Joins lines[lo..hi) from a line vector, each with its newline restored.
+  (def- span-loop ((lines (vec any)) (i i64) (hi i64) (acc (list str))) -> str
+    (if (fx>= i hi)
+      (s/join-nonempty (reverse acc) "")
+      (span-loop lines (fx+ i 1) hi (cons (cat (str (at lines i)) "\n") acc))))
+
+  ;; Extracts one span from already-read lines, returning #(ok span-text err).
+  (def- span-from-lines ((lines (vec any)) (file str) (line i64) (loc i64)) -> (vec any)
+    (if (or (fx< line 1) (fx< loc 1) (fx> (fx+ (fx- line 1) loc) (len lines)))
+      (vec nil "" (cat "recorded span " file ":" (str line) "+" (str loc)
+                       " is outside the current file (" (str (len lines)) " lines)"))
+      (vec t (span-loop lines (fx- line 1) (fx+ (fx- line 1) loc) nil) "")))
+
+  ;; Reads one repo file into a line vector, returning #(ok lines err).
+  ;; Line endings normalize to LF, so a checkout that rewrites them is not source drift.
+  (def- read-lines ((repo str) (file str)) -> (vec any) (!fs-ro !try)
+    (let ((path (sh/path-join repo file)))
+      (cond
+        ((not (safe-rel-path-p file)) (vec nil nil (cat "unsafe repo-relative file path in graph: " file)))
+        ((not (sh/file-p path)) (vec nil nil (cat "source file not found: " file)))
+        (t (vec t (strs-vec (s/split-lines (sh/read-file-or path "")) (vec)) "")))))
+
+  ;; Reads one node's recorded source span, returning #(ok span-text err).
+  (def- read-span ((repo str) (file str) (line i64) (loc i64)) -> (vec any) (!fs-ro !try)
+    (let ((r (read-lines repo file)))
+      (if (at r 0) (span-from-lines (at r 1) file line loc) (vec nil "" (at r 2)))))
+
+  ;; True when a path segment list holds a conventional test directory.
+  (def- test-dir-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((or (equal (car segs) "tests") (equal (car segs) "test")
+           (equal (car segs) "__tests__") (equal (car segs) "testing")
+           (equal (car segs) "spec")) t)
+      (t (test-dir-p (cdr segs)))))
+
+  ;; Classifies a file as test or code from conventional directory and file names.
+  ;; The rule is documented rather than clever: `plan --include-tests` turns it off entirely.
+  (def- test-file-p ((file str)) -> bool
+    (let* ((segs (s/split-char file 47))
+           (base (sh/basename file)))
+      (or (test-dir-p segs)
+          (equal base "conftest.py")
+          (s/starts-with base "test_")
+          (s/starts-with base "test.")
+          (s/contains base "_test.")
+          (s/contains base ".test.")
+          (s/contains base ".spec."))))
+
+  ;; Collects the boolean scan flags that matter to a work packet, as stable strings.
+  (def- node-flags ((r (map str any))) -> (vec any)
+    (let* ((v0 (vec))
+           (v1 (if (j/jget-bool r "has_loop" nil) (vec-push v0 "has-loop") v0))
+           (v2 (if (j/jget-bool r "is_async" nil) (vec-push v1 "async") v1))
+           (v3 (if (j/jget-bool r "has_yield" nil) (vec-push v2 "yield") v2))
+           (v4 (if (j/jget-bool r "has_dynamic" nil) (vec-push v3 "dynamic") v3))
+           (v5 (if (j/jget-bool r "self_recursive" nil) (vec-push v4 "self-recursive") v4))
+           (v6 (if (j/jget-bool r "in_cycle" nil) (vec-push v5 "in-cycle") v5)))
+      (if (j/jget-bool r "unresolved_calls" nil) (vec-push v6 "unresolved-calls") v6)))
+
+  ;; Builds an id-to-node map so every later lookup stays O(1).
+  (def- index-nodes ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len nodes))
+      acc
+      (index-nodes nodes (fx+ i 1) (put acc (j/jget-str (at nodes i) "id" "") (at nodes i)))))
+
+  ;; Returns the scan rows that hold the graph, which is the ledger's one scanner coupling point.
+  ;; v0.6.0 calls them candidates and caps them; a scanner that emits a full nodes array wins here.
+  (def- scan-rows ((scan (map str any))) -> (vec any)
+    (if (has scan "nodes")
+      (j/jget-vec scan "nodes" (vec))
+      (j/jget-vec scan "candidates" (vec))))
+
+  ;; Checks that every callee and caller a row names is itself in the graph.
+  (def- edges-known-loop ((ids (vec any)) (i i64) (known (map str any))) -> str
+    (cond
+      ((fx>= i (len ids)) "")
+      ((has known (str (at ids i))) (edges-known-loop ids (fx+ i 1) known))
+      (t (str (at ids i)))))
+
+  ;; Normalizes scan rows into ledger nodes, returning #(ok nodes-vec err) at the end.
+  (def- normalize-rows ((rows (vec any)) (i i64) (repo str) (include-tests bool)
+                        (known (map str any)) (seen (map str bool)) (cache (map str any)) (acc (vec any))) -> (vec any)
+    (!fs-ro !try)
+    (if (fx>= i (len rows))
+      (vec t acc "")
+      (let* ((r (at rows i))
+             (id (j/jget-str r "id" ""))
+             (name (j/jget-str r "name" ""))
+             (file (j/jget-str r "file" ""))
+             (line (j/jget-int r "line" 0))
+             (loc (j/jget-int r "loc" 0))
+             (wave (j/jget-int r "wave" -1))
+             (callees (j/jget-vec r "callees" (vec)))
+             (callers (j/jget-vec r "callers" (vec)))
+             (unknown (let ((u (edges-known-loop callees 0 known)))
+                        (if (fx> (len u) 0) u (edges-known-loop callers 0 known)))))
+        (cond
+          ((or (fx= (len id) 0) (fx= (len name) 0) (fx= (len file) 0))
+           (vec nil nil "static scan returned a node without an id, name, or file"))
+          ((has seen id) (vec nil nil (cat "static scan returned node " id " twice")))
+          ((or (fx< line 1) (fx< loc 1) (fx< wave 0))
+           (vec nil nil (cat "static scan returned an invalid span or wave for " id)))
+          ((fx> (len unknown) 0)
+           (vec nil nil (cat "static scan graph is incomplete: " id " points at " unknown
+                             ", which the scan did not return")))
+          (t
+           (let* ((lr (if (has cache file) (vec t (get cache file) "") (read-lines repo file)))
+                  (span (if (at lr 0) (span-from-lines (at lr 1) file line loc) (vec nil "" (at lr 2)))))
+             (if (not (at span 0))
+               (vec nil nil (at span 2))
+               (let ((node (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                 "id" id)
+                 "name" name)
+                 "file" file)
+                 "line" line)
+                 "loc" loc)
+                 "wave" wave)
+                 "order" i)
+                 "grade" (j/jget-str r "grade" "?"))
+                 "role" (if (and (not include-tests) (test-file-p file)) "test" "code"))
+                 "source_sha256" (sha256-hex (at span 1)))
+                 "nparams" (j/jget-int r "nparams" 0))
+                 "external_calls" (j/jget-int r "external_calls" 0))
+                 "flags" (node-flags r))
+                 "callees" callees)
+                 "callers" callers)
+                 "scc" (j/jget-vec r "scc_members" (vec id)))
+                 "state" "pending")))
+                 (normalize-rows rows (fx+ i 1) repo include-tests known
+                   (put seen id t) (put cache file (at lr 1)) (vec-push acc node))))))))))
+
+  ;; Seeds the known-id map from raw scan rows before edges are checked.
+  (def- known-ids ((rows (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len rows))
+      acc
+      (known-ids rows (fx+ i 1) (put acc (j/jget-str (at rows i) "id" "") t))))
+
+  ;; Verifies a static scan actually holds the whole graph, then normalizes it into ledger nodes.
+  ;; A partial graph is refused outright, because a ledger built on one would lose work silently.
+  (def- nodes-from-scan ((scan (map str any)) (repo str) (include-tests bool)) -> (vec any) (!fs-ro !try)
+    (let* ((rows (scan-rows scan))
+           (total (j/jget-int scan "total_functions" -1))
+           (skipped (j/jget-int scan "skipped_files" 0)))
+      (cond
+        ((not (equal (j/jget-str scan "mode" "") "static-leaf-first"))
+         (vec nil nil "the ledger needs a static leaf-first scan; profiled scans do not hold a call graph"))
+        ((fx> skipped 0)
+         (vec nil nil (cat "static scan skipped " (str skipped)
+                           " file(s) it could not read or parse, so the graph is incomplete; fix those files first")))
+        ((not (fx= total (len rows)))
+         (vec nil nil (cat "static scan found " (str total) " functions but returned only "
+                           (str (len rows)) " graph node(s), so the ledger would silently drop the rest. "
+                           "The v0.6.0 scanner caps its candidate rows; the ledger needs a scanner that "
+                           "returns the full graph (see docs/migration-ledger.md)")))
+        (t (normalize-rows rows 0 repo include-tests (known-ids rows 0 (make-map)) (make-map) (make-map) (vec))))))
+
+  ;; Groups nodes by wave into a map from wave number to scan-ordered node list.
+  (def- bucket-waves ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len nodes))
+      acc
+      (let* ((n (at nodes i))
+             (k (str (j/jget-int n "wave" 0)))
+             (cur (if (has acc k) (get acc k) nil)))
+        (bucket-waves nodes (fx+ i 1) (put acc k (cons n cur))))))
+
+  ;; Finds the largest wave number among nodes, or -1 for an empty graph.
+  (def- max-wave ((nodes (vec any)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len nodes))
+      acc
+      (let ((w (j/jget-int (at nodes i) "wave" 0)))
+        (max-wave nodes (fx+ i 1) (if (fx> w acc) w acc)))))
+
+  ;; Appends a reversed node list to a vector in its original order.
+  (def- push-rev-nodes ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (push-rev-nodes (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Walks waves in ascending order, flattening buckets into one vector.
+  (def- flatten-waves ((buckets (map str any)) (w i64) (hi i64) (acc (vec any))) -> (vec any)
+    (if (fx> w hi)
+      acc
+      (let ((k (str w)))
+        (flatten-waves buckets (fx+ w 1) hi
+          (if (has buckets k) (push-rev-nodes (reverse (get buckets k)) acc) acc)))))
+
+  ;; Orders nodes by wave first and scan order second, which is the frozen migration queue.
+  (def- order-nodes ((nodes (vec any))) -> (vec any)
+    (flatten-waves (bucket-waves nodes 0 (make-map)) 0 (max-wave nodes 0 -1) (vec)))
+
+  ;; Escapes a string for the ledger's S-expression text.
+  (def- escape-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (cond
+          ((fx= b 34) (escape-loop s0 (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (escape-loop s0 (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 10) (escape-loop s0 (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (escape-loop s0 (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (escape-loop s0 (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          (t (escape-loop s0 (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Quotes one string for ledger text.
+  (def- qstr ((s0 str)) -> str
+    (cat "\"" (escape-loop s0 0 (len s0) (strbuf-new (fx+ (len s0) 8))) "\""))
+
+  ;; Emits a clause holding quoted strings, or a bare clause when the vector is empty.
+  (def- strs-clause-loop ((v (vec any)) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len v))
+      (s/join-nonempty (reverse acc) " ")
+      (strs-clause-loop v (fx+ i 1) (cons (qstr (str (at v i))) acc))))
+
+  ;; Emits one named string-list clause with its indent and newline.
+  (def- strs-clause ((indent str) (key str) (v (vec any))) -> str
+    (let ((body (strs-clause-loop v 0 nil)))
+      (cat indent "(" key (if (fx> (len body) 0) (cat " " body) "") ")\n")))
+
+  ;; Emits the acceptance record a migrated node carries, or nothing for a pending node.
+  (def- emit-accepted ((a any)) -> str
+    (if (not (mapp a))
+      ""
+      (cat "      (accepted\n"
+           "        (export " (qstr (j/jget-str a "export" "")) ")\n"
+           "        (spec " (qstr (j/jget-str a "spec" "")) ")\n"
+           "        (slice " (qstr (j/jget-str a "slice" "")) ")\n"
+           "        (abi-fingerprint " (qstr (j/jget-str a "abi_fingerprint" "")) ")\n"
+           "        (kernel-sha256 " (qstr (j/jget-str a "kernel_sha256" "")) ")\n"
+           "        (verify (total " (str (j/jget-int a "verify_total" 0))
+           ") (mismatches " (str (j/jget-int a "verify_mismatches" 0))
+           ") (backend " (qstr (j/jget-str a "backend" "")) "))\n"
+           "        (verify-receipt-sha256 " (qstr (j/jget-str a "verify_receipt_sha256" "")) ")\n"
+           "        (bench (label " (qstr (j/jget-str a "bench_label" "")) ")"
+           " (speedup-x " (str (j/jget-f64 a "bench_speedup_x" 0.0)) ")"
+           " (baseline-median-ms " (str (j/jget-f64 a "bench_baseline_median_ms" 0.0)) ")"
+           " (alien-median-ms " (str (j/jget-f64 a "bench_alien_median_ms" 0.0)) "))\n"
+           "        (bench-receipt-sha256 " (qstr (j/jget-str a "bench_receipt_sha256" "")) "))\n")))
+
+  ;; Emits one node block in ledger text.
+  (def- emit-node ((n (map str any))) -> str
+    (cat "    (node\n"
+         "      (id " (qstr (j/jget-str n "id" "")) ")\n"
+         "      (name " (qstr (j/jget-str n "name" "")) ")\n"
+         "      (file " (qstr (j/jget-str n "file" "")) ")\n"
+         "      (line " (str (j/jget-int n "line" 0)) ") (loc " (str (j/jget-int n "loc" 0))
+         ") (wave " (str (j/jget-int n "wave" 0)) ") (order " (str (j/jget-int n "order" 0)) ")\n"
+         "      (grade " (qstr (j/jget-str n "grade" "?")) ") (role " (j/jget-str n "role" "code")
+         ") (nparams " (str (j/jget-int n "nparams" 0))
+         ") (external-calls " (str (j/jget-int n "external_calls" 0)) ")\n"
+         "      (source-sha256 " (qstr (j/jget-str n "source_sha256" "")) ")\n"
+         (strs-clause "      " "flags" (j/jget-vec n "flags" (vec)))
+         (strs-clause "      " "callees" (j/jget-vec n "callees" (vec)))
+         (strs-clause "      " "callers" (j/jget-vec n "callers" (vec)))
+         (strs-clause "      " "scc" (j/jget-vec n "scc" (vec)))
+         "      (state " (j/jget-str n "state" "pending") ")\n"
+         (emit-accepted (if (has n "accepted") (get n "accepted") nil))
+         "    )\n"))
+
+  ;; Emits node blocks from index i into a reversed fragment list.
+  (def- emit-nodes ((nodes (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len nodes)) acc (emit-nodes nodes (fx+ i 1) (cons (emit-node (at nodes i)) acc))))
+
+  ;; Emits the whole ledger as diffable plain text with no timestamps or absolute paths.
+  (def- emit-ledger ((ledger (map str any))) -> str
+    (let* ((nodes (j/jget-vec ledger "nodes" (vec)))
+           (head (cat ";; alien-migrate migration ledger. Commit this file: it is the migration.\n"
+                      ";; `alien-migrate status` rescans and reports drift against it, and\n"
+                      ";; `alien-migrate plan --force` re-plans while keeping unchanged accepted work.\n"
+                      "(migration-ledger\n"
+                      "  (format " (str (ledger-format)) ")\n"
+                      "  (target " (j/jget-str ledger "target" "") ")\n"
+                      "  (scan-mode \"static-leaf-first\")\n"
+                      "  (include-tests " (if (j/jget-bool ledger "include_tests" nil) "t" "nil") ")\n"
+                      "  (wave-count " (str (fx+ (max-wave nodes 0 -1) 1)) ")\n"
+                      "  (nodes\n")))
+      (s/join-nonempty (reverse (cons "  ))\n" (emit-nodes nodes 0 (list head)))) "")))
+
+  ;; Finds a clause by symbol name in a clause list, returning its argument list or nil.
+  (def- clause-args ((cs any) (key str)) -> any
+    (cond
+      ((not (pairp cs)) nil)
+      ((and (pairp (car cs)) (equal (str (car (car cs))) key)) (cdr (car cs)))
+      (t (clause-args (cdr cs) key))))
+
+  ;; True when a clause list holds key at all, which nil arguments alone cannot say.
+  (def- clause-p ((cs any) (key str)) -> bool
+    (cond
+      ((not (pairp cs)) nil)
+      ((and (pairp (car cs)) (equal (str (car (car cs))) key)) t)
+      (t (clause-p (cdr cs) key))))
+
+  ;; Reads a one-string clause, or "" when it is missing or malformed.
+  (def- clause-str ((cs any) (key str)) -> str
+    (let ((a (clause-args cs key)))
+      (if (and (pairp a) (stringp (car a)) (null (cdr a))) (car a) "")))
+
+  ;; Reads a one-symbol clause as its spelling, or "" when it is missing.
+  (def- clause-sym ((cs any) (key str)) -> str
+    (let ((a (clause-args cs key)))
+      (if (and (pairp a) (symbolp (car a)) (null (cdr a))) (str (car a)) "")))
+
+  ;; Reads a one-integer clause, or dflt when it is missing or not an integer.
+  (def- clause-int ((cs any) (key str) (dflt i64)) -> i64
+    (let ((a (clause-args cs key)))
+      (if (and (pairp a) (numberp (car a)) (null (cdr a))) (car a) dflt)))
+
+  ;; Reads a one-number clause as f64, since whole floats may read back as integers.
+  (def- clause-f64 ((cs any) (key str)) -> f64
+    (let ((a (clause-args cs key)))
+      (cond
+        ((and (pairp a) (f64p (car a))) (car a))
+        ((and (pairp a) (numberp (car a))) (f64 (car a)))
+        (t 0.0))))
+
+  ;; Converts a clause argument list of strings into a vector, rejecting non-strings as nil.
+  (def- clause-strs-loop ((a any) (acc (vec any))) -> any
+    (cond
+      ((null a) acc)
+      ((and (pairp a) (stringp (car a))) (clause-strs-loop (cdr a) (vec-push acc (car a))))
+      (t nil)))
+
+  ;; Parses an acceptance record, returning nil when a required receipt field is missing.
+  (def- parse-accepted ((cs any)) -> any
+    (let* ((vrf (clause-args cs "verify"))
+           (bnc-c (clause-args cs "bench"))
+           (a (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+             "export" (clause-str cs "export"))
+             "spec" (clause-str cs "spec"))
+             "slice" (clause-str cs "slice"))
+             "abi_fingerprint" (clause-str cs "abi-fingerprint"))
+             "kernel_sha256" (clause-str cs "kernel-sha256"))
+             "verify_total" (clause-int vrf "total" 0))
+             "verify_mismatches" (clause-int vrf "mismatches" -1))
+             "backend" (clause-str vrf "backend"))
+             "verify_receipt_sha256" (clause-str cs "verify-receipt-sha256"))
+             "bench_label" (clause-str bnc-c "label"))
+             "bench_speedup_x" (clause-f64 bnc-c "speedup-x"))
+             "bench_baseline_median_ms" (clause-f64 bnc-c "baseline-median-ms"))
+             "bench_alien_median_ms" (clause-f64 bnc-c "alien-median-ms"))
+             "bench_receipt_sha256" (clause-str cs "bench-receipt-sha256"))))
+      (if (and (fx> (len (j/jget-str a "abi_fingerprint" "")) 0)
+               (fx> (len (j/jget-str a "kernel_sha256" "")) 0)
+               (fx> (len (j/jget-str a "verify_receipt_sha256" "")) 0)
+               (fx> (len (j/jget-str a "bench_receipt_sha256" "")) 0)
+               (fx> (j/jget-int a "verify_total" 0) 0)
+               (fx= (j/jget-int a "verify_mismatches" -1) 0))
+        a
+        nil)))
+
+  ;; Parses one node block, returning #(node-or-nil err).
+  (def- parse-node ((form any)) -> (vec any)
+    (if (not (and (pairp form) (equal (str (car form)) "node")))
+      (vec nil "ledger nodes must each be a (node ...) block")
+      (let* ((cs (cdr form))
+             (id (clause-str cs "id"))
+             (state (clause-sym cs "state"))
+             (role (clause-sym cs "role"))
+             (flags (clause-strs-loop (clause-args cs "flags") (vec)))
+             (callees (clause-strs-loop (clause-args cs "callees") (vec)))
+             (callers (clause-strs-loop (clause-args cs "callers") (vec)))
+             (scc (clause-strs-loop (clause-args cs "scc") (vec)))
+             (accepted (if (clause-p cs "accepted") (parse-accepted (clause-args cs "accepted")) nil))
+             (node0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+               "id" id)
+               "name" (clause-str cs "name"))
+               "file" (clause-str cs "file"))
+               "line" (clause-int cs "line" 0))
+               "loc" (clause-int cs "loc" 0))
+               "wave" (clause-int cs "wave" -1))
+               "order" (clause-int cs "order" 0))
+               "grade" (clause-str cs "grade"))
+               "role" role)
+               "source_sha256" (clause-str cs "source-sha256"))
+               "nparams" (clause-int cs "nparams" 0))
+               "external_calls" (clause-int cs "external-calls" 0))
+               "flags" flags)
+               "callees" callees)
+               "callers" callers)
+               "scc" scc)
+               "state" state)))
+        (cond
+          ((or (fx= (len id) 0) (fx= (len (j/jget-str node0 "name" "")) 0)
+               (not (safe-rel-path-p (j/jget-str node0 "file" "")))
+               (fx< (j/jget-int node0 "line" 0) 1) (fx< (j/jget-int node0 "loc" 0) 1)
+               (fx< (j/jget-int node0 "wave" -1) 0)
+               (fx= (len (j/jget-str node0 "source_sha256" "")) 0)
+               (not (or (equal role "code") (equal role "test")))
+               (not (or (equal state "pending") (equal state "migrated")))
+               (not (vecp flags)) (not (vecp callees)) (not (vecp callers)) (not (vecp scc)))
+           (vec nil (cat "malformed ledger node" (if (fx> (len id) 0) (cat ": " id) ""))))
+          ((and (equal state "migrated") (not (mapp accepted)))
+           (vec nil (cat "ledger node " id " claims migrated without a complete acceptance record")))
+          ((and (equal state "pending") (clause-p cs "accepted"))
+           (vec nil (cat "ledger node " id " is pending but carries an acceptance record")))
+          (t (vec (if (mapp accepted) (put node0 "accepted" accepted) node0) ""))))))
+
+  ;; Parses node blocks, rejecting duplicates and unknown edge targets.
+  (def- parse-nodes-loop ((forms any) (seen (map str bool)) (acc (vec any))) -> (vec any)
+    (cond
+      ((null forms) (vec t acc ""))
+      ((not (pairp forms)) (vec nil nil "ledger nodes must be a proper list"))
+      (t
+       (let ((pr (parse-node (car forms))))
+         (cond
+           ((not (mapp (at pr 0))) (vec nil nil (at pr 1)))
+           ((has seen (j/jget-str (at pr 0) "id" ""))
+            (vec nil nil (cat "ledger holds node " (j/jget-str (at pr 0) "id" "") " twice")))
+           (t (parse-nodes-loop (cdr forms) (put seen (j/jget-str (at pr 0) "id" "") t)
+                (vec-push acc (at pr 0)))))))))
+
+  ;; Returns the first unknown edge target across nodes, or "" when the graph is closed.
+  (def- unknown-edge ((nodes (vec any)) (i i64) (known (map str any))) -> str
+    (if (fx>= i (len nodes))
+      ""
+      (let* ((n (at nodes i))
+             (u (edges-known-loop (j/jget-vec n "callees" (vec)) 0 known))
+             (u2 (if (fx> (len u) 0) u (edges-known-loop (j/jget-vec n "callers" (vec)) 0 known))))
+        (if (fx> (len u2) 0) (cat (j/jget-str n "id" "") " -> " u2) (unknown-edge nodes (fx+ i 1) known)))))
+
+  ;; Reads and validates a ledger file, returning #(ok ledger-map err).
+  (def- read-ledger ((path str)) -> (vec any) (!fs-ro !try)
+    (if (not (sh/file-p path))
+      (vec nil nil (cat "ledger not found: " path " (run alien-migrate plan first)"))
+      (let* ((raw (sh/read-file-or path ""))
+             (pr (xa-try (lambda () (parse-lisp raw)))))
+        (cond
+          ((not (eq (at pr 0) 'ok)) (vec nil nil (cat "ledger is not readable S-expression text: " path)))
+          ((or (not (pairp (at pr 1))) (not (null (cdr (at pr 1)))))
+           (vec nil nil "ledger must contain exactly one (migration-ledger ...) form"))
+          (t
+           (let ((form (car (at pr 1))))
+             (if (not (and (pairp form) (equal (str (car form)) "migration-ledger")))
+               (vec nil nil "ledger top-level form must be (migration-ledger ...)")
+               (let* ((cs (cdr form))
+                      (fmt (clause-int cs "format" -1))
+                      (target (clause-sym cs "target"))
+                      (nr (parse-nodes-loop (clause-args cs "nodes") (make-map) (vec))))
+                 (cond
+                   ((not (fx= fmt (ledger-format)))
+                    (vec nil nil (cat "ledger format " (str fmt) " is not supported by this build (it reads format "
+                                      (str (ledger-format)) "); re-plan or use a matching alien-migrate")))
+                   ((not (or (equal target "python") (equal target "node") (equal target "wasm")))
+                    (vec nil nil (cat "ledger target is not python, node, or wasm: " target)))
+                   ((not (at nr 0)) nr)
+                   (t
+                    (let ((u (unknown-edge (at nr 1) 0 (index-nodes (at nr 1) 0 (make-map)))))
+                      (if (fx> (len u) 0)
+                        (vec nil nil (cat "ledger graph points at a node it does not hold: " u))
+                        (vec t (put (put (put (make-map) "target" target)
+                                        "include_tests" (j/json-bool (equal (clause-sym cs "include-tests") "t")))
+                                   "nodes" (order-nodes (at nr 1))) "")))))))))))))
+
+
+  ;; Writes a ledger atomically.
+  (def- write-ledger ((path str) (ledger (map str any))) -> bool (!fs !try)
+    (sh/write-atomic path (emit-ledger ledger) nil))
+
+  ;; Counts nodes matching a role and, when wave is non-negative, one wave.
+  (def- count-nodes ((nodes (vec any)) (i i64) (role str) (wave i64) (state str) (acc i64)) -> i64
+    (if (fx>= i (len nodes))
+      acc
+      (let ((n (at nodes i)))
+        (count-nodes nodes (fx+ i 1) role wave state
+          (if (and (or (fx= (len role) 0) (equal (j/jget-str n "role" "") role))
+                   (or (fx< wave 0) (fx= (j/jget-int n "wave" -1) wave))
+                   (or (fx= (len state) 0) (equal (j/jget-str n "state" "") state)))
+            (fx+ acc 1)
+            acc)))))
+
+  ;; Sums node lines matching a role and state filter (empty string matches everything).
+  (def- sum-loc ((nodes (vec any)) (i i64) (role str) (state str) (acc i64)) -> i64
+    (if (fx>= i (len nodes))
+      acc
+      (let ((n (at nodes i)))
+        (sum-loc nodes (fx+ i 1) role state
+          (if (and (or (fx= (len role) 0) (equal (j/jget-str n "role" "") role))
+                   (or (fx= (len state) 0) (equal (j/jget-str n "state" "") state)))
+            (fx+ acc (j/jget-int n "loc" 0))
+            acc)))))
+
+  ;; Formats a percentage with one decimal, treating an empty denominator as complete.
+  (def- pct-text ((num i64) (den i64)) -> str
+    (if (fx<= den 0)
+      "100.0%"
+      (cat (s/fmt-f64-1 (f64* (f64/ (f64 num) (f64 den)) 100.0)) "%")))
+
+  ;; Bullet-lists ids under a heading, or says none rather than leaving a blank section.
+  (def- id-bullets ((heading str) (ids (list str))) -> str
+    (if (null ids)
+      (cat heading ": none\n")
+      (cat heading ":\n" (id-bullet-lines ids nil))))
+
+  ;; Builds bullet lines for ids into one string.
+  (def- id-bullet-lines ((ids (list str)) (acc (list str))) -> str
+    (if (null ids)
+      (s/join-nonempty (reverse acc) "")
+      (id-bullet-lines (cdr ids) (cons (cat "  - " (car ids) "\n") acc))))
+
+  ;; Merges a fresh graph with prior acceptance, returning #(nodes preserved reset added).
+  ;; Accepted work survives only while its source span is byte-identical to what was accepted.
+  (def- merge-plan ((nodes (vec any)) (i i64) (prior (map str any)) (acc (vec any))
+                    (preserved (list str)) (reset (list str)) (added (list str))) -> (vec any)
+    (if (fx>= i (len nodes))
+      (vec acc (reverse preserved) (reverse reset) (reverse added))
+      (let* ((n (at nodes i))
+             (id (j/jget-str n "id" ""))
+             (old (if (has prior id) (get prior id) nil)))
+        (cond
+          ((not (mapp old))
+           (merge-plan nodes (fx+ i 1) prior (vec-push acc n) preserved reset (cons id added)))
+          ((not (equal (j/jget-str old "state" "") "migrated"))
+           (merge-plan nodes (fx+ i 1) prior (vec-push acc n) preserved reset added))
+          ((equal (j/jget-str old "source_sha256" "") (j/jget-str n "source_sha256" ""))
+           (merge-plan nodes (fx+ i 1) prior
+             (vec-push acc (put (put n "state" "migrated") "accepted" (get old "accepted")))
+             (cons id preserved) reset added))
+          (t
+           (merge-plan nodes (fx+ i 1) prior (vec-push acc n) preserved (cons id reset) added))))))
+
+  ;; Lists prior ids the fresh graph no longer holds.
+  (def- removed-ids ((ids (list str)) (fresh (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ids) (reverse acc))
+      ((has fresh (car ids)) (removed-ids (cdr ids) fresh acc))
+      (t (removed-ids (cdr ids) fresh (cons (car ids) acc)))))
+
+  ;; Accumulates per-wave code totals in one pass, keyed by wave number.
+  (def- wave-stats ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len nodes))
+      acc
+      (let ((n (at nodes i)))
+        (if (not (equal (j/jget-str n "role" "") "code"))
+          (wave-stats nodes (fx+ i 1) acc)
+          (let* ((k (str (j/jget-int n "wave" 0)))
+                 (cur (if (has acc k) (get acc k) (vec 0 0 0 0)))
+                 (done (equal (j/jget-str n "state" "") "migrated"))
+                 (loc (j/jget-int n "loc" 0)))
+            (wave-stats nodes (fx+ i 1)
+              (put acc k (vec (fx+ (at cur 0) 1)
+                              (fx+ (at cur 1) (if done 1 0))
+                              (fx+ (at cur 2) loc)
+                              (fx+ (at cur 3) (if done loc 0))))))))))
+
+  ;; Summarizes waves as bullet lines for code nodes, by node and by line.
+  (def- wave-lines ((stats (map str any)) (w i64) (hi i64) (acc (list str))) -> str
+    (if (fx> w hi)
+      (s/join-nonempty (reverse acc) "")
+      (let ((cur (if (has stats (str w)) (get stats (str w)) nil)))
+        (wave-lines stats (fx+ w 1) hi
+          (if (not (vecp cur))
+            acc
+            (cons (cat "  - Wave " (str w) (if (fx= w 0) " (leaves first)" "") ": "
+                       (str (at cur 1)) "/" (str (at cur 0)) " code node(s) ("
+                       (pct-text (at cur 1) (at cur 0)) "), "
+                       (str (at cur 3)) "/" (str (at cur 2)) " line(s) ("
+                       (pct-text (at cur 3) (at cur 2)) ")\n")
+                  acc))))))
+
+  ;; Runs `plan`: scan statically, freeze graph and waves, and refuse to clobber without --force.
+  (def plan-ledger ((target-raw str) (py-bin str) (node-bin str) (repo str) (path str)
+                    (force bool) (include-tests bool)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((target (sp/canon-target target-raw))
+           (exists (sh/file-p path)))
+      (cond
+        ((not (or (equal target "python") (equal target "node") (equal target "wasm")))
+         (vec nil (cat "plan target '" target-raw "' is not implemented; use python, node, or wasm") (make-map)))
+        ((not (sh/dir-p repo))
+         (vec nil (cat "plan repo directory not found: " repo) (make-map)))
+        ((and exists (not force))
+         (vec nil (cat "ledger already exists: " path
+                       " (pass --force to re-plan; unchanged accepted work keeps its state)") (make-map)))
+        (t
+         (let* ((prior-r (if exists (read-ledger path) (vec t nil "")))
+                (scan-r (scn/run-static-scan target (host-bin-for target py-bin node-bin) repo)))
+           (cond
+             ((not (at prior-r 0)) (vec nil (cat "existing ledger cannot be re-planned: " (at prior-r 2)) (make-map)))
+             ((and exists (not (equal (j/jget-str (at prior-r 1) "target" "") target)))
+              (vec nil (cat "existing ledger targets " (j/jget-str (at prior-r 1) "target" "")
+                            ", and re-planning it as " target " would mix two migrations") (make-map)))
+             ((not (at scan-r 0)) (vec nil (at scan-r 1) (make-map)))
+             (t
+              (let ((nr (nodes-from-scan (at scan-r 2) repo include-tests)))
+                (if (not (at nr 0))
+                  (vec nil (at nr 2) (make-map))
+                  (let* ((fresh (order-nodes (at nr 1)))
+                         (prior-nodes (if exists (j/jget-vec (at prior-r 1) "nodes" (vec)) (vec)))
+                         (prior (index-nodes prior-nodes 0 (make-map)))
+                         (merged (merge-plan fresh 0 prior (vec) nil nil nil))
+                         (nodes (at merged 0))
+                         (preserved (at merged 1))
+                         (reset (at merged 2))
+                         (added (if exists (at merged 3) nil))
+                         (removed (removed-ids (map-keys prior) (index-nodes fresh 0 (make-map)) nil))
+                         (ledger (put (put (put (make-map) "target" target) "include_tests" (j/json-bool include-tests)) "nodes" nodes))
+                         (code (count-nodes nodes 0 "code" -1 "" 0))
+                         (tests (count-nodes nodes 0 "test" -1 "" 0))
+                         (hi (max-wave nodes 0 -1)))
+                    (if (not (write-ledger path ledger))
+                      (vec nil (cat "failed to write ledger: " path) (make-map))
+                      (vec t
+                        (cat "=== alien-migrate " (if exists "Re-plan" "Plan") " (target=" target ") ===\n"
+                             "- Ledger: " path " (format " (str (ledger-format)) ", plain text, no timestamps)\n"
+                             "- Frozen graph: " (str (len nodes)) " node(s), " (str code) " code and "
+                             (str tests) " test, across " (str (fx+ hi 1)) " wave(s)\n"
+                             "- Code lines in the graph: " (str (sum-loc nodes 0 "code" "" 0)) "\n"
+                             (wave-lines (wave-stats nodes 0 (make-map)) 0 hi nil)
+                             (if exists
+                               (cat (id-bullets "- Accepted work kept because its source did not change" preserved)
+                                    (id-bullets "- Accepted work returned to pending because its source changed" reset)
+                                    (id-bullets "- Nodes added since the last plan" added)
+                                    (id-bullets "- Nodes removed since the last plan" removed))
+                               "")
+                             "- Next: alien-migrate next --repo " repo " --ledger " path "\n")
+                        (put (put (put (put (put (put (put (put (put (put (make-map)
+                          "ledger" path)
+                          "target" target)
+                          "format" (ledger-format))
+                          "nodes" (len nodes))
+                          "code_nodes" code)
+                          "test_nodes" tests)
+                          "waves" (fx+ hi 1))
+                          "preserved" (strs-vec preserved (vec)))
+                          "reset" (strs-vec reset (vec)))
+                          "added" (strs-vec added (vec)))))))))))))))
+
+  ;; True when a node is still in the migration queue.
+  (def- pending-code-p ((n (map str any))) -> bool
+    (and (equal (j/jget-str n "role" "") "code")
+         (equal (j/jget-str n "state" "") "pending")))
+
+  ;; Finds the first pending code node in frozen wave order, or nil when the queue is empty.
+  (def- first-pending ((nodes (vec any)) (i i64)) -> any
+    (cond
+      ((fx>= i (len nodes)) nil)
+      ((pending-code-p (at nodes i)) (at nodes i))
+      (t (first-pending nodes (fx+ i 1)))))
+
+  ;; Collects test nodes that reach a node through callers, split into direct and indirect.
+  ;; The walk is reverse breadth-first over frozen caller edges, so it cannot loop on a cycle.
+  (def- test-callers ((index (map str any)) (frontier (list str)) (seen (map str bool))
+                      (direct bool) (d-acc (list str)) (i-acc (list str))) -> (vec any)
+    (if (null frontier)
+      (vec (reverse d-acc) (reverse i-acc))
+      (let* ((step (test-callers-step index frontier seen direct d-acc i-acc nil)))
+        (test-callers index (at step 0) (at step 1) nil (at step 2) (at step 3)))))
+
+  ;; Expands one breadth-first frontier, returning #(next-frontier seen direct indirect).
+  (def- test-callers-step ((index (map str any)) (frontier (list str)) (seen (map str bool))
+                           (direct bool) (d-acc (list str)) (i-acc (list str))
+                           (next-acc (list str))) -> (vec any)
+    (if (null frontier)
+      (vec (reverse next-acc) seen d-acc i-acc)
+      (let* ((id (car frontier))
+             (n (if (has index id) (get index id) nil)))
+        (if (or (has seen id) (not (mapp n)))
+          (test-callers-step index (cdr frontier) seen direct d-acc i-acc next-acc)
+          (let* ((is-test (equal (j/jget-str n "role" "") "test"))
+                 (callers (vec-strs (j/jget-vec n "callers" (vec)) 0 nil)))
+            (test-callers-step index (cdr frontier) (put seen id t) direct
+              (if (and is-test direct) (cons id d-acc) d-acc)
+              (if (and is-test (not direct)) (cons id i-acc) i-acc)
+              (append-strs callers next-acc)))))))
+
+  ;; Prepends a string list onto a reversed accumulator.
+  (def- append-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (append-strs (cdr xs) (cons (car xs) acc))))
+
+  ;; Describes callees by migration state, since a pending callee is usually worth doing first.
+  (def- callee-lines ((ids (vec any)) (i i64) (index (map str any)) (acc (list str))) -> str
+    (if (fx>= i (len ids))
+      (if (fx= (len ids) 0)
+        "- Internal callees: none, so this node is a leaf in the frozen graph\n"
+        (cat "- Internal callees:\n" (s/join-nonempty (reverse acc) "")))
+      (let* ((id (str (at ids i)))
+             (n (if (has index id) (get index id) nil))
+             (state (if (mapp n) (j/jget-str n "state" "pending") "unknown"))
+             (wave (if (mapp n) (j/jget-int n "wave" 0) 0)))
+        (callee-lines ids (fx+ i 1) index
+          (cons (cat "  - " id " (wave " (str wave) ", " state ")\n") acc)))))
+
+  ;; Turns contract notes into bullet lines.
+  (def- note-lines ((notes (vec any)) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len notes))
+      (if (fx= (len notes) 0)
+        "- Contract notes: none; annotations state the whole boundary\n"
+        (cat "- Contract notes:\n" (s/join-nonempty (reverse acc) "")))
+      (note-lines notes (fx+ i 1) (cons (cat "  - " (str (at notes i)) "\n") acc))))
+
+  ;; Names the rendered review view a build publishes for a target.
+  (def- render-view-name ((target str) (slice str)) -> str
+    (cat slice (if (equal target "python") ".render.py" ".render.js")))
+
+  ;; Builds the work packet text for one node, including the exact proof commands accept will check.
+  (def- packet-text ((target str) (repo str) (path str) (n (map str any)) (span str)
+                     (index (map str any)) (tests (vec any)) (draft (map str any))) -> str
+    (let* ((id (j/jget-str n "id" ""))
+           (file (j/jget-str n "file" ""))
+           (slice (j/jget-str draft "slice" ""))
+           (export (j/jget-str draft "export" ""))
+           (dir (cat "alien_slices/" slice))
+           (flags (j/jget-vec n "flags" (vec)))
+           (scc (j/jget-vec n "scc" (vec)))
+           (grade (j/jget-str n "grade" "?")))
+      (cat "=== alien-migrate Work Packet: " id " ===\n"
+           "- Wave " (str (j/jget-int n "wave" 0)) ", grade " grade ", "
+           (str (j/jget-int n "loc" 0)) " line(s) at " file ":" (str (j/jget-int n "line" 0))
+           (if (fx> (len flags) 0) (cat ", flags: " (s/join-nonempty (vec-strs flags 0 nil) ", ")) "")
+           "\n"
+           (cond
+             ((equal grade "D")
+              "- Warning: this is a grade D host boundary (async, yield, or dynamic calls). Migrate a pure core behind a thin host adapter, or pick another node with --id.\n")
+             ((fx> (len scc) 1)
+              (cat "- Warning: this node sits in a recursion cycle with " (str (len scc))
+                   " member(s), so migrate the cycle together: "
+                   (s/join-nonempty (vec-strs scc 0 nil) ", ") "\n"))
+             (t ""))
+           (if (vec-has flags "unresolved-calls" 0)
+             "- Warning: the scanner could not resolve every in-repo call here, so read the body for hidden callees before trusting the wave.\n"
+             "")
+           (callee-lines (j/jget-vec n "callees" (vec)) 0 index nil)
+           (id-bullets "- Tests that call it directly" (at tests 0))
+           (id-bullets "- Tests that reach it through other callers" (at tests 1))
+           "- The frozen graph only knows static calls, so a test that reaches this code dynamically will not appear above.\n"
+           "\nSource span (" file ":" (str (j/jget-int n "line" 0)) ", sha256 "
+           (j/jget-str n "source_sha256" "") "):\n"
+           span
+           "\nDraft contract ("
+           (if (j/jget-bool draft "complete" nil) "complete" "incomplete, see the notes")
+           "):\n"
+           (j/jget-str draft "contract" "")
+           (note-lines (j/jget-vec draft "notes" (vec)) 0 nil)
+           "- Exceptions are never inferred from annotations; add (return err-i64) and (err-exc ...) yourself when the body raises.\n"
+           "\nHow to finish this node:\n"
+           "  1. Save the contract as " dir "/migrate.sexp and write " dir "/" slice ".als.\n"
+           "  2. alien-migrate build --spec " dir "/migrate.sexp --out " dir "/build\n"
+           "  3. alien-migrate verify --spec " dir "/migrate.sexp --out " dir "/build --ref <reference-module> --json " dir "/verify.json\n"
+           "  4. alien-migrate bench --target " target " --spec " dir "/migrate.sexp --out " dir "/build --fn " export
+           " --setup <setup> --baseline-stmt <expr> --alien-stmt <expr> --label " export " --json " dir "/bench.json\n"
+           "  5. alien-migrate accept --repo " repo " --ledger " path " --id " id
+           " --spec " dir "/migrate.sexp --out " dir "/build --verify " dir "/verify.json --bench " dir "/bench.json\n"
+           "\nRendered review view:\n"
+           "- The build publishes " dir "/build/" (render-view-name target slice)
+           ", which is the read-only host-language view of the kernel.\n"
+           "- To regenerate it beside the original: alien-migrate render --file " dir "/" slice ".als --target "
+           target " --orig " repo "/" file "\n")))
+
+  ;; Runs `next`, refusing a drifted span rather than handing out a packet for the wrong code.
+  (def next-work ((py-bin str) (node-bin str) (repo str) (path str) (node-id str)) -> (vec any)
+    (!io !fs-ro !exec !try)
+    (let ((lr (read-ledger path)))
+      (if (not (at lr 0))
+        (vec nil (at lr 2) (make-map))
+        (let* ((ledger (at lr 1))
+               (target (j/jget-str ledger "target" ""))
+               (nodes (j/jget-vec ledger "nodes" (vec)))
+               (index (index-nodes nodes 0 (make-map)))
+               (n (if (fx> (len node-id) 0)
+                    (if (has index node-id) (get index node-id) nil)
+                    (first-pending nodes 0))))
+          (cond
+            ((and (fx> (len node-id) 0) (not (mapp n)))
+             (vec nil (cat "ledger does not hold node " node-id) (make-map)))
+            ((not (mapp n))
+             (vec t
+               (cat "=== alien-migrate Work Packet ===\n"
+                    "- The migration queue is empty: every code node in " path " is migrated.\n"
+                    "- Run alien-migrate status --repo " repo " --ledger " path " to check for drift.\n")
+               (put (put (make-map) "done" (j/json-bool t)) "node" (j/json-null))))
+            ((equal (j/jget-str n "role" "") "test")
+             (vec nil (cat "node " (j/jget-str n "id" "")
+                           " is a test node, and tests stay on the host so they can judge the migration")
+               (make-map)))
+            (t
+             (let ((span (read-span repo (j/jget-str n "file" "")
+                           (j/jget-int n "line" 0) (j/jget-int n "loc" 0))))
+               (cond
+                 ((not (at span 0))
+                  (vec nil (cat (at span 2) ". Run alien-migrate status, then plan --force to re-freeze the graph")
+                    (make-map)))
+                 ((not (equal (sha256-hex (at span 1)) (j/jget-str n "source_sha256" "")))
+                  (vec nil (cat "source for " (j/jget-str n "id" "")
+                                " changed since the plan, so its recorded span may be the wrong code. "
+                                "Run alien-migrate status, then plan --force before taking this packet")
+                    (make-map)))
+                 (t
+                  (let* ((dr (ctr/draft-contract target (host-bin-for target py-bin node-bin) repo n))
+                         (callers (vec-strs (j/jget-vec n "callers" (vec)) 0 nil))
+                         (tests (test-callers index callers
+                                  (put (make-map) (j/jget-str n "id" "") t) t nil nil)))
+                    (if (not (at dr 0))
+                      (vec nil (at dr 2) (make-map))
+                      (vec t (packet-text target repo path n (at span 1) index tests (at dr 1))
+                        (put (put (put (put (put (put (make-map)
+                          "done" (j/json-bool nil))
+                          "node" n)
+                          "source" (at span 1))
+                          "direct_tests" (strs-vec (at tests 0) (vec)))
+                          "indirect_tests" (strs-vec (at tests 1) (vec)))
+                          "draft" (at dr 1))))))))))))))
+
+  ;; Resolves a manifest-relative path the way build does, leaving absolute paths alone.
+  (def- resolve-rel ((base str) (rel str)) -> str
+    (cond
+      ((fx= (len rel) 0) "")
+      ((bld/abs-path-p rel) rel)
+      (t (sh/path-join base rel))))
+
+  ;; Resolves als-extra in build's search order: manifest directory, then build output.
+  (def- resolve-als-extra ((spec-dir str) (out-dir str) (rel str)) -> str (!fs-ro !try)
+    (if (fx= (len rel) 0)
+      ""
+      (let ((p1 (resolve-rel spec-dir rel))
+            (p2 (sh/path-join out-dir rel)))
+        (cond ((sh/exists-p p1) p1) ((sh/exists-p p2) p2) (t p1)))))
+
+  ;; Lists a manifest's export host names.
+  (def- export-names ((fs (list sp/FnSpec)) (acc (vec any))) -> (vec any)
+    (if (null fs) acc (export-names (cdr fs) (vec-push acc (sp/fnspec-host-name (car fs))))))
+
+  ;; Recomputes the kernel hash build recorded, so a stale build cannot pass as current work.
+  (def- kernel-sha256 ((py-bin str) (node-bin str) (spec sp/SliceSpec) (spec-path str)
+                       (out-dir str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let* ((spec-dir (sh/dirname spec-path))
+           (src (resolve-rel spec-dir (sp/slicespec-source spec)))
+           (aex (if (equal (sp/slicespec-target spec) "wasm")
+                  ""
+                  (resolve-als-extra spec-dir out-dir (sp/slicespec-als-extra spec)))))
+      (if (equal (sp/slicespec-target spec) "python")
+        (bld/snapshot-sources-py py-bin src aex "" "")
+        (bld/snapshot-sources-node node-bin src aex "" ""))))
+
+  ;; Checks a build receipt against the manifest and the kernel bytes on disk right now.
+  ;; Returns #(ok binding-map err), where the binding is what verify and bench receipts must echo.
+  (def- build-binding ((py-bin str) (node-bin str) (spec-path str) (out-dir str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let* ((pr (if (sh/file-p spec-path)
+                 (sp/parse-slice-spec (sh/read-file-or spec-path ""))
+                 (vec nil nil (cat "manifest not found: " spec-path))))
+           (rcpt-path (sh/path-join out-dir "build_receipt.json")))
+      (cond
+        ((not (at pr 0)) (vec nil nil (cat "manifest error: " (at pr 2))))
+        ((not (sh/file-p rcpt-path))
+         (vec nil nil (cat "missing build_receipt.json in " out-dir "; build the slice first")))
+        (t
+         (let* ((spec (at pr 1))
+                (dec (j/decode (sh/read-file-or rcpt-path "")))
+                (rcpt (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (cdr dec) nil))
+                (fp (sp/spec-abi-fingerprint spec))
+                (kr (kernel-sha256 py-bin node-bin spec spec-path out-dir)))
+           (cond
+             ((not (mapp rcpt)) (vec nil nil (cat "build receipt is not a JSON object: " rcpt-path)))
+             ((not (at kr 0)) (vec nil nil (at kr 2)))
+             ((not (equal (j/jget-str rcpt "abi_fingerprint" "") fp))
+              (vec nil nil "build receipt does not match the manifest ABI fingerprint; rebuild before recording proof"))
+             ((not (equal (j/jget-str rcpt "source_sha256" "") (at kr 1)))
+              (vec nil nil "kernel source changed since the build; rebuild before recording proof"))
+             (t
+              (vec t (put (put (put (put (put (put (make-map)
+                "slice" (sp/slicespec-name spec))
+                "target" (sp/slicespec-target spec))
+                "host_module" (sp/slicespec-host-module spec))
+                "abi_fingerprint" fp)
+                "kernel_sha256" (at kr 1))
+                "exports" (export-names (sp/slicespec-exports spec) (vec))) ""))))))))
+
+  ;; Copies binding fields onto a receipt map under a format name and version.
+  (def- stamp-receipt ((format str) (binding (map str any)) (base (map str any))) -> (map str any)
+    (put (put (put (put (put (put (put (put base
+      "format" format)
+      "format_version" 1)
+      "slice" (j/jget-str binding "slice" ""))
+      "target" (j/jget-str binding "target" ""))
+      "host_module" (j/jget-str binding "host_module" ""))
+      "abi_fingerprint" (j/jget-str binding "abi_fingerprint" ""))
+      "kernel_sha256" (j/jget-str binding "kernel_sha256" ""))
+      "exports" (j/jget-vec binding "exports" (vec))))
+
+  ;; Binds a verify result to the exact manifest, kernel, and exports it just exercised.
+  (def bind-verify-receipt ((py-bin str) (node-bin str) (spec-path str) (out-dir str)
+                            (ref str) (result (map str any))) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let ((br (build-binding py-bin node-bin spec-path out-dir)))
+      (if (not (at br 0))
+        br
+        (vec t (put (stamp-receipt "alien-migrate-verify" (at br 1) result) "ref" ref) ""))))
+
+  ;; Binds a bench result to one export of one manifest and kernel, refusing unknown exports.
+  (def bind-bench-receipt ((py-bin str) (node-bin str) (spec-path str) (out-dir str)
+                           (fn-name str) (result (map str any))) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let ((br (build-binding py-bin node-bin spec-path out-dir)))
+      (cond
+        ((not (at br 0)) br)
+        ((fx= (len fn-name) 0)
+         (vec nil nil "bench --spec also needs --fn <export>, so the receipt says which export was measured"))
+        ((not (vec-has (j/jget-vec (at br 1) "exports" (vec)) fn-name 0))
+         (vec nil nil (cat "bench --fn " fn-name " is not an export of " spec-path)))
+        ((and (fx> (len (j/jget-str result "target" "")) 0)
+              (not (equal (sp/canon-target (j/jget-str result "target" ""))
+                          (j/jget-str (at br 1) "target" ""))))
+         (vec nil nil "bench target does not match the manifest target"))
+        (t (vec t (put (stamp-receipt "alien-migrate-bench" (at br 1) result) "fn" fn-name) "")))))
+
+  ;; Loads one receipt file and its content hash, returning #(ok map sha256 err).
+  (def- load-receipt ((path str) (label str)) -> (vec any) (!fs-ro !try)
+    (if (not (sh/file-p path))
+      (vec nil nil "" (cat label " receipt not found: " path))
+      (let* ((raw (sh/read-file-or path ""))
+             (dec (j/decode raw)))
+        (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+          (vec t (cdr dec) (sha256-hex raw) "")
+          (vec nil nil "" (cat label " receipt is not a JSON object: " path))))))
+
+  ;; Returns why a receipt does not belong to this build, or "" when it matches exactly.
+  (def- receipt-mismatch ((label str) (format str) (r (map str any)) (binding (map str any))) -> str
+    (cond
+      ((not (equal (j/jget-str r "format" "") format))
+       (cat label " receipt has no " format " binding, so it cannot be tied to this slice; "
+            "rerun the command with --json (bench also needs --spec, --out, and --fn)"))
+      ((not (fx= (j/jget-int r "format_version" -1) 1))
+       (cat label " receipt format version is not 1"))
+      ((not (equal (j/jget-str r "abi_fingerprint" "") (j/jget-str binding "abi_fingerprint" "")))
+       (cat label " receipt was made for a different manifest contract than the spec you passed"))
+      ((not (equal (j/jget-str r "kernel_sha256" "") (j/jget-str binding "kernel_sha256" "")))
+       (cat label " receipt was made for different kernel bytes than the build you passed"))
+      ((not (equal (j/jget-str r "slice" "") (j/jget-str binding "slice" "")))
+       (cat label " receipt names a different slice"))
+      ((not (equal (j/jget-str r "target" "") (j/jget-str binding "target" "")))
+       (cat label " receipt names a different target"))
+      (t "")))
+
+  ;; Validates the verify half of the proof: alien backend, real cases, zero mismatches, this export.
+  (def- verify-problem ((r (map str any)) (binding (map str any)) (export str)) -> str
+    (let ((m (receipt-mismatch "verify" "alien-migrate-verify" r binding))
+          (want-backend (if (equal (j/jget-str binding "target" "") "wasm") "alien-wasm" "alien")))
+      (cond
+        ((fx> (len m) 0) m)
+        ((not (equal (j/jget-str r "backend" "") want-backend))
+         (cat "verify receipt backend is not " want-backend ", so it did not exercise the Alien slice"))
+        ((fx<= (j/jget-int r "total" 0) 0) "verify receipt ran zero cases")
+        ((not (fx= (j/jget-int r "mismatches" -1) 0))
+         (cat "verify receipt reports " (str (j/jget-int r "mismatches" -1)) " mismatch(es)"))
+        ((not (vec-has (j/jget-vec r "exports" (vec)) export 0))
+         (cat "verify receipt does not cover export " export))
+        (t ""))))
+
+  ;; Validates the bench half: this export, plus the same finite and consistent math scorecard demands.
+  (def- bench-problem ((r (map str any)) (binding (map str any)) (export str)) -> str
+    (let ((m (receipt-mismatch "bench" "alien-migrate-bench" r binding)))
+      (cond
+        ((fx> (len m) 0) m)
+        ((not (equal (j/jget-str r "fn" "") export))
+         (cat "bench receipt measured " (j/jget-str r "fn" "(nothing)") ", not " export))
+        ((not (bnc/valid-receipt-p r))
+         "bench receipt numbers are missing, non-finite, or inconsistent with each other")
+        ((fx<= (j/jget-int r "rounds" 0) 0) "bench receipt does not say how many rounds ran")
+        ((or (fx= (len (j/jget-str r "baseline_stmt" "")) 0) (fx= (len (j/jget-str r "alien_stmt" "")) 0))
+         "bench receipt does not record the expressions it measured")
+        (t ""))))
+
+  ;; Makes a spec path repo-relative when it lives under the repo, so the ledger stays portable.
+  (def- portable-spec-path ((repo str) (spec-path str)) -> str
+    (let ((pfx (cat repo "/")))
+      (if (s/starts-with spec-path pfx)
+        (sub spec-path (len pfx) (len spec-path))
+        spec-path)))
+
+  ;; Replaces one node in a vector by id.
+  (def- replace-node ((nodes (vec any)) (i i64) (id str) (node (map str any)) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len nodes))
+      acc
+      (replace-node nodes (fx+ i 1) id node
+        (vec-push acc (if (equal (j/jget-str (at nodes i) "id" "") id) node (at nodes i))))))
+
+  ;; Runs `accept`, which records migrated only when every receipt matches the current build.
+  ;; Receipts are consistency-checked rather than signed, and the docs say where that trust ends.
+  (def accept-node ((py-bin str) (node-bin str) (repo str) (path str) (node-id str)
+                    (spec-path str) (out-dir str) (verify-path str) (bench-path str)
+                    (export-raw str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (let ((lr (read-ledger path)))
+      (if (not (at lr 0))
+        (vec nil (at lr 2) (make-map))
+        (let* ((ledger (at lr 1))
+               (target (j/jget-str ledger "target" ""))
+               (nodes (j/jget-vec ledger "nodes" (vec)))
+               (index (index-nodes nodes 0 (make-map)))
+               (n (if (has index node-id) (get index node-id) nil)))
+          (cond
+            ((not (mapp n)) (vec nil (cat "ledger does not hold node " node-id) (make-map)))
+            ((equal (j/jget-str n "role" "") "test")
+             (vec nil (cat "node " node-id " is a test node, and tests stay on the host") (make-map)))
+            ((equal (j/jget-str n "state" "") "migrated")
+             (vec nil (cat "node " node-id " is already migrated; re-plan with --force if its source changed")
+               (make-map)))
+            (t
+             (let* ((span (read-span repo (j/jget-str n "file" "")
+                            (j/jget-int n "line" 0) (j/jget-int n "loc" 0)))
+                    (br (build-binding py-bin node-bin spec-path out-dir))
+                    (export (if (fx> (len export-raw) 0)
+                              export-raw
+                              (ctr/last-name-component (j/jget-str n "name" ""))))
+                    (vr (load-receipt verify-path "verify"))
+                    (bn (load-receipt bench-path "bench")))
+               (cond
+                 ((not (at span 0)) (vec nil (at span 2) (make-map)))
+                 ((not (equal (sha256-hex (at span 1)) (j/jget-str n "source_sha256" "")))
+                  (vec nil (cat "source for " node-id
+                                " changed since the plan, so these receipts cannot prove the recorded slice. "
+                                "Run status, then plan --force, then verify and bench again") (make-map)))
+                 ((not (at br 0)) (vec nil (at br 2) (make-map)))
+                 ((not (equal (j/jget-str (at br 1) "target" "") target))
+                  (vec nil (cat "manifest targets " (j/jget-str (at br 1) "target" "")
+                                " and the ledger targets " target) (make-map)))
+                 ((not (vec-has (j/jget-vec (at br 1) "exports" (vec)) export 0))
+                  (vec nil (cat "manifest does not export " export
+                                " (pass --export when the slice renames the function)") (make-map)))
+                 ((not (at vr 0)) (vec nil (at vr 3) (make-map)))
+                 ((not (at bn 0)) (vec nil (at bn 3) (make-map)))
+                 (t
+                  (let* ((vp (verify-problem (at vr 1) (at br 1) export))
+                         (bp (bench-problem (at bn 1) (at br 1) export)))
+                    (cond
+                      ((fx> (len vp) 0) (vec nil (cat "accept refused: " vp) (make-map)))
+                      ((fx> (len bp) 0) (vec nil (cat "accept refused: " bp) (make-map)))
+                      (t
+                       (let* ((binding (at br 1))
+                              (accepted (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                "export" export)
+                                "spec" (portable-spec-path repo spec-path))
+                                "slice" (j/jget-str binding "slice" ""))
+                                "abi_fingerprint" (j/jget-str binding "abi_fingerprint" ""))
+                                "kernel_sha256" (j/jget-str binding "kernel_sha256" ""))
+                                "verify_total" (j/jget-int (at vr 1) "total" 0))
+                                "verify_mismatches" 0)
+                                "backend" (j/jget-str (at vr 1) "backend" ""))
+                                "verify_receipt_sha256" (at vr 2))
+                                "bench_label" (j/jget-str (at bn 1) "label" ""))
+                                "bench_speedup_x" (j/jget-f64 (at bn 1) "speedup_x" 0.0))
+                                "bench_baseline_median_ms" (j/jget-f64 (at bn 1) "baseline_median_ms" 0.0))
+                                "bench_alien_median_ms" (j/jget-f64 (at bn 1) "alien_median_ms" 0.0))
+                                "bench_receipt_sha256" (at bn 2)))
+                              (done (put (put n "state" "migrated") "accepted" accepted))
+                              (nodes2 (replace-node nodes 0 node-id done (vec)))
+                              (code (count-nodes nodes2 0 "code" -1 "" 0))
+                              (migrated (count-nodes nodes2 0 "code" -1 "migrated" 0)))
+                         (if (not (write-ledger path (put ledger "nodes" nodes2)))
+                           (vec nil (cat "failed to write ledger: " path) (make-map))
+                           (vec t
+                             (cat "=== alien-migrate Accept: " node-id " ===\n"
+                                  "- Recorded as migrated: "
+                                  (s/fmt-f64-2 (j/jget-f64 accepted "bench_speedup_x" 0.0))
+                                  "x end to end (" (s/fmt-f64-2 (j/jget-f64 accepted "bench_baseline_median_ms" 0.0))
+                                  " ms -> " (s/fmt-f64-2 (j/jget-f64 accepted "bench_alien_median_ms" 0.0))
+                                  " ms medians), " (str (j/jget-int accepted "verify_total" 0))
+                                  " verify cases with 0 mismatches\n"
+                                  "- Proof is bound to slice " (j/jget-str accepted "slice" "")
+                                  ", export " export ", and the current kernel bytes\n"
+                                  "- Progress: " (str migrated) "/" (str code) " code node(s) ("
+                                  (pct-text migrated code) ")\n")
+                             (put (put (put (make-map) "node" done) "migrated" migrated) "code_nodes" code))))))))))))))))
+
+  ;; Builds a collision-free edge key from a caller and callee id.
+  (def- edge-key ((caller str) (callee str)) -> str
+    (cat (str (len caller)) ":" caller callee))
+
+  ;; Adds one node's callee edges to an edge map keyed for O(1) difference checks.
+  (def- collect-edges-node ((caller str) (callees (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len callees))
+      acc
+      (let ((callee (str (at callees i))))
+        (collect-edges-node caller callees (fx+ i 1)
+          (put acc (edge-key caller callee) (cat caller " -> " callee))))))
+
+  ;; Collects every caller-to-callee edge in a graph.
+  (def- collect-edges ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len nodes))
+      acc
+      (collect-edges nodes (fx+ i 1)
+        (collect-edges-node (j/jget-str (at nodes i) "id" "")
+          (j/jget-vec (at nodes i) "callees" (vec)) 0 acc))))
+
+  ;; Lists display strings for keys in a that b does not hold, in deterministic key order.
+  (def- map-difference ((keys (list str)) (a (map str any)) (b (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((null keys) (reverse acc))
+      ((has b (car keys)) (map-difference (cdr keys) a b acc))
+      (t (map-difference (cdr keys) a b (cons (str (get a (car keys))) acc)))))
+
+  ;; Compares frozen nodes with a rescan, returning drift lists in frozen order.
+  ;; A node appears once per kind of drift, so a changed and re-waved node shows in both lists.
+  (def- compare-nodes ((nodes (vec any)) (i i64) (current (map str any))
+                       (migrated-changed (list str)) (pending-changed (list str))
+                       (removed (list str)) (moved (list str)) (rewaved (list str))) -> (vec any)
+    (if (fx>= i (len nodes))
+      (vec (reverse migrated-changed) (reverse pending-changed) (reverse removed)
+           (reverse moved) (reverse rewaved))
+      (let* ((n (at nodes i))
+             (id (j/jget-str n "id" ""))
+             (cur (if (has current id) (get current id) nil)))
+        (if (not (mapp cur))
+          (compare-nodes nodes (fx+ i 1) current migrated-changed pending-changed
+            (cons (cat id " (" (j/jget-str n "state" "") " " (j/jget-str n "role" "") ")") removed)
+            moved rewaved)
+          (let* ((changed (not (equal (j/jget-str n "source_sha256" "")
+                                       (j/jget-str cur "source_sha256" ""))))
+                 (is-migrated (equal (j/jget-str n "state" "") "migrated"))
+                 (line-moved (not (fx= (j/jget-int n "line" 0) (j/jget-int cur "line" 0))))
+                 (wave-moved (not (fx= (j/jget-int n "wave" 0) (j/jget-int cur "wave" 0)))))
+            (compare-nodes nodes (fx+ i 1) current
+              (if (and changed is-migrated) (cons id migrated-changed) migrated-changed)
+              (if (and changed (not is-migrated)) (cons id pending-changed) pending-changed)
+              removed
+              (if (and line-moved (not changed))
+                (cons (cat id " (line " (str (j/jget-int n "line" 0)) " -> "
+                           (str (j/jget-int cur "line" 0)) ", source unchanged)") moved)
+                moved)
+              (if wave-moved
+                (cons (cat id " (wave " (str (j/jget-int n "wave" 0)) " -> "
+                           (str (j/jget-int cur "wave" 0)) ")") rewaved)
+                rewaved)))))))
+
+  ;; Lists ids in a rescan that the frozen graph does not hold, in rescan order.
+  (def- added-ids ((nodes (vec any)) (i i64) (frozen (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i (len nodes)) (reverse acc))
+      ((has frozen (j/jget-str (at nodes i) "id" "")) (added-ids nodes (fx+ i 1) frozen acc))
+      (t (added-ids nodes (fx+ i 1) frozen (cons (j/jget-str (at nodes i) "id" "") acc)))))
+
+  ;; Classifies one caller's code edges into seam buckets, returning the updated counters.
+  (def- seam-edges-node ((n (map str any)) (callees (vec any)) (i i64) (index (map str any))
+                         (active (list str)) (reverse-seams (list str))
+                         (pending i64) (done i64)) -> (vec any)
+    (if (fx>= i (len callees))
+      (vec active reverse-seams pending done)
+      (let* ((callee-id (str (at callees i)))
+             (callee (if (has index callee-id) (get index callee-id) nil))
+             (label (cat (j/jget-str n "id" "") " -> " callee-id)))
+        (if (or (not (mapp callee)) (not (equal (j/jget-str callee "role" "") "code")))
+          (seam-edges-node n callees (fx+ i 1) index active reverse-seams pending done)
+          (let ((caller-done (equal (j/jget-str n "state" "") "migrated"))
+                (callee-done (equal (j/jget-str callee "state" "") "migrated")))
+            (cond
+              ((and (not caller-done) callee-done)
+               (seam-edges-node n callees (fx+ i 1) index (cons label active) reverse-seams pending done))
+              ((and caller-done (not callee-done))
+               (seam-edges-node n callees (fx+ i 1) index active (cons label reverse-seams) pending done))
+              (caller-done
+               (seam-edges-node n callees (fx+ i 1) index active reverse-seams pending (fx+ done 1)))
+              (t
+               (seam-edges-node n callees (fx+ i 1) index active reverse-seams (fx+ pending 1) done))))))))
+
+  ;; Counts code-to-code seams across the frozen graph in one pass over edges.
+  (def- seam-summary ((nodes (vec any)) (i i64) (index (map str any))
+                      (active (list str)) (reverse-seams (list str))
+                      (pending i64) (done i64)) -> (vec any)
+    (if (fx>= i (len nodes))
+      (vec (reverse active) (reverse reverse-seams) pending done)
+      (let ((n (at nodes i)))
+        (if (not (equal (j/jget-str n "role" "") "code"))
+          (seam-summary nodes (fx+ i 1) index active reverse-seams pending done)
+          (let ((r (seam-edges-node n (j/jget-vec n "callees" (vec)) 0 index
+                     active reverse-seams pending done)))
+            (seam-summary nodes (fx+ i 1) index (at r 0) (at r 1) (at r 2) (at r 3)))))))
+
+  ;; Counts pending code nodes the scanner graded as host boundaries.
+  (def- count-grade-d ((nodes (vec any)) (i i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i (len nodes)) acc)
+      ((and (pending-code-p (at nodes i)) (equal (j/jget-str (at nodes i) "grade" "") "D"))
+       (count-grade-d nodes (fx+ i 1) (fx+ acc 1)))
+      (t (count-grade-d nodes (fx+ i 1) acc))))
+
+  ;; Builds per-wave progress as a JSON vector.
+  (def- wave-progress ((stats (map str any)) (w i64) (hi i64) (acc (vec any))) -> (vec any)
+    (if (fx> w hi)
+      acc
+      (let ((cur (if (has stats (str w)) (get stats (str w)) nil)))
+        (wave-progress stats (fx+ w 1) hi
+          (if (not (vecp cur))
+            acc
+            (vec-push acc (put (put (put (put (put (make-map)
+              "wave" w)
+              "code_nodes" (at cur 0))
+              "migrated_nodes" (at cur 1))
+              "code_lines" (at cur 2))
+              "migrated_lines" (at cur 3))))))))
+
+  ;; Runs `status`: rescan, compare against the frozen graph, and report seams and progress.
+  ;; Drift is a finding in the result map, and the CLI and MCP layers turn it into a failure.
+  (def status-ledger ((py-bin str) (node-bin str) (repo str) (path str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let ((lr (read-ledger path)))
+      (if (not (at lr 0))
+        (vec nil (at lr 2) (make-map))
+        (let* ((ledger (at lr 1))
+               (target (j/jget-str ledger "target" ""))
+               (nodes (j/jget-vec ledger "nodes" (vec)))
+               (scan-r (scn/run-static-scan target (host-bin-for target py-bin node-bin) repo)))
+          (if (not (at scan-r 0))
+            (vec nil (at scan-r 1) (make-map))
+            (let ((nr (nodes-from-scan (at scan-r 2) repo (j/jget-bool ledger "include_tests" nil))))
+              (if (not (at nr 0))
+                (vec nil (cat "status cannot compare the ledger with this rescan: " (at nr 2)) (make-map))
+                (let* ((current-nodes (order-nodes (at nr 1)))
+                       (index (index-nodes nodes 0 (make-map)))
+                       (current (index-nodes current-nodes 0 (make-map)))
+                       (cmp (compare-nodes nodes 0 current nil nil nil nil nil))
+                       (added (added-ids current-nodes 0 index nil))
+                       (frozen-edges (collect-edges nodes 0 (make-map)))
+                       (current-edges (collect-edges current-nodes 0 (make-map)))
+                       (new-edges (map-difference (map-keys current-edges) current-edges frozen-edges nil))
+                       (gone-edges (map-difference (map-keys frozen-edges) frozen-edges current-edges nil))
+                       (seams (seam-summary nodes 0 index nil nil 0 0))
+                       (stats (wave-stats nodes 0 (make-map)))
+                       (hi (max-wave nodes 0 -1))
+                       (code (count-nodes nodes 0 "code" -1 "" 0))
+                       (migrated (count-nodes nodes 0 "code" -1 "migrated" 0))
+                       (code-lines (sum-loc nodes 0 "code" "" 0))
+                       (migrated-lines (sum-loc nodes 0 "code" "migrated" 0))
+                       (drift (or (not (null (at cmp 0))) (not (null (at cmp 1))) (not (null (at cmp 2)))
+                                  (not (null (at cmp 3))) (not (null (at cmp 4))) (not (null added))
+                                  (not (null new-edges)) (not (null gone-edges)))))
+                  (vec t
+                    (cat "=== alien-migrate Status (target=" target ") ===\n"
+                         "- Progress: " (str migrated) "/" (str code) " code node(s) migrated ("
+                         (pct-text migrated code) "), " (str migrated-lines) "/" (str code-lines)
+                         " code line(s) in the graph (" (pct-text migrated-lines code-lines) ")\n"
+                         (wave-lines stats 0 hi nil)
+                         "- Seams: " (str (len (at seams 0)))
+                         " host-to-Alien seam(s) where pending code calls migrated code, "
+                         (str (at seams 2)) " edge(s) still entirely on the host, "
+                         (str (at seams 3)) " edge(s) entirely in Alien\n"
+                         (id-bullets "- Reverse seams, where migrated code still calls pending code" (at seams 1))
+                         (if (fx> (count-grade-d nodes 0 0) 0)
+                           (cat "- Host boundaries: " (str (count-grade-d nodes 0 0))
+                                " pending code node(s) are grade D (async, yield, or dynamic), so expect a host adapter there\n")
+                           "")
+                         "\nDrift since the plan"
+                         (if drift ":\n" ": none. The frozen graph still matches the source.\n")
+                         (if drift
+                           (cat (id-bullets "- Source changed under migrated slices, so their proof is stale" (at cmp 0))
+                                (id-bullets "- Source changed under pending nodes" (at cmp 1))
+                                (id-bullets "- Nodes the rescan no longer finds" (at cmp 2))
+                                (id-bullets "- Nodes added since the plan" added)
+                                (id-bullets "- Nodes that moved within their file" (at cmp 3))
+                                (id-bullets "- Nodes whose wave changed" (at cmp 4))
+                                (id-bullets "- New call edges" new-edges)
+                                (id-bullets "- Removed call edges" gone-edges)
+                                "\nRun alien-migrate plan --force to re-freeze the graph. Accepted work whose\n"
+                                "source did not change keeps its state, and changed slices return to pending.\n")
+                           ""))
+                    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                      "drift" (j/json-bool drift))
+                      "target" target)
+                      "code_nodes" code)
+                      "migrated_nodes" migrated)
+                      "code_lines" code-lines)
+                      "migrated_lines" migrated-lines)
+                      "waves" (wave-progress stats 0 hi (vec)))
+                      "host_to_alien_seams" (strs-vec (at seams 0) (vec)))
+                      "reverse_seams" (strs-vec (at seams 1) (vec)))
+                      "host_only_edges" (at seams 2))
+                      "alien_only_edges" (at seams 3))
+                      "migrated_source_changed" (strs-vec (at cmp 0) (vec)))
+                      "pending_source_changed" (strs-vec (at cmp 1) (vec)))
+                      "removed_nodes" (strs-vec (at cmp 2) (vec)))
+                      "added_nodes" (strs-vec added (vec)))
+                      "moved_nodes" (strs-vec (at cmp 3) (vec)))
+                      "rewaved_nodes" (strs-vec (at cmp 4) (vec)))
+                      "new_edges" (strs-vec new-edges (vec)))
+                      "removed_edges" (strs-vec gone-edges (vec)))))))))))
+)

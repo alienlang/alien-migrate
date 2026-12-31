@@ -17,6 +17,7 @@
 (import am_mutate :as mut)
 (import am_doctor :as doc)
 (import am_mcp :as mcp)
+(import am_ledger :as led)
 
 ;; True when string x appears in allowed flag list xs.
 (def- str-in-list-p ((x str) (xs (list str))) -> bool
@@ -56,7 +57,7 @@
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
             ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix")
-                      (equal tok "--with-tests") (equal tok "--static"))
+                      (equal tok "--with-tests") (equal tok "--static") (equal tok "--include-tests"))
                   (or (null (cdr args)) (s/starts-with (car (cdr args)) "--")))
              (parse-flags-strict (cdr args) allowed (put m tok "true")))
             ((null (cdr args))
@@ -97,13 +98,17 @@
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...> | --assemble-py <w1,w2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
-           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--spec <migrate.sexp> --out <build-dir> --fn <export>] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  scorecard  --inputs <a.json,b.json,...> [--svg-dir <dir>]\n"
            "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
            "  parity     --dir <work-dir> --fallback-env <ENV> --cmd <shell-cmd>\n"
            "  mutate     --target <file> --test-cmd <cmd> [--build-cmd <cmd>] [--kinds <csv>] [--fn <csv>] [--lines <csv>] [--jobs <N>] [--min-score <BPS>] [--max <N>] [--schemata] [--json <out>] [--sarif <out>] [--pit-bin <bin>]\n"
            "  doctor     [--alien-dir <dir>] [--python <py>] [--node <node>] [--json <out>]\n"
+           "  plan       --repo <dir> [--ledger <migration.sexp>] [--target python|node|wasm] [--force] [--include-tests] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  next       --repo <dir> [--ledger <migration.sexp>] [--id <node-id>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  accept     --repo <dir> --id <node-id> --spec <migrate.sexp> --out <build-dir> --verify <verify.json> --bench <bench.json> [--ledger <migration.sexp>] [--export <name>] [--json <out>]\n"
+           "  status     --repo <dir> [--ledger <migration.sexp>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  mcp\n"))
     0))
 
@@ -227,6 +232,7 @@
         (ref-m (flag-or m "--ref" (flag-or m "--py-ref" "")))
         (ref-d (flag-or m "--ref-dir" ""))
         (n-str (flag-or m "--fuzz-cases" "200"))
+        (jout (flag-or m "--json" ""))
         (py (resolve-python m))
         (nd (resolve-node m)))
     (cond
@@ -250,12 +256,24 @@
                  1)
                (let* ((info (at vr 2))
                       (drej (j/jget-int info "domain_rejected" 0))
-                      (dsuf (if (fx> drej 0) (cat " (" (str drej) " domain-rejected)") "")))
-                 (write-stdout (cat "[OK] Differential verification passed: "
-                                    (str (j/jget-int info "total" 0)) " cases" dsuf
-                                    ", 0 mismatches (backend="
-                                    (j/jget-str info "backend" "") ")\n"))
-                 0)))))))))
+                      (dsuf (if (fx> drej 0) (cat " (" (str drej) " domain-rejected)") ""))
+                      (bound (if (fx> (len jout) 0)
+                               (led/bind-verify-receipt py nd spec-p out-d ref-m (put info "ref_dir" ref-d))
+                               (vec t info "")))
+                      (wok (if (and (at bound 0) (fx> (len jout) 0))
+                             (sh/write-atomic jout (cat (j/encode-pretty (at bound 1)) "\n") nil)
+                             t)))
+                 (cond
+                   ((not (at bound 0))
+                    (progn (print-err (cat "verification passed, but its receipt could not be bound to the build: " (at bound 2))) 1))
+                   ((not wok)
+                    (progn (print-err (cat "failed to write verify JSON: " jout)) 1))
+                   (t
+                    (write-stdout (cat "[OK] Differential verification passed: "
+                                       (str (j/jget-int info "total" 0)) " cases" dsuf
+                                       ", 0 mismatches (backend="
+                                       (j/jget-str info "backend" "") ")\n"))
+                    0)))))))))))
 
 ;; Executes the `bench` subcommand.
 (def- cmd-bench ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
@@ -268,12 +286,18 @@
         (inn-s (flag-or m "--inner" "50"))
         (lbl (flag-or m "--label" "slice"))
         (jout (flag-or m "--json" ""))
+        (spec-p (flag-or m "--spec" ""))
+        (out-d (flag-or m "--out" ""))
+        (fn-nm (flag-or m "--fn" ""))
         (hbin (if (node-target-p (flag-or m "--target" "python")) (resolve-node m) (resolve-python m))))
     (cond
       ((and (has m "--baseline-stmt") (has m "--py-stmt"))
        (progn (print-err "conflicting alias flags: --baseline-stmt and --py-stmt") 2))
       ((or (fx= (len bst) 0) (fx= (len alst) 0))
        (progn (print-err "bench requires --baseline-stmt <expr> and --alien-stmt <expr>") 1))
+      ((and (or (fx> (len spec-p) 0) (fx> (len out-d) 0) (fx> (len fn-nm) 0))
+            (or (fx= (len spec-p) 0) (fx= (len out-d) 0) (fx= (len fn-nm) 0)))
+       (progn (print-err "bench receipt binding needs --spec, --out, and --fn together") 2))
       (t
        (let* ((rds (s/parse-pos-int rds-s))
               (inn (s/parse-pos-int inn-s))
@@ -281,13 +305,20 @@
                     (if (fx> rds 0) rds 7) (if (fx> inn 0) inn 50) lbl)))
          (if (not (at br 0))
            (progn (print-err (at br 1)) 1)
-           (let* ((data (at br 2))
-                  (wok (if (fx> (len jout) 0)
+           (let* ((raw (at br 2))
+                  (bound (if (fx> (len spec-p) 0)
+                           (led/bind-bench-receipt (resolve-python m) (resolve-node m) spec-p out-d fn-nm (put (put (put raw "setup" setup) "baseline_stmt" bst) "alien_stmt" alst))
+                           (vec t raw "")))
+                  (data (if (at bound 0) (at bound 1) raw))
+                  (wok (if (and (at bound 0) (fx> (len jout) 0))
                          (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
                          t)))
-             (if (not wok)
-               (progn (print-err (cat "failed to write bench JSON: " jout)) 1)
-               (progn (write-stdout (bnc/format-bench-report data)) 0)))))))))
+             (cond
+               ((not (at bound 0))
+                (progn (print-err (cat "benchmark ran, but its receipt could not be bound to the build: " (at bound 2))) 1))
+               ((not wok)
+                (progn (print-err (cat "failed to write bench JSON: " jout)) 1))
+               (t (progn (write-stdout (bnc/format-bench-report data)) 0))))))))))
 
 ;; True when JSON decoded value x is a finite number (int or f64).
 (def- json-num-p ((x any)) -> bool
@@ -584,6 +615,72 @@
             (print-err (at res 1))
             1)))))))
 
+;; Resolves the ledger path, defaulting to migration.sexp inside the repo.
+(def- ledger-path ((m (map str str)) (repo str)) -> str
+  (let ((p (flag-or m "--ledger" "")))
+    (if (fx> (len p) 0) p (sh/path-join repo "migration.sexp"))))
+
+;; Prints a ledger command result, writes optional JSON, and maps drift to exit code 1.
+(def- emit-ledger-result ((res (vec any)) (jout str)) -> i64 (!io !fs !try)
+  (if (not (at res 0))
+    (progn (print-err (at res 1)) 1)
+    (let ((wok (if (fx> (len jout) 0)
+                 (sh/write-atomic jout (cat (j/encode-pretty (at res 2)) "\n") nil)
+                 t)))
+      (if (not wok)
+        (progn (print-err (cat "failed to write ledger JSON: " jout)) 1)
+        (progn
+          (write-stdout (at res 1))
+          (if (j/jget-bool (at res 2) "drift" nil) 1 0))))))
+
+;; Executes `plan`, which freezes the static graph into a committable ledger.
+(def- cmd-plan ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((repo (flag-or m "--repo" "."))
+         (frc-r (parse-bool-flag (flag-or m "--force" "false")))
+         (inc-r (parse-bool-flag (flag-or m "--include-tests" "false"))))
+    (cond
+      ((not (at frc-r 0))
+       (progn (print-err (cat "invalid --force value (expected true|false|yes|no|1|0): " (flag-or m "--force" ""))) 2))
+      ((not (at inc-r 0))
+       (progn (print-err (cat "invalid --include-tests value (expected true|false|yes|no|1|0): " (flag-or m "--include-tests" ""))) 2))
+      (t
+       (emit-ledger-result
+         (led/plan-ledger (flag-or m "--target" "python") (resolve-python m) (resolve-node m)
+           repo (ledger-path m repo) (at frc-r 1) (at inc-r 1))
+         (flag-or m "--json" ""))))))
+
+;; Executes `next`, which prints the work packet for the following node in wave order.
+(def- cmd-next ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((repo (flag-or m "--repo" ".")))
+    (emit-ledger-result
+      (led/next-work (resolve-python m) (resolve-node m) repo (ledger-path m repo) (flag-or m "--id" ""))
+      (flag-or m "--json" ""))))
+
+;; Executes `accept`, which records migrated only against matching verify and bench receipts.
+(def- cmd-accept ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((repo (flag-or m "--repo" "."))
+        (id (flag-or m "--id" ""))
+        (spec (flag-or m "--spec" ""))
+        (out (flag-or m "--out" ""))
+        (vrf-p (flag-or m "--verify" ""))
+        (bnc-p (flag-or m "--bench" "")))
+    (if (or (fx= (len id) 0) (fx= (len spec) 0) (fx= (len out) 0)
+            (fx= (len vrf-p) 0) (fx= (len bnc-p) 0))
+      (progn
+        (print-err "accept requires --id <node> --spec <migrate.sexp> --out <build-dir> --verify <verify.json> --bench <bench.json>")
+        1)
+      (emit-ledger-result
+        (led/accept-node (resolve-python m) (resolve-node m) repo (ledger-path m repo) id
+          spec out vrf-p bnc-p (flag-or m "--export" ""))
+        (flag-or m "--json" "")))))
+
+;; Executes `status`, which rescans and reports drift, seams, and progress.
+(def- cmd-status ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((repo (flag-or m "--repo" ".")))
+    (emit-ledger-result
+      (led/status-ledger (resolve-python m) (resolve-node m) repo (ledger-path m repo))
+      (flag-or m "--json" ""))))
+
 ;; Prints strict flag parse error and returns exit code 2.
 (def- flag-err ((msg str)) -> i64 !io
   (progn (print-err msg) 2))
@@ -614,10 +711,10 @@
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-render (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "verify")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--ref" "--py-ref" "--ref-dir" "--fuzz-cases" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-verify (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "bench")
-           (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--target" "--setup" "--baseline-stmt" "--py-stmt" "--alien-stmt" "--spec" "--out" "--fn" "--pythonpath" "--rounds" "--inner" "--label" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-bench (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "scorecard")
            (let ((pr (parse-flags-strict rest (list "--inputs" "--svg-dir") (make-map))))
@@ -637,6 +734,18 @@
           ((equal cmd "doctor")
            (let ((pr (parse-flags-strict rest (list "--alien-dir" "--python" "--node" "--json") (make-map))))
              (if (at pr 0) (cmd-doctor (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "plan")
+           (let ((pr (parse-flags-strict rest (list "--repo" "--ledger" "--target" "--force" "--include-tests" "--json" "--python" "--node") (make-map))))
+             (if (at pr 0) (cmd-plan (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "next")
+           (let ((pr (parse-flags-strict rest (list "--repo" "--ledger" "--id" "--json" "--python" "--node") (make-map))))
+             (if (at pr 0) (cmd-next (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "accept")
+           (let ((pr (parse-flags-strict rest (list "--repo" "--ledger" "--id" "--spec" "--out" "--verify" "--bench" "--export" "--json" "--python" "--node") (make-map))))
+             (if (at pr 0) (cmd-accept (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "status")
+           (let ((pr (parse-flags-strict rest (list "--repo" "--ledger" "--json" "--python" "--node") (make-map))))
+             (if (at pr 0) (cmd-status (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "mcp")
            (let ((pr (parse-flags-strict rest nil (make-map))))
              (if (at pr 0) (mcp/run-mcp-server) (flag-err (at pr 2)))))
