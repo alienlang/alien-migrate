@@ -1,0 +1,476 @@
+#!/usr/bin/env alien-run
+;;; examples/marked_pilot/run_pilot.aln -- Wave 0 and Wave 1 of markedjs/marked, end to end.
+;;; Fetches marked at a pinned commit, scans it with the static leaf-first scanner, builds the
+;;; generated Node-API slice, then stages baseline, Wave 0, chatty Wave 1, and collapsed trees
+;;; so upstream tests, spec parity, boundary crossings, and timings all compare like with like.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_scan :as scn)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m, or the fallback dflt when the flag is absent.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; First half of the generated Node driver that stages and patches the four trees.
+(def- driver-script-p1 () -> str
+  (cat
+    "'use strict';\n"
+    "// Staging, patching, upstream tests, parity, and timing for the marked pilot.\n"
+    "// The Alien runner writes this file into the output directory; nothing here is\n"
+    "// tracked host source, and the upstream tests are never touched.\n"
+    "const fs = require('fs');\n"
+    "const path = require('path');\n"
+    "const { spawnSync } = require('child_process');\n"
+    "const [upstream, sliceDir, work, node, scriptDir, roundsArg] = process.argv.slice(2);\n"
+    "const rounds = Number(roundsArg || 5);\n"
+    "\n"
+    "// One entry per migrated node: file, name, first stage that includes it, and\n"
+    "// the TypeScript wrapper that keeps the upstream signature. The original\n"
+    "// JavaScript body stays in the tree as __js_<name> for the lone-surrogate\n"
+    "// guard, so a guarded node can always fall back to exactly what upstream did.\n"
+    "const GUARD = String.raw`const __loneSurrogate = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;`;\n"
+    "const NODES = [\n"
+    "  ['helpers.ts', 'isAsciiAlphanumeric', 'wave0',\n"
+    "    'function isAsciiAlphanumeric(code: number) { return __native.is_ascii_alphanumeric(code); }'],\n"
+    "  ['helpers.ts', 'countUnmatchedClosing', 'wave0',\n"
+    "    'function countUnmatchedClosing(link: string, end: number, opening: string, closing: string) { return __native.count_unmatched_closing(link, end, opening, closing); }'],\n"
+    "  ['helpers.ts', 'expandTabs', 'wave0',\n"
+    "    'export function expandTabs(line: string, indent = 0) { return __loneSurrogate.test(line) ? __js_expandTabs(line, indent) : __native.expand_tabs(line, indent); }'],\n"
+    "  ['Tokenizer.ts', 'canPairRuns', 'wave0',\n"
+    "    'function canPairRuns(openLength: number, closeLength: number) { return __native.can_pair_runs(openLength, closeLength); }'],\n"
+    "  ['helpers.ts', 'findClosingBracket', 'chatty',\n"
+    "    'export function findClosingBracket(str: string, b: string) { return __native.find_closing_bracket(str, b); }'],\n"
+    "  ['helpers.ts', 'backtickRunLength', 'chatty',\n"
+    "    'export function backtickRunLength(src: string, pos: number): number { return __native.backtick_run_length(src, pos); }'],\n"
+    "  ['helpers.ts', 'rtrim', 'chatty',\n"
+    "    \"export function rtrim(str: string, c: string) { return (c.length !== 1 || c.charCodeAt(0) > 127 || __loneSurrogate.test(str)) ? __js_rtrim(str, c) : __native.rtrim_ascii(str, c); }\"],\n"
+    "  ['helpers.ts', 'trimTrailingSpaceTabNewline', 'chatty',\n"
+    "    'export function trimTrailingSpaceTabNewline(str: string) { return __loneSurrogate.test(str) ? __js_trimTrailingSpaceTabNewline(str) : __native.trim_trailing_space_tab_newline(str); }'],\n"
+    "  ['helpers.ts', 'trimTrailingBlankLines', 'chatty',\n"
+    "    'export function trimTrailingBlankLines(str: string) { return __loneSurrogate.test(str) ? __js_trimTrailingBlankLines(str) : __native.trim_trailing_blank_lines(str); }'],\n"
+    "  ['helpers.ts', 'dedentColumns', 'chatty',\n"
+    "    'export function dedentColumns(line: string, indent: number) { return __loneSurrogate.test(line) ? __js_dedentColumns(line, indent) : __native.dedent_columns(line, indent); }'],\n"
+    "  ['helpers.ts', 'escapeHtmlEntities', 'chatty',\n"
+    "    'export function escapeHtmlEntities(html: string, encode?: boolean) { return __loneSurrogate.test(html) ? __js_escapeHtmlEntities(html, encode) : __native.escape_html_entities(html, !!encode); }'],\n"
+    "  ['helpers.ts', 'decodeNumericCharacterReferences', 'chatty',\n"
+    "    'export function decodeNumericCharacterReferences(text: string) { return __loneSurrogate.test(text) ? __js_decodeNumericCharacterReferences(text) : __native.decode_numeric_character_references(text); }'],\n"
+    "  ['Tokenizer.ts', 'firstLine', 'chatty',\n"
+    "    'function firstLine(src: string) { return __loneSurrogate.test(src) ? __js_firstLine(src) : __native.first_line(src); }'],\n"
+    "  // The seam collapse gets its own stage, so the boundary it removes can be\n"
+    "  // measured on its own. Until here, findAutolinkEnd is still JavaScript and\n"
+    "  // crosses Node-API for every bracket count and entity character.\n"
+    "  ['helpers.ts', 'findAutolinkEnd', 'final',\n"
+    "    'export function findAutolinkEnd(link: string) { return __native.find_autolink_end(link); }'],\n"
+    "];\n"
+    "const STAGES = ['baseline', 'wave0', 'chatty', 'final'];\n"
+    "const stageIndex = s => STAGES.indexOf(s);\n"
+    "\n"
+    "function stageTree(stage) {\n"
+    "  const tree = path.join(work, stage);\n"
+    "  fs.rmSync(tree, { recursive: true, force: true });\n"
+    "  fs.cpSync(upstream, tree, {\n"
+    "    recursive: true,\n"
+    "    filter: src => path.basename(src) !== '.git' && path.basename(src) !== 'node_modules',\n"
+    "  });\n"
+    "  // Upstream builds lib/ with esbuild, which needs dev dependencies. Node 22\n"
+    "  // strips the types itself, so a re-export stands in for the bundle and the\n"
+    "  // unmodified tests import exactly the path they expect.\n"
+    "  fs.mkdirSync(path.join(tree, 'lib', 'native'), { recursive: true });\n"
+    "  fs.writeFileSync(path.join(tree, 'lib', 'marked.esm.js'), \"export * from '../src/marked.ts';\\n\");\n"
+    "  for (const f of fs.readdirSync(sliceDir)) {\n"
+    "    if (f.endsWith('.node') || f.endsWith('.mjs') || f.endsWith('.d.ts')) {\n"
+    "      fs.copyFileSync(path.join(sliceDir, f), path.join(tree, 'lib', 'native', f));\n"
+    "    }\n"
+    "  }\n"
+    "  const byFile = new Map();\n"
+    "  for (const [file, name, first, wrapper] of NODES) {\n"
+    "    if (stageIndex(first) > stageIndex(stage)) continue;\n"
+    "    if (!byFile.has(file)) byFile.set(file, []);\n"
+    "    byFile.get(file).push([name, wrapper]);\n"
+    "  }\n"
+    "  for (const [file, nodes] of byFile) {\n"
+    "    const fp = path.join(tree, 'src', file);\n"
+    "    let text = fs.readFileSync(fp, 'utf8');\n"
+    "    for (const [name] of nodes) {\n"
+    "      const decl = new RegExp('(^|\\\\n)(export function|function) ' + name + '\\\\(');\n"
+    "      if (!decl.test(text)) throw new Error('declaration not found: ' + file + ' ' + name);\n"
+    "      text = text.replace(decl, '$1function __js_' + name + '(');\n"
+    "    }\n"
+    "    const head = \"import * as __native from '../lib/native/marked_native.mjs';\\n\" + GUARD + '\\n';\n"
+    "    const tail = '\\n// alien-migrate pilot wrappers (see docs/pilot-marked.md)\\n' +\n"
+    "      nodes.map(n => n[1]).join('\\n') + '\\n';\n"
+    "    fs.writeFileSync(fp, head + text + tail);\n"
+    "  }\n"
+    "  return tree;\n"
+    "}\n"))
+
+;; Second half of the generated Node driver: tests, parity, crossings, and timing.
+(def- driver-script-p2 () -> str
+  (cat
+    "function run(args, cwd) {\n"
+    "  const r = spawnSync(node, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });\n"
+    "  return r;\n"
+    "}\n"
+    "\n"
+    "const trees = {};\n"
+    "for (const stage of STAGES) trees[stage] = stageTree(stage);\n"
+    "console.log('staged ' + STAGES.join(', ') + ' under ' + work);\n"
+    "\n"
+    "// Every unit test that runs without dev dependencies, byte for byte upstream.\n"
+    "// bin.test.js and Parser.test.js import @markedjs/testutils, so they are the\n"
+    "// two files this pilot cannot run here, and the doc says so plainly.\n"
+    "const UNIT = ['test/unit/Hooks.test.js', 'test/unit/instance.test.js', 'test/unit/Lexer.test.js',\n"
+    "  'test/unit/marked.test.js', 'test/unit/demo.test.js'];\n"
+    "for (const stage of ['baseline', 'wave0', 'chatty', 'final']) {\n"
+    "  const r = run(['--test', '--test-reporter=tap', ...UNIT], trees[stage]);\n"
+    "  const line = (r.stdout.match(/^# (?:tests|pass|fail) .*$/gm) || []).join('  ');\n"
+    "  console.log('unit ' + stage + ': exit=' + r.status + '  ' + line.replaceAll('# ', ''));\n"
+    "  if (r.status !== 0) {\n"
+    "    console.log(r.stdout.slice(-4000));\n"
+    "    console.log(r.stderr.slice(-2000));\n"
+    "    process.exit(1);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "const parity = run([path.join(scriptDir, 'parity.mjs'), trees.baseline, trees.final,\n"
+    "  path.join(trees.final, 'lib', 'native', 'marked_native.mjs')], work);\n"
+    "process.stdout.write(parity.stdout);\n"
+    "if (parity.status !== 0) { console.log(parity.stderr); process.exit(1); }\n"
+    "\n"
+    "\n"
+    "// Instrumented copies count how often each wrapper crosses Node-API. The\n"
+    "// timed trees stay clean, because a counter in the hot path would be one\n"
+    "// more thing the numbers had to explain.\n"
+    "for (const stage of ['chatty', 'final']) {\n"
+    "  const tree = path.join(work, 'count-' + stage);\n"
+    "  fs.rmSync(tree, { recursive: true, force: true });\n"
+    "  fs.cpSync(trees[stage], tree, { recursive: true });\n"
+    "  for (const f of fs.readdirSync(path.join(tree, 'src'))) {\n"
+    "    if (!f.endsWith('.ts')) continue;\n"
+    "    const fp = path.join(tree, 'src', f);\n"
+    "    const text = fs.readFileSync(fp, 'utf8');\n"
+    "    const at = text.indexOf('// alien-migrate pilot wrappers');\n"
+    "    if (at < 0) continue;\n"
+    "    const tail = text.slice(at).replace(/__native\\.(\\w+)\\(/g,\n"
+    "      '(globalThis.__c.$1 = (globalThis.__c.$1 || 0) + 1, __native.$1)(');\n"
+    "    fs.writeFileSync(fp, 'globalThis.__c = globalThis.__c || {};\\n' + text.slice(0, at) + tail);\n"
+    "  }\n"
+    "  console.log('crossings ' + stage + ':');\n"
+    "  const r = run([path.join(scriptDir, 'count.mjs'), tree, scriptDir], work);\n"
+    "  process.stdout.write(r.stdout);\n"
+    "  if (r.status !== 0) { console.log(r.stderr); process.exit(1); }\n"
+    "}\n"
+    "\n"
+    "if (rounds > 0) {\n"
+    "  // Whole passes over the stages, one fresh process each, so JIT warmup and\n"
+    "  // machine drift land on every stage alike. Each child reports its own\n"
+    "  // median per workload, and the table below is the median of those.\n"
+    "  const samples = {};\n"
+    "  for (let i = 0; i < rounds; i++) {\n"
+    "    for (const stage of STAGES) {\n"
+    "      const r = run([path.join(scriptDir, 'bench.mjs'), trees[stage]], work);\n"
+    "      if (r.status !== 0) { console.log(r.stdout, r.stderr); process.exit(1); }\n"
+    "      const got = JSON.parse(r.stdout.trim().split('\\n').at(-1));\n"
+    "      samples[stage] = samples[stage] || {};\n"
+    "      for (const [k, v] of Object.entries(got)) {\n"
+    "        (samples[stage][k] = samples[stage][k] || []).push(v);\n"
+    "      }\n"
+    "    }\n"
+    "    console.log('timing pass ' + (i + 1) + ' of ' + rounds + ' done');\n"
+    "  }\n"
+    "  const median = a => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];\n"
+    "  const out = {};\n"
+    "  for (const stage of STAGES) {\n"
+    "    out[stage] = {};\n"
+    "    for (const [k, v] of Object.entries(samples[stage])) {\n"
+    "      out[stage][k] = { median: median(v), min: Math.min(...v), max: Math.max(...v), passes: v };\n"
+    "    }\n"
+    "  }\n"
+    "  fs.writeFileSync(path.join(work, 'timings.json'), JSON.stringify(out, null, 2) + '\\n');\n"
+    "  for (const k of Object.keys(out.baseline)) {\n"
+    "    const parts = STAGES.map(s => s + ' ' + out[s][k].median.toFixed(3) + ' ms (' +\n"
+    "      (out.baseline[k].median / out[s][k].median).toFixed(2) + 'x)');\n"
+    "    console.log(k + ': ' + parts.join('  '));\n"
+    "  }\n"
+    "  console.log('timings written to ' + path.join(work, 'timings.json'));\n"
+    "}\n"))
+
+;; Generated timing child, measuring one staged tree end to end through Node.
+(def- bench-script () -> str
+  (cat
+    "// One timing process for one staged tree. Everything is measured end to\n"
+    "// end through Node, so string copying across Node-API and the shim guard\n"
+    "// are inside the numbers rather than explained away.\n"
+    "import path from 'node:path';\n"
+    "const tree = process.argv[2];\n"
+    "const { marked } = await import(path.join(tree, 'lib', 'marked.esm.js'));\n"
+    "const helpers = await import(path.join(tree, 'src', 'helpers.ts'));\n"
+    "\n"
+    "function section(i) {\n"
+    "  return '## Section ' + i + ': rendering & escaping\\n\\n' +\n"
+    "    'A paragraph with *emphasis*, **strong text**, `inline code ' + i + '`, a ' +\n"
+    "    '[link](https://example.com/docs/' + i + '?a=1&b=2 \"Title ' + i + '\"), an autolink ' +\n"
+    "    'www.example.com/path/' + i + '), entities &#169; &copy; &#x1F600;, and plain words ' +\n"
+    "    'that keep the lexer honest about ordinary prose in a document of this size.\\n\\n' +\n"
+    "    '- first item ' + i + ' with `code`\\n- second item with [reference][r' + i + ']\\n\\t- tabbed nested item\\n\\n' +\n"
+    "    '> A blockquote line ' + i + '\\n> with a continuation\\n\\n' +\n"
+    "    '| Name | Value |\\n| --- | ---: |\\n| alpha ' + i + ' | ' + (i * 7) + ' |\\n| beta | `x < y` |\\n\\n' +\n"
+    "    '```js\\nconst value' + i + ' = compute(' + i + ', \"a & b\");\\nif (value' + i + ' < 10) { console.log(\\'<ok>\\'); }\\n```\\n\\n' +\n"
+    "    '[r' + i + ']: https://example.com/ref/' + i + '\\n\\n';\n"
+    "}\n"
+    "let doc = '# Pilot document\\n\\n';\n"
+    "for (let i = 0; i < 120; i++) doc += section(i);\n"
+    "let auto = '';\n"
+    "for (let i = 0; i < 400; i++) {\n"
+    "  auto += 'See www.example.com/docs/(guide-' + i + ')/page?x=1&y=2). Also ' +\n"
+    "    'https://example.com/a/' + i + '/(b)&copy; and www.test.org/x/' + i + ']... end\\n\\n';\n"
+    "}\n"
+    "let esc = '';\n"
+    "for (let i = 0; i < 300; i++) {\n"
+    "  esc += 'Text ' + i + ' with <angle> & ampersands, \"quotes\", \\'apostrophes\\', entities ' +\n"
+    "    '&#169; &#x48;&#105; &copy; &#0; and `code <>& ' + i + '` plus ordinary prose.\\n\\n';\n"
+    "}\n"
+    "// The seam on its own: long URLs whose tails make the JavaScript caller ask\n"
+    "// for a bracket count and then walk an entity character by character.\n"
+    "const urls = [];\n"
+    "for (let i = 0; i < 200; i++) {\n"
+    "  urls.push('www.example.com/' + 'segment/'.repeat(12) + '(guide-' + i + ')/page?x=1&y=2)&hellip;');\n"
+    "  urls.push('https://example.com/' + 'a('.repeat(30) + i + ')))...');\n"
+    "}\n"
+    "\n"
+    "const bigEscape = '<p class=\"lead\">Welcome & enjoy \"marked\" in <b>Node.js</b>: x < y && y > z, entities &#169; &copy;!</p>\\n'.repeat(700);\n"
+    "const bigDecode = 'Text &#169; &#x48;&#105; &copy; & bare &#x1F600; &#0; ordinary words here. '.repeat(900);\n"
+    "function time(fn, iterations) {\n"
+    "  const rounds = [];\n"
+    "  for (let r = 0; r < 7; r++) {\n"
+    "    const t0 = performance.now();\n"
+    "    let sink = 0;\n"
+    "    for (let i = 0; i < iterations; i++) sink += fn();\n"
+    "    rounds.push((performance.now() - t0) / iterations);\n"
+    "    if (!sink) throw new Error('empty result');\n"
+    "  }\n"
+    "  rounds.sort((a, b) => a - b);\n"
+    "  return rounds[3];\n"
+    "}\n"
+    "const jobs = {\n"
+    "  doc78k: [() => marked.parse(doc).length, 12],\n"
+    "  autolinks50k: [() => marked.parse(auto).length, 25],\n"
+    "  escapes43k: [() => marked.parse(esc).length, 25],\n"
+    "  findAutolinkEnd400: [() => urls.reduce((a, u) => a + helpers.findAutolinkEnd(u), 0), 400],\n"
+    "  escapeBig: [() => helpers.escapeHtmlEntities(bigEscape, true).length, 200],\n"
+    "  decodeBig: [() => helpers.decodeNumericCharacterReferences(bigDecode).length, 200],\n"
+    "};\n"
+    "for (const [fn, n] of Object.values(jobs)) for (let i = 0; i < 25; i++) fn();\n"
+    "const out = {};\n"
+    "for (const [name, [fn, n]] of Object.entries(jobs)) out[name] = time(fn, n);\n"
+    "console.log(JSON.stringify(out));\n"))
+
+;; Generated parity child covering upstream spec inputs and kernel differentials.
+(def- parity-script () -> str
+  (cat
+    "// Parity that the unit tests do not reach: every upstream spec input parsed\n"
+    "// by both trees, plus seeded differential checks of the kernels themselves.\n"
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "const [baseline, final, nativePath] = process.argv.slice(2);\n"
+    "const before = (await import(path.join(baseline, 'lib', 'marked.esm.js'))).Marked;\n"
+    "const after = (await import(path.join(final, 'lib', 'marked.esm.js'))).Marked;\n"
+    "const h = await import(path.join(baseline, 'src', 'helpers.ts'));\n"
+    "const n = await import(nativePath);\n"
+    "\n"
+    "let inputs = 0, mismatches = 0;\n"
+    "function compare(label, markdown, options) {\n"
+    "  inputs++;\n"
+    "  const a = new before(options).parse(markdown);\n"
+    "  const b = new after(options).parse(markdown);\n"
+    "  if (a !== b) {\n"
+    "    mismatches++;\n"
+    "    if (mismatches <= 5) console.log('spec mismatch: ' + label);\n"
+    "  }\n"
+    "}\n"
+    "const specs = path.join(baseline, 'test', 'specs');\n"
+    "for (const dir of fs.readdirSync(specs)) {\n"
+    "  const full = path.join(specs, dir);\n"
+    "  if (!fs.statSync(full).isDirectory()) continue;\n"
+    "  const options = dir === 'commonmark' ? { gfm: false } : {};\n"
+    "  for (const f of fs.readdirSync(full).sort()) {\n"
+    "    if (f.endsWith('.json')) {\n"
+    "      const cases = JSON.parse(fs.readFileSync(path.join(full, f), 'utf8'));\n"
+    "      cases.forEach((c, i) => compare(dir + '/' + f + '#' + i, c.markdown, options));\n"
+    "    } else if (f.endsWith('.md')) {\n"
+    "      compare(dir + '/' + f, fs.readFileSync(path.join(full, f), 'utf8'), options);\n"
+    "      compare(dir + '/' + f + ' (pedantic)', fs.readFileSync(path.join(full, f), 'utf8'), { pedantic: true });\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "console.log('spec parity: ' + inputs + ' inputs, ' + mismatches + ' mismatches');\n"
+    "\n"
+    "let s = 123456789;\n"
+    "const rnd = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };\n"
+    "const pieces = ['a', 'B', '1', '_', '<', '>', '&', '\"', \"'\", '#', ';', '(', ')', '[', ']', '\\\\', '`',\n"
+    "  '\\t', ' ', '\\n', 'www.example.com', '&amp;', '&#38;', '&#x1F600;', '&#0;', '&#xD800;',\n"
+    "  '&#1114112;', '&#12345678;', '&#x1234567;', '&copy;', '&x', '&#65', '\\u00e9', '\\u{1F600}', '\\u00a0', '~', '*',\n"
+    "  '?!.,:', 'x=1', '- item', '###', '////', '%20', '\\uFFFD'];\n"
+    "const strs = ['', ' ', '\\n\\n', 'a', '&#38;', '&', '(((', ')))', '\\\\(', '\\t\\t x', 'www.a.com/(b).',\n"
+    "  'www.a.com/&copy;', '\\u{1F600}\\u{1F600}))'];\n"
+    "for (let i = 0; i < 4000; i++) {\n"
+    "  let t = '';\n"
+    "  const k = Math.floor(rnd() * 14);\n"
+    "  for (let j = 0; j < k; j++) t += pieces[Math.floor(rnd() * pieces.length)];\n"
+    "  strs.push(t);\n"
+    "}\n"
+    "let checks = 0, bad = 0;\n"
+    "function eq(label, a, b) {\n"
+    "  checks++;\n"
+    "  if (a !== b) { bad++; if (bad <= 10) console.log('kernel mismatch ' + label, JSON.stringify(a), JSON.stringify(b)); }\n"
+    "}\n"
+    "for (const t of strs) {\n"
+    "  eq('escape', h.escapeHtmlEntities(t, true), n.escape_html_entities(t, true));\n"
+    "  eq('escapeNoEncode', h.escapeHtmlEntities(t), n.escape_html_entities(t, false));\n"
+    "  eq('decode', h.decodeNumericCharacterReferences(t), n.decode_numeric_character_references(t));\n"
+    "  eq('rtrim', h.rtrim(t, '\\n'), n.rtrim_ascii(t, '\\n'));\n"
+    "  eq('rtrimHash', h.rtrim(t, '#'), n.rtrim_ascii(t, '#'));\n"
+    "  eq('trimSpaceTabNewline', h.trimTrailingSpaceTabNewline(t), n.trim_trailing_space_tab_newline(t));\n"
+    "  eq('trimBlankLines', h.trimTrailingBlankLines(t), n.trim_trailing_blank_lines(t));\n"
+    "  eq('findAutolinkEnd', h.findAutolinkEnd(t), n.find_autolink_end(t));\n"
+    "  eq('findClosingBracket', h.findClosingBracket(t, '()'), n.find_closing_bracket(t, '()'));\n"
+    "  const e = t.indexOf('\\n');\n"
+    "  eq('firstLine', e < 0 ? t : t.slice(0, e), n.first_line(t));\n"
+    "  for (const ind of [0, 1, 2, 3, 4, 5, 7, 8]) {\n"
+    "    eq('expandTabs', h.expandTabs(t, ind), n.expand_tabs(t, ind));\n"
+    "    eq('dedentColumns', h.dedentColumns(t, ind), n.dedent_columns(t, ind));\n"
+    "  }\n"
+    "  for (const p of [0, 1, 2, 3, 5, t.length - 1, t.length, t.length + 2]) {\n"
+    "    eq('backtickRunLength', h.backtickRunLength(t, p), n.backtick_run_length(t, p));\n"
+    "  }\n"
+    "}\n"
+    "// The crossing itself, shown rather than asserted: an index kernel answers\n"
+    "// correctly for a lone surrogate, while a string kernel would lose it.\n"
+    "const lone = 'a\\uD800<';\n"
+    "console.log('lone surrogate, JS escape ' + JSON.stringify(h.escapeHtmlEntities(lone, true)) +\n"
+    "  ' vs unguarded native ' + JSON.stringify(n.escape_html_entities(lone, true)));\n"
+    "console.log('lone surrogate, guarded final tree ' +\n"
+    "  JSON.stringify(new after().parse('a\\uD800< b\\n')) + ' vs baseline ' +\n"
+    "  JSON.stringify(new before().parse('a\\uD800< b\\n')));\n"
+    "console.log('kernel differential: ' + checks + ' checks, ' + bad + ' mismatches');\n"
+    "if (mismatches || bad) process.exit(1);\n"))
+
+;; Generated child that counts Node-API crossings in an instrumented tree.
+(def- count-script () -> str
+  (cat
+    "// Counts boundary crossings in an instrumented tree, reusing the exact\n"
+    "// workloads the timing child defines so the two cannot drift apart.\n"
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "const [tree, scriptDir] = process.argv.slice(2);\n"
+    "const { marked } = await import(path.join(tree, 'lib', 'marked.esm.js'));\n"
+    "const helpers = await import(path.join(tree, 'src', 'helpers.ts'));\n"
+    "let src = fs.readFileSync(path.join(scriptDir, 'bench.mjs'), 'utf8');\n"
+    "src = src.slice(src.indexOf('function section'), src.indexOf('function time'));\n"
+    "const w = new Function(src + '; return { doc, auto, esc, urls };')();\n"
+    "for (const k of ['doc', 'auto', 'esc']) {\n"
+    "  globalThis.__c = {};\n"
+    "  marked.parse(w[k]);\n"
+    "  const total = Object.values(globalThis.__c).reduce((a, b) => a + b, 0);\n"
+    "  console.log('  ' + k + ': ' + total + ' crossings ' + JSON.stringify(globalThis.__c));\n"
+    "}\n"
+    "globalThis.__c = {};\n"
+    "for (const u of w.urls) helpers.findAutolinkEnd(u);\n"
+    "console.log('  urls400: ' + Object.values(globalThis.__c).reduce((a, b) => a + b, 0) +\n"
+    "  ' crossings ' + JSON.stringify(globalThis.__c));\n"))
+
+
+;; Clones markedjs/marked at the pinned pilot commit, reusing an existing
+;; checkout under the output directory so repeat runs stay offline.
+(def- fetch-marked ((dest str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((pinned "91c6660ed7171f2170a164c160dc848feb71411a"))
+    (if (sh/dir-p dest)
+      (progn
+        (write-stdout (cat "reusing " dest " (delete it to fetch again)\n"))
+        0)
+      (let* ((c (sh/exec-cmd (list "git" "clone" "-q" "https://github.com/markedjs/marked.git" dest) ""))
+             (rc (at c 0)))
+        (if (not (fx= rc 0))
+          (progn (print-err (cat "git clone failed:\n" (at c 2))) 1)
+          (let ((k (sh/exec-cmd (list "git" "-C" dest "checkout" "-q" pinned) "")))
+            (if (fx= (at k 0) 0)
+              (progn
+                (write-stdout (cat "fetched markedjs/marked at " pinned "\n"))
+                0)
+              (progn (print-err (cat "git checkout failed:\n" (at k 2))) 1))))))))
+
+;; Runs the static leaf-first scan over the whole upstream tree and prints
+;; the headline counts. The doc records the staged source-only scan too.
+(def- report-scan ((nd str) (repo str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((r (scn/run-static-scan "node" nd repo)))
+    (if (not (at r 0))
+      (progn (print-err (cat "static scan failed: " (at r 1))) 1)
+      (let ((d (at r 2)))
+        (write-stdout
+          (cat "scan (whole repo): " (str (j/jget-int d "files_scanned" 0)) " files, "
+               (str (j/jget-int d "total_functions" 0)) " functions, "
+               (str (j/jget-int d "leaf_count" 0)) " Wave-0 leaves, "
+               (str (j/jget-int d "wave_count" 0)) " waves, "
+               (str (j/jget-int d "cycle_count" 0)) " cycle SCCs, "
+               (str (j/jget-int d "skipped_files" 0)) " skipped\n"))
+        0))))
+
+;; Builds the slice, writes the generated harnesses, and runs the driver.
+(def- build-and-run ((upstream str) (out-dir str) (adir str) (nd str)
+                     (pilot-dir str) (rounds str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((s-out (sh/path-join out-dir "slice"))
+         (scripts (sh/path-join out-dir "scripts"))
+         (b (bld/build-slice-target (sh/path-join pilot-dir "migrate.sexp") s-out adir "python3" nd)))
+    (if (not (at b 0))
+      (progn (print-err (cat "marked Node build failed: " (at b 1))) 1)
+      (let* ((info (at b 2))
+             (_mk (sh/mkdir-p scripts))
+             (_w1 (sh/write-atomic (sh/path-join scripts "driver.cjs")
+                                   (cat (driver-script-p1) (driver-script-p2)) nil))
+             (_w2 (sh/write-atomic (sh/path-join scripts "bench.mjs") (bench-script) nil))
+             (_w3 (sh/write-atomic (sh/path-join scripts "parity.mjs") (parity-script) nil))
+             (_w4 (sh/write-atomic (sh/path-join scripts "count.mjs") (count-script) nil))
+             (_p (write-stdout (cat "built marked_native: obj=" (str (j/jget-int info "obj_bytes" 0))
+                                    " B, .node=" (str (j/jget-int info "so_bytes" 0)) " B\n")))
+             (r (sh/exec-cmd (list nd (sh/path-join scripts "driver.cjs") upstream s-out
+                                   (sh/path-join out-dir "work") nd scripts rounds) "")))
+        (write-stdout (at r 1))
+        (if (fx> (len (at r 2)) 0) (print-err (at r 2)) 0)
+        (at r 0)))))
+
+;; Pilot entry: fetch or accept a marked tree, scan it, then migrate it.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (out-dir (flag-or m "--out" ""))
+         (given (flag-or m "--marked-dir" ""))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (nd (bld/resolve-host-bin (flag-or m "--node" (sh/getenv-or "NODE" "node"))))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/marked_pilot"))
+         (rounds (flag-or m "--rounds" "5")))
+    (if (fx= (len out-dir) 0)
+      (progn
+        (print-err "Usage: run_pilot.aln --out <dir> [--marked-dir <path>] [--alien-dir <dir>] [--node <node>] [--rounds <n>]")
+        1)
+      (let* ((_mk (sh/mkdir-p out-dir))
+             (upstream (if (fx> (len given) 0) given (sh/path-join out-dir "upstream")))
+             (fc (if (fx> (len given) 0) 0 (fetch-marked upstream))))
+        (if (not (fx= fc 0))
+          fc
+          (let ((sc (report-scan nd upstream)))
+            (if (fx= sc 0)
+              (build-and-run upstream out-dir adir nd pilot-dir rounds)
+              sc)))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))

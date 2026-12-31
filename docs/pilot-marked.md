@@ -1,0 +1,359 @@
+# Pilot: markedjs/marked through Wave 1
+
+This pilot took a real public TypeScript library,
+[markedjs/marked](https://github.com/markedjs/marked) at commit
+`91c6660ed7171f2170a164c160dc848feb71411a` (version 18.4.5, MIT), through
+Wave 0 and Wave 1 with the tool as it exists in v0.6.0. It lives in
+`examples/marked_pilot/`, and the runner fetches the upstream tree at that
+exact commit rather than vendoring it.
+
+The short version is uncomfortable and useful in equal measure. Correctness
+was never the hard part, because every stage passed the same unmodified
+upstream tests. The hard part is that the generated Node ABI can express
+only a small slice of an ordinary library, and the slice it can express
+crosses the boundary so often, copying a string each time, that the
+migrated library runs slower than the JavaScript it replaced.
+
+## At a Glance
+
+- **Seam collapse, measured on its own:** joining `findAutolinkEnd` to its
+  already-migrated leaves made that seam **1.43x faster** (`0.324 ms` to
+  `0.227 ms` for 400 long URLs, from 1,800 Node-API crossings down to 400).
+  The collapsed version still runs at **0.74x** the JavaScript original,
+  though, because one crossing per URL still copies the whole URL.
+- **Whole library, end to end through Node:** the final tree parses a
+  79 KB document at **0.50x** baseline (`5.512 ms` to `11.002 ms`), a
+  50 KB autolink-heavy document at **0.52x**, and a 43 KB escape-heavy
+  one at **0.89x**. Wave 0 alone is roughly neutral, which is exactly what
+  you'd expect from leaves that barely run.
+- **Where native code does win:** one coarse call to `escapeHtmlEntities`
+  on a 73 KB string runs **1.37x faster** than V8, guard included. The
+  kernels aren't slow. The boundary is chatty, and the strings are small.
+- **How much migrated:** **14 of the 99 Wave-0 and Wave-1 library nodes**
+  (4 of 32, then 10 of 67). Six map onto the generated ABI exactly. The
+  other eight return strings, so they need a host-side lone-surrogate
+  guard, because the UTF-8 crossing would otherwise corrupt the input.
+- **Correctness:** 452 unmodified upstream unit tests passed at every
+  stage, 2,228 upstream spec inputs produced identical HTML, and 136,442
+  seeded differential kernel checks found no mismatch.
+
+## Choosing the Repository on Evidence
+
+We scanned both suggested candidates first, once as whole repositories and
+once staged down to library source plus root configs. That staging was
+manual work, by the way. `scan` has no include or exclude flags, so a whole
+repo scan cheerfully offers test files, demo scripts, and config functions
+as migration leaves.
+
+- **marked (chosen):** the whole repo gave 96 files, 332 functions, 52
+  Wave-0 leaves, and 8 waves. Library source alone gave 13 files, 166
+  functions, 32 Wave-0, 67 Wave-1, and 3 cycle SCCs. Its 70 import and
+  re-export specifiers are all relative `.ts` paths, and the scanner
+  resolved the edges that matter here, including both callees of
+  `findAutolinkEnd`.
+- **npm/node-semver (not chosen):** library source gave 106 functions, 9
+  Wave-0, 42 Wave-1, and 20 cycle SCCs at commit
+  `10745038c12c6f98e0079b3f28365f28bf74f8e2` (version 7.8.6, ISC). Fifteen
+  of its 16 exposed Wave-1 candidates carry unresolved calls, and some
+  missing edges are plainly wrong. `functions/cmp.js:cmp`, for instance,
+  calls six sibling modules it requires at the top of the file, yet the
+  scan reports zero callees. CommonJS default requires look much weaker
+  than ESM named imports in this scanner.
+- **Boundary cleanliness:** semver's nine leaves include a constructor, two
+  `toString` methods, an options-object identity function, and two array
+  predicates. Only `isDigit` and `isLetter` compute anything, and even they
+  accept `string | undefined`. Marked's leaves aren't pristine either, as
+  the log below shows, but its `helpers.ts` holds real typed string work.
+- **Tests with the Node available here:** marked's TypeScript runs directly
+  under Node v22.23.5 type stripping, and 452 unit tests passed with
+  nothing installed. Semver's suite couldn't start, because it imports
+  `tap` and no dev dependencies were present. That isn't a verdict on
+  semver, it's simply the environment we had. It still decided the pick,
+  since an unmodified test suite we can actually run is the point.
+- **License:** marked is MIT and semver is ISC, so neither was a problem.
+  Marked is copyright the MarkedJS contributors (2018 onwards) and
+  Christopher Jeffrey (2011-2018), and the pilot doesn't vendor its code.
+
+### How the ordinary config and alias setup fared
+
+This one deserves a straight answer, because v0.6.0 spent many review
+rounds on contrived configs. In the ordinary case, almost nothing happened.
+
+Marked's real setup is a `tsconfig.json` with `NodeNext` modules and
+`allowImportingTsExtensions`, a `tsconfig-type-test.json` that extends it
+and maps `marked` to `./lib/marked.d.ts` under `paths`, an esbuild config
+with no alias at all, and a flat ESLint config. Scanning with all of that
+present, then again with the tsconfigs removed, then again with
+`package.json` removed too, produced identical library waves every time.
+The `paths` entry is test-only and no source file imports `marked`, so it
+quite correctly changed nothing.
+
+The one config artefact that did show up was noise rather than danger.
+`esbuild.config.js` is both read as configuration and scanned as source, so
+its `config` function arrived as a 33rd Wave-0 leaf. Semver behaved the
+same way from the other direction. It has no tsconfig, no `imports` or
+`exports` map, and a legacy ESLint config that discovers local config files
+by reading the directory, and removing every config left its scan byte for
+byte identical. Ordinary repos like these simply don't exercise the alias
+machinery, and a pilot like this one can't validate it.
+
+Two scanner limits mattered far more in practice. First, the JSON report
+caps `candidates` and `actionable_units` at 25 and each wave's function
+list at 12, so a 99-node log cannot be read off one scan. We reconstructed
+the full list from closure scans (each file with its transitive imports,
+where the wave counts subtract cleanly) and a source audit, and the result
+reconciles exactly with the global counts. The report doesn't emit edge
+totals or an unresolved aggregate either, so this doc claims no
+resolved-edge coverage percentage; computing one from a capped graph would
+be inventing a number. Second, TypeScript types don't
+reach the resolver at all. Every row reports `typed_params: 0`, and a
+method call on a parameter stays unproven, so `rtrim`, `trimTrailingBlankLines`,
+and a dozen other call-free helpers sit in Wave 1 purely because `str.slice`
+looked unresolved. Wave 1 here means "the scanner couldn't confirm a call"
+at least as often as it means "this calls a leaf".
+
+## What Migrated, and What the ABI Could Express
+
+We counted a node as expressible only when its parameters and return map
+directly onto generated ABI types, with the shim allowed to fill defaults
+but not to project fields out of objects or invent a wire encoding. That
+line matters. Plenty of nodes could be forced through by dismantling a
+token in JavaScript and reassembling it afterwards, and several Wave-0
+renderer methods just return a constant, but calling that an ABI that
+expresses the node would flatter the result.
+
+- **Exact, six nodes:** Wave-0 `isAsciiAlphanumeric`,
+  `countUnmatchedClosing`, and `canPairRuns`, then Wave-1
+  `findAutolinkEnd`, `findClosingBracket`, and `backtickRunLength`. Index
+  kernels convert between the bridge's UTF-8 bytes and JavaScript's UTF-16
+  code units inside the kernel, so an astral character counts as two units
+  and a lone surrogate still gets the right answer.
+- **Guarded, eight nodes:** Wave-0 `expandTabs`, then `rtrim`,
+  `trimTrailingSpaceTabNewline`, `trimTrailingBlankLines`,
+  `dedentColumns`, `escapeHtmlEntities`,
+  `decodeNumericCharacterReferences`, and `firstLine`. Each returns a
+  string built from its input, and `napi_get_value_string_utf8` turns a
+  lone surrogate into U+FFFD before the kernel ever sees it. The pilot
+  shows this rather than asserting it: JavaScript escapes `"a\uD800<"` to
+  `"a\uD800&lt;"`, while the unguarded native call returns the replacement
+  character instead. The shim therefore tests for a lone surrogate first
+  and falls back to the untouched upstream body when it finds one. That
+  guard is a regex scan in JavaScript on every call, and it's inside every
+  number below.
+- **Numeric domain:** `i64` parameters reject fractions, `NaN`, and missing
+  arguments, where the TypeScript signatures say `number` or optional. The
+  internal call sites always pass integers, so nothing broke, but the ABI
+  is narrower than the declared type and the shim has to supply defaults.
+
+The public API didn't change at all. The runner patches only internal
+declarations in a staged copy, keeps each upstream body as `__js_<name>`,
+and leaves `src/marked.ts`, the exports map, and every test file alone.
+
+## Numbers, End to End Through Node
+
+One fresh process per stage per pass, five passes, each child reporting its
+own median after warmup. The spans across passes were tight, roughly 1 to 3
+percent, so the differences below aren't noise.
+
+- **79 KB document:** baseline `5.512 ms`, Wave 0 `5.595 ms` (0.99x),
+  chatty Wave 1 `11.030 ms` (0.50x), final `11.002 ms` (0.50x).
+- **50 KB of autolinks:** baseline `2.107 ms`, Wave 0 `2.658 ms` (0.79x),
+  chatty `4.405 ms` (0.48x), final `4.047 ms` (0.52x).
+- **43 KB of escapes and entities:** baseline `2.189 ms`, Wave 0
+  `2.154 ms` (1.02x), chatty `2.442 ms` (0.90x), final `2.446 ms` (0.89x).
+- **The seam alone, 400 long URLs:** baseline `0.168 ms`, Wave 0
+  `0.323 ms`, chatty `0.324 ms`, final `0.227 ms`. Collapsing the seam
+  recovered 30 percent of the chatty cost, which is real, and it still
+  didn't beat V8.
+- **Coarse direct calls:** escaping one 73 KB string took `0.652 ms`
+  against `0.895 ms` in JavaScript (1.37x). Decoding one 68 KB string
+  took `0.902 ms` against `0.877 ms` (0.97x), because the kernel makes two
+  passes and the guard makes a third.
+
+Crossing counts explain the parse numbers better than any kernel profile
+could. Parsing the 79 KB document crosses Node-API 8,764 times, including
+3,601 escapes and 2,401 entity decodes on strings that are mostly a few
+dozen characters. Worse, `firstLine` receives the remaining source rather
+than a line, so its 840 calls each copy a large suffix of the document and
+scan it again for lone surrogates. Removing just that one node from the
+chatty tree took the document from `11.42 ms` to `8.47 ms` in a single-pass
+ablation, and removing escape and decode together took it to `9.03 ms`.
+A borrowed string view, or even a substring parameter, would change this
+picture more than any kernel tuning.
+
+## Every Wave-0 and Wave-1 Node That Didn't Migrate
+
+Eighty-five of 99 nodes stayed in TypeScript. Each appears once below under
+its primary blocker, and the groups are ranked by how many nodes that gap
+blocks, because that ranking is what should drive ABI work. Secondary
+blockers are common and noted where they'd mislead otherwise.
+
+### Structured objects, tokens, options, and `this` (43 nodes)
+
+The generated ABI has no object, record, or receiver type, and marked's
+whole middle is tokens going in and tokens coming out.
+
+- **Wave 0:** `scanLastPossibleEmStrongDelClosers` returns a frame object
+  that also holds the source string by reference. `_getDefaults` builds a
+  fresh options object. `hasLinks` takes a `Links` object or `undefined`
+  and walks its keys. `Marked.setOptions` spreads options into `this`.
+  `_TextRenderer.br`, `.checkbox`, `.codespan`, `.html`, and `.text`, and
+  `_Renderer.br`, `.checkbox`, `.def`, `.hr`, `.html`, `.space`, and
+  `.tablerow` all take a token, even when the body ignores it or reads one
+  field.
+- **Wave 1 token consumers:** `_TextRenderer.del`, `.em`, `.image`, `.link`,
+  and `.strong`, plus `_Renderer.blockquote`, `.heading`, `.listitem`,
+  `.paragraph`, `.tablecell`, `.strong`, `.em`, and `.del`. These also call
+  `this.parser.parseInline`, so they'd need a callback as well as a token.
+- **Wave 1 token producers and state readers:** `_Tokenizer.space`,
+  `.paragraph`, `.escape`, `.br`, and `.autolink` return a token or
+  `undefined` from `this.rules`. `_Tokenizer.constructor`,
+  `_Renderer.constructor`, and `_Hooks.constructor` wire `this.options`.
+  `isLazyDelimiter` reads lexer state and calls the `lineColumn` function
+  stored in it. `hasDefaultBlocks` compares tokenizer identity against a
+  snapshot.
+- **Wave 1 plumbing:** `_Lexer.appendRaw` mutates a token and a private
+  cache, `_Lexer.inlineTokens` carries `this` through a try/finally, and
+  `Marked.lexer` and `Marked.parser` pass options and tokens through.
+
+### Regular expressions as values (15 nodes)
+
+Marked keeps its grammar in regex objects that callers may replace, and it
+compares them by identity to decide whether a fast path is safe. A kernel
+can't receive one, return one, or ask whether it's the default.
+
+- **Wave 0:** `getParagraphRule` swaps one rule for another by identity,
+  and `noopTest.exec` is a stand-in that returns `null`.
+- **Wave 1 rules plumbing:** `_other.listItemRegex`, `cachedIndentRegex`,
+  and `edit` build regexes, the last two through closures and a cache.
+  `getEmailRules` identity-checks the active rule set. `_Lexer.rules`
+  hands the whole rules object out.
+- **Wave 1 rule consumers:** `closesFence`, `indentCodeCompensation`,
+  `expandIndent`, `isListText`, `skipNestedMarkers`, `isOrderedText`,
+  `expandNestedListMarkerTabs`, and `hasTabbedTable` each take the rules
+  object, or a piece of it, and run `exec` or `test`. Several would
+  otherwise be clean string kernels, which makes this gap the most
+  frustrating one on the list. `skipNestedMarkers` also returns a tuple.
+
+### Mutable shared state the host owns (10 nodes)
+
+- **Wave 0:** `changeDefaults` assigns a module-level `let`, and
+  `spendLookahead` decrements a counter inside lexer state and throws when
+  the budget runs out.
+- **Wave 1:** `beginInlineCloserScan`, `endInlineCloserScan`,
+  `activeTagCloserHintFrame`, `activeCodeCloserHintFrame`,
+  `cachedLastPossibleEmStrongCloserIndex`, and
+  `cachedLastPossibleDelCloserIndex` all reach into a `WeakMap` keyed by
+  the tokenizer instance. `hasPossibleTagCloser` lazily fills fields on a
+  frame it's given. `_Lexer.inline` pushes onto the lexer's queue.
+
+Object identity is the key in most of these, so a value-copying object ABI
+wouldn't be enough. They need handles the host still owns.
+
+### Functions, extension points, and promises (8 nodes)
+
+- **Wave 0:** `_Hooks.provideLexer` and `.provideParser` return a function,
+  and the scanner calls them leaves because reading a method off a class
+  isn't a call it tracks. `_Hooks.preprocess`, `.postprocess`,
+  `.processAllTokens`, and `.emStrongMask` are identity hooks that exist to
+  be overridden, two of them generic over the output type.
+- **Wave 1:** `marked` and `parseInlineMarkdown` return a string or a
+  promise of one, generic over the renderer output.
+
+### Arrays and tuples (5 nodes)
+
+- `splitEscapedCells` returns `string[]`, and `buildCloserRunIndex`
+  returns an object of number arrays. `endsInParagraph` recurses over a
+  token array, `_Lexer.pushLiteralText` mutates one in place, and
+  `pushValues` flattens values that may be promises into an array it was
+  handed.
+
+Typed-array slices exist in the ABI, but a JavaScript array of strings or
+tokens isn't one, and copying it into a typed array is host work again.
+
+### Nullable returns, host Unicode, and throwing (4 nodes)
+
+- **Wave 0:** `getEscapeReplacement` returns `string | undefined` from a
+  record lookup. `_Lexer.infiniteLoopError` throws or writes to the console
+  depending on options.
+- **Wave 1:** `cleanUrl` returns `string | null` around `encodeURI` in a
+  try/catch. `normalizeLabel` needs Unicode case folding through
+  `toLowerCase` and `toUpperCase`, including the U+0131 exception the
+  upstream comments explain, and we weren't going to reimplement Unicode
+  casing in a pilot kernel.
+
+### What the ranking doesn't show
+
+The string crossing itself blocks nothing outright, because a guard exists,
+and it still did more damage than any single gap above. A UTF-16 string
+type would delete the guard and the code-unit conversion. A borrowed view
+or a substring parameter would delete the copy that made `firstLine` the
+most expensive node in the pilot despite its trivial body. If ABI work has
+to pick one thing from this evidence, the counts say objects and the
+timings say strings, and strings are far cheaper to fix.
+
+## Tests, Abandoned Work, and Manual Steps
+
+The runner stages four trees and compares them like with like. Baseline,
+Wave 0, chatty Wave 1, and the collapsed final tree each passed all 452
+tests in `Hooks`, `instance`, `Lexer`, `marked`, and `demo`, unmodified.
+Because the upstream spec runner needs a dev dependency, the pilot instead
+parsed every input under `test/specs/` with both baseline and final trees,
+2,228 inputs including pedantic passes over the Markdown fixtures, and
+compared HTML byte for byte. Seeded differential checks cover the kernels
+directly, including astral characters, entity limits at seven decimal and
+six hex digits, tabs at eight indents, and indices past the end.
+
+What we couldn't do, stated plainly:
+
+- `bin.test.js` and `Parser.test.js` import `@markedjs/testutils`, so two
+  of seven unit files didn't run here. The upstream spec runner, UMD and
+  CJS bundle tests, type tests, and lint all need dev dependencies too, and
+  we didn't substitute a hand-written version of any of them beyond the
+  spec parity comparison described above.
+- Type checking didn't run, because `tsc` wasn't available. The wrappers
+  carry the upstream signatures, but nothing verified them.
+- Only Linux x86-64 ran. The slice builds through the usual `--verify-ir`
+  path, and no other platform was exercised in this lane.
+
+And the manual steps the tool didn't do, which turned out to be most of the
+work:
+
+- **Scoping and reading the scan.** Staging library source, running closure
+  scans to get past the 25-candidate cap, and auditing the source to name
+  every node were all hand work.
+- **Deciding expressibility.** Nothing in `scan` or `advise` looks at
+  parameter or return shapes against the ABI, and `typed_params` is always
+  zero for JS and TS, so the grading can't tell a string helper from a
+  token method. That judgement, plus the kernels and the manifest, came
+  from reading the code. Kernels being hand-written is the documented
+  design, but the missing shape analysis is a real gap.
+- **Wiring the library.** `build` emits a module and stops there. Importing
+  it into `helpers.ts` and `Tokenizer.ts`, keeping the upstream bodies for
+  the guard, filling defaults, and standing in for the esbuild bundle with
+  a re-export of the TypeScript source are all in the pilot runner.
+- **Guarding the boundary.** The lone-surrogate guard is pilot code. The
+  generated wrapper doesn't warn that `str` is lossy, and a user who trusts
+  it on markdown from the wild would corrupt input silently.
+- **Measuring.** The pilot writes its own multi-process harness, because it
+  needs four staged ESM TypeScript trees plus crossing counts, which the
+  single-setup `bench` command doesn't cover.
+
+## Reproducing It
+
+Build the tool, then run the pilot. It fetches marked at the pinned commit
+into the output directory, scans the whole repo, builds the slice with
+`CC=/nonexistent/cc` quite happily, and prints tests, parity, crossings,
+and timings.
+
+```sh
+make ALIEN_DIR=/path/to/alien build
+alien-run --lib-dir "$ALIEN_DIR/lib" --lib-dir src --lib-dir examples/marked_pilot \
+  examples/marked_pilot/run_pilot.aln --out /tmp/marked-pilot \
+  --alien-dir "$ALIEN_DIR" --rounds 5
+```
+
+Pass `--marked-dir` to use a checkout you already have, which is how this
+run worked in an offline environment, and `--rounds 0` to skip timing.
+You'll need Node 22 or newer, since the pilot relies on built-in TypeScript
+type stripping in place of the upstream esbuild step.
