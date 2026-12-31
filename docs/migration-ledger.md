@@ -278,7 +278,11 @@ CI can hold the line without parsing text.
 - Progress by call wave and by lines, for code nodes, and each call wave says
   how many of its nodes have unresolved calls. Lines are the sum of
   recorded node spans, not the size of the repo, and node spans come from
-  the scanner (a JS span can end before the closing brace, for instance).
+  the scanner. Decorators sit inside a span and a multi-line template
+  counts through its closing backtick, but a JS closing brace on its own
+  line still isn't included. One node also stands for each qualified name,
+  so a `duplicate-definition` diagnostic is the warning that another
+  definition exists and its edits aren't tracked.
 - Seams remaining: host-to-Alien seams where pending code calls migrated
   code, edges still entirely on the host, edges entirely in Alien, and
   reverse seams where migrated code still calls pending code.
@@ -353,5 +357,5 @@ Linux x86-64. They aren't synthetic size claims.
   0.672 s. Call wave 0 holds 141 code nodes, with 89 unresolved.
 
 The ledger hasn't been exercised on a webpack-sized repo. Static scan has, and
-it produces a 94.5 MiB graph for webpack, but freezing and diffing 34,472 nodes
+it produces a 94.7 MiB graph for webpack, but freezing and diffing 34,472 nodes
 as plain text would be a different claim. This release doesn't make it.

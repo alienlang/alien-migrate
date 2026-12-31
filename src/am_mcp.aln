@@ -253,7 +253,7 @@
           "node" (prop "string" "Optional Node.js path"))
         (vec "repo") t nil nil)
       (tool-def "migrate_accept"
-        "Record a node as migrated only against verify and bench receipts that match the current build."
+        "Record a node as migrated only against verify and bench receipts that match the current build and the reference source verify proved."
         (put (put (put (put (put (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root"))
           "ledger" (prop "string" "Ledger path"))

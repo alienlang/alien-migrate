@@ -72,7 +72,7 @@ When the migration won't finish in one session, the ledger is the state, and
 you shouldn't reconstruct it from notes. Run `migrate_plan` once and commit
 `migration.sexp`, take work from `migrate_next`, and record it with
 `migrate_accept`, which only accepts verify and bench receipts bound to the
-current build. Start each later session with `migrate_status`, because drift
+current build and to the reference source verify proved. Start each later session with `migrate_status`, because drift
 under an accepted slice means its proof is stale. The ledger reads the full graph and orders it by call wave, and it refuses a
 truncated report or a stale receipt by name. See `docs/migration-ledger.md`
 for its limits.

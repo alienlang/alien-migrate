@@ -53,14 +53,14 @@ to pin a specific `alien-pit` executable.
 - `migrate_render`: render `.aln` or `.als` slices into read-only host review views (`python`, `node`, `wasm`).
 - `migrate_plan`: freeze the full static call graph and call waves into a committable migration ledger (`force: true` re-plans and keeps unchanged accepted work). See [docs/migration-ledger.md](migration-ledger.md), including what the ledger doesn't support yet.
 - `migrate_next`: work packet for the next node in call-wave order, with its `wave_reason`, its source span, draft contract, tests from the graph, and how to get the rendered review view.
-- `migrate_accept`: record a node as migrated only against `migrate_verify` (`json_out`) and `migrate_bench` (`spec` + `out` + `fn`) receipts that match the current build.
+- `migrate_accept`: record a node as migrated only against `migrate_verify` (`json_out`) and `migrate_bench` (`spec` + `out` + `fn`) receipts that match the current build and the reference source verify proved.
 - `migrate_status`: rescan and report drift, seams remaining, and progress by call wave and by lines; drift comes back as a tool error.
 - `migrate_playbook`: look up concise guidance topics (`overview`, `manifest`, `alien-s`, `alien-lib`, `event-tape`, `optimize-loop`).
 
 ## Static Scan Returns a Summary, Not the Graph
 
 A whole call graph doesn't belong in a tool reply. Webpack's static graph runs
-to 99,095,093 bytes (94.5 MiB), which passes the 64 MiB Alien's JSON encoder
+to 99,315,648 bytes (94.7 MiB), which passes the 64 MiB Alien's JSON encoder
 accepts, and pretty-printing it made the old `migrate_scan` fail on exactly the
 repos where a graph matters most. Even a compact copy wouldn't help there,
 since the encoder limit isn't the only problem. An agent shouldn't ingest
@@ -100,9 +100,9 @@ there's nothing large to keep out of the reply. `json_out` writes that result
 to a file as well.
 
 This was measured on webpack rather than argued from sizes. The scan took
-10.01 s, the reply came back at 61,265 bytes, and the file held all 34,472
-nodes and 134,093 diagnostics. That timing predates the wave-row bound above,
-which the suite now covers with a synthetic 130-wave chain instead.
+10.64 s, the reply came back at 67,173 bytes, and the file held all 34,472
+nodes and 134,654 diagnostics. Webpack is only 34 call waves deep, though,
+so the suite covers the wave-row bound with a synthetic 130-wave chain.
 
 Argument refusals match the CLI, too. `static: false` without a `workload`
 doesn't quietly become a static scan, and `migrate_bench` needs `spec`, `out`,

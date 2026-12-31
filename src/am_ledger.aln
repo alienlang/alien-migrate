@@ -998,7 +998,7 @@
                       (cat "- The migration queue is empty: every code node in " path " is migrated.\n"))
                     "- Run alien-migrate status --repo " (shell-quote repo)
                     " --ledger " (shell-quote path) " to check for drift.\n")
-               (put (put (make-map) "done" (j/json-bool t)) "node" (j/json-null))))
+               (put (put (make-map) "done" (j/json-bool (fx> (count-nodes nodes 0 "code" -1 "" 0) 0))) "node" (j/json-null))))
             ((equal (j/jget-str n "role" "") "test")
              (vec nil (cat "node " (j/jget-str n "id" "")
                            " is a test node, and tests stay on the host so they can judge the migration")

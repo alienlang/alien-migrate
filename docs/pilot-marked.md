@@ -50,7 +50,7 @@ the claims.
 The scanner now returns the whole graph with diagnostics, explicit aliases and
 excludes, and `call_wave` beside `wave_reason`. Simple TypeScript annotations
 prove string and array receivers too, so the whole-repo scan finds the same 332
-functions but 63 Wave-0 leaves instead of 52. Call-free helpers such as `rtrim`
+functions but 66 Wave-0 leaves instead of 52. Call-free helpers such as `rtrim`
 no longer sit in Wave 1 just because `str.slice` looked unproven, while nodes
 with genuinely unresolved calls stay labeled as unknowns. The ledger planned
 the whole repository (332 nodes, 257 code and 75 test) in 0.654 s and rescanned
