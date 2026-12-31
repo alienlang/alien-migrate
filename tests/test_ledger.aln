@@ -5,6 +5,7 @@
   (export test-migration-ledger)
   (import str :as s)
   (import sh :as sh)
+  (import am_ledger :as led)
 
   ;; Asserts ok, printing the same pass or fail line the main suite uses.
   (def- chk ((ok bool) (label str)) -> bool !io
@@ -51,7 +52,7 @@
       "out = os.path.join(d, 'next.json')\n"
       "q = run('next', '--repo', r, '--json', out, '--python', pyb)\n"
       "pkt = load(out)\n"
-      "assert pkt['node']['id'] == 'pkg/codec.py:sum_bytes' and pkt['node']['wave'] == 0, pkt['node']\n"
+      "assert pkt['node']['id'] == 'pkg/codec.py:sum_bytes' and pkt['node']['wave'] == 0 and pkt['node']['call_wave'] == 0 and pkt['node']['wave_reason'] == 'leaf', pkt['node']\n"
       "assert pkt['direct_tests'] == ['tests/test_codec.py:test_sum'], pkt\n"
       "assert pkt['indirect_tests'] == ['tests/test_codec.py:test_top'], pkt\n"
       "assert pkt['draft']['complete'] and '(params (buf bytes))' in pkt['draft']['contract'], pkt['draft']\n"
@@ -104,6 +105,17 @@
       "    doc = dict(vr); doc[key] = val\n"
       "    p = write(sl, tag + '.json', json.dumps(doc, indent=2))\n"
       "    assert needle in accept(v=p, expect=1).stderr, tag\n"
+      "# A v3 receipt from before the list and pair ABI is stale by name, whichever half carries it.\n"
+      "for tag, doc0, kw in [('verify', vr, 'v'), ('bench', br, 'b')]:\n"
+      "    doc = dict(doc0); doc['abi_fingerprint'] = 'v3|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
+      "    p = write(sl, 'stale-' + tag + '.json', json.dumps(doc, indent=2))\n"
+      "    err = accept(**{kw: p}, expect=1).stderr\n"
+      "    assert f'stale {tag} receipt' in err and 'ABI fingerprint v3' in err and 'Rebuild the slice' in err, err\n"
+      "bp = os.path.join(bout, 'build_receipt.json'); saved = open(bp).read()\n"
+      "doc = json.loads(saved); doc['abi_fingerprint'] = 'v3|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
+      "open(bp, 'w').write(json.dumps(doc, indent=2))\n"
+      "err = accept(expect=1).stderr; open(bp, 'w').write(saved)\n"
+      "assert 'stale build receipt' in err and 'this build writes v4' in err and 'rerun verify and bench' in err, err\n"
       "assert '(state migrated)' not in open(os.path.join(r, 'migration.sexp')).read()\n"
       "q = accept()\n"
       "assert '1/3 code node(s)' in q.stdout, q.stdout\n"
@@ -121,7 +133,7 @@
       "st = load(out)\n"
       "assert not st['drift'] and (st['migrated_nodes'], st['code_nodes']) == (1, 3), st\n"
       "assert (st['migrated_lines'], st['code_lines']) == (5, 9), st\n"
-      "assert st['waves'][0]['migrated_nodes'] == 1 and st['waves'][0]['code_nodes'] == 1, st['waves']\n"
+      "assert st['call_waves'][0]['call_wave'] == 0 and st['call_waves'][0]['migrated_nodes'] == 1 and st['call_waves'][0]['code_nodes'] == 1 and st['call_waves'][0]['unresolved_nodes'] == 0, st['call_waves']\n"
       "assert st['host_to_alien_seams'] == ['pkg/codec.py:describe -> pkg/codec.py:sum_bytes'], st\n"
       "assert st['reverse_seams'] == [] and st['host_only_edges'] == 1, st\n"
       "q = run('next', '--repo', r, '--python', pyb)\n"
@@ -157,12 +169,28 @@
       "open(fp, 'w').write(txt.replace('(state pending)', '(state migrated)', 1))\n"
       "q = run('status', '--repo', r, '--python', pyb, expect=1)\n"
       "assert 'without a complete acceptance record' in q.stderr, q.stderr\n"
-      "# The v0.6.0 scanner caps rows, and plan refuses a partial graph by name.\n"
+      "# The full nodes array plans repos far past the 25-row display view, ordered by call depth.\n"
       "big = os.path.join(d, 'big')\n"
-      "write(big, 'm.py', ''.join(f'def f{i}(x: int) -> int:\\n    return x + {i}\\n\\n' for i in range(26)))\n"
-      "q = run('plan', '--repo', big, '--python', pyb, expect=1)\n"
-      "assert 'found 26 functions but returned only 25' in q.stderr, q.stderr\n"
-      "assert not os.path.exists(os.path.join(big, 'migration.sexp'))\n"
+      "write(big, 'm.py',\n"
+      "      'def leaf(x: int) -> int:\\n    return x + 1\\n\\n'\n"
+      "      'def caller(x: int) -> int:\\n    return leaf(x) + 1\\n\\n'\n"
+      "      'def unknown(obj):\\n    return obj.mystery()\\n\\n'\n"
+      "      'def both(obj, x: int) -> int:\\n    obj.mystery()\\n    return leaf(x)\\n\\n'\n"
+      "      'def top(x: int) -> int:\\n    return caller(x)\\n\\n'\n"
+      "      'def norm(lines: list[str]) -> list[str]:\\n    return lines\\n\\n'\n"
+      "      'def detab(text: str) -> tuple[str, str]:\\n    return text, text\\n\\n'\n"
+      "      + ''.join(f'def f{i}(x: int) -> int:\\n    return x + {i}\\n\\n' for i in range(60)))\n"
+      "write(big, 'ignored/x.py', 'def hidden(x: int) -> int:\\n    return unknown(x)\\n')\n"
+      "write(big, 'alien-migrate.sexp', '(alien-migrate (scan (exclude \"ignored\")))' + chr(10))\n"
+      "out = os.path.join(d, 'big-plan.json')\n"
+      "q = run('plan', '--repo', big, '--json', out, '--python', pyb)\n"
+      "assert load(out)['nodes'] == 67 and load(out)['call_waves'] == 3, load(out)\n"
+      "assert 'ordered by call_wave' in q.stdout, q.stdout\n"
+      "txt = open(os.path.join(big, 'migration.sexp')).read()\n"
+      "ids = [ln.split('\"')[1] for ln in txt.splitlines() if '(id \"' in ln]\n"
+      "assert ids.index('m.py:unknown') < ids.index('m.py:caller') < ids.index('m.py:both') < ids.index('m.py:top'), ids\n"
+      "assert '(wave-reason \"unresolved-calls\")' in txt and 'hidden' not in txt, txt[:2000]\n"
+      "run('status', '--repo', big, '--python', pyb)\n"
       "# Annotation edges: methods, defaults, Annotated, and buffers that do not state mutability.\n"
       "ann = os.path.join(d, 'ann')\n"
       "write(ann, 'a.py',\n"
@@ -180,12 +208,22 @@
       "for nid, needle in [('a.py:dflt', 'default'), ('a.py:buf', 'mutated'), ('a.py:C.method', 'instance state')]:\n"
       "    dr = draft(ann, nid)['draft']\n"
       "    assert not dr['complete'] and any(needle in n for n in dr['notes']), (nid, dr)\n"
+      "# Call-wave packets explain unknowns, and list and pair annotations draft the new ABI.\n"
+      "q = run('next', '--repo', big, '--id', 'm.py:unknown', '--python', pyb)\n"
+      "assert 'Call wave 0 (wave_reason unresolved-calls, conservative wave 1)' in q.stdout, q.stdout\n"
+      "assert 'an unknown to verify, not a leaf' in q.stdout, q.stdout\n"
+      "dr = draft(big, 'm.py:norm')['draft']\n"
+      "assert dr['complete'] and '(lines str-list)' in dr['contract'] and '(return str-list-out)' in dr['contract'], dr\n"
+      "dr = draft(big, 'm.py:detab')['draft']\n"
+      "assert dr['complete'] and '(return (pair str-out str-out))' in dr['contract'], dr\n"
       "# TS: string states a boundary, number does not, and tests come from the graph.\n"
       "ts = os.path.join(d, 'ts')\n"
       "write(ts, 'src/util.ts',\n"
       "      'export function shout(s: string): string {\\n  return s + s;\\n}\\n'\n"
       "      'export function twice(n: number): number {\\n  return n + n;\\n}\\n'\n"
-      "      'export function go(s: string): string {\\n  return shout(s);\\n}\\n')\n"
+      "      'export function go(s: string): string {\\n  return shout(s);\\n}\\n'\n"
+      "      'export function lines(xs: string[]): string[] {\\n  return xs;\\n}\\n'\n"
+      "      'export function split2(s: string): [string, bigint] {\\n  return [s, 1n];\\n}\\n')\n"
       "write(ts, 'tests/util.test.ts', \"import { shout } from '../src/util';\\nfunction testShout() {\\n  return shout('a');\\n}\\n\")\n"
       "run('plan', '--repo', ts, '--target', 'node', '--node', ndb)\n"
       "pkt = draft(ts, 'src/util.ts:shout', 'node')\n"
@@ -193,9 +231,27 @@
       "assert pkt['direct_tests'] == ['tests/util.test.ts:testShout'], pkt\n"
       "dr = draft(ts, 'src/util.ts:twice', 'node')['draft']\n"
       "assert not dr['complete'] and any('number does not say' in n for n in dr['notes']), dr\n"
+      "dr = draft(ts, 'src/util.ts:lines', 'node')['draft']\n"
+      "assert dr['complete'] and '(xs str-list)' in dr['contract'] and '(return str-list-out)' in dr['contract'], dr\n"
+      "dr = draft(ts, 'src/util.ts:split2', 'node')['draft']\n"
+      "assert dr['complete'] and '(return (pair str-out i64))' in dr['contract'], dr\n"
       "run('status', '--repo', ts, '--node', ndb)\n"
       "print('LEDGER_CYCLE_OK')\n"
       ""))
+
+  ;; Builds n placeholder graph rows for the truncated-scan refusal.
+  (def- placeholder-rows ((n i64) (acc (vec any))) -> (vec any)
+    (if (fx<= n 0) acc (placeholder-rows (fx- n 1) (vec-push acc (make-map)))))
+
+  ;; Proves the old 25-row refusal now fires only when a report really is truncated.
+  (def- test-truncated-scan () -> bool (!io !fs-ro !try)
+    (let* ((scan (put (put (put (make-map) "mode" "static-leaf-first")
+                           "total_functions" 26)
+                      "nodes" (placeholder-rows 25 (vec))))
+           (r (led/nodes-from-scan scan "." nil)))
+      (chk (and (not (at r 0)) (s/contains (at r 2) "truncated static scan")
+                (s/contains (at r 2) "found 26 functions but its graph holds only 25"))
+           "ledger: a genuinely truncated graph is refused by name, while full repos past 25 rows plan")))
 
   ;; Runs the ledger cycle through ./build/alien-migrate, so CLI wiring is tested and not just the module.
   (def test-migration-ledger ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
@@ -209,6 +265,6 @@
         (progn
           (print-err (at r 2))
           (chk nil "ledger: plan, next, accept, status cycle"))
-        (chk (s/contains (at r 1) "LEDGER_CYCLE_OK")
-             "ledger: full plan/next/build/verify/bench/accept/status cycle, drift, forged receipts refused, TS drafting"))))
+        (and (test-truncated-scan) (chk (s/contains (at r 1) "LEDGER_CYCLE_OK")
+             "ledger: full plan/next/build/verify/bench/accept/status cycle, drift, call-wave order past 25 rows, stale and forged receipts refused, list/pair/TS drafting")))))
 )

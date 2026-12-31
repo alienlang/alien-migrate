@@ -25,9 +25,55 @@ value.
   don't count either way.
 - **Correctness:** 1,290 upstream tests passed with 52 skipped, the same as upstream, and
   108,046 direct comparisons against the original functions matched.
-- **The useful gaps:** `list[str]` blocks 10 nodes and 243 upstream lines, and a single
-  return value blocks another 10. Those two groups hold real text transforms, which is
+- **The useful gaps:** `list[str]` blocked 10 nodes and 243 upstream lines, and a single
+  return value blocked another 10. Those two groups hold real text transforms, which is
   more than I can say for the 78 nodes that need a host object.
+- **One of those nodes now runs:** `NormalizeWhitespace.run` migrated through the new
+  `str-list` ABI at **1.10x** end to end through Python. The whole converter still
+  isn't faster, which the next section doesn't try to soften.
+
+## What v0.7.0 Integration Changed
+
+The rest of this report records the pilot as it ran, including the limits that
+shaped it. Several of those limits were the point, and this release fixed them,
+so I re-ran the pilot rather than editing its history into a better story.
+
+The scanner now returns all 411 package functions in `nodes`, with diagnostics
+and call coverage (50.7% of 2,382 call sites), and `alien-migrate.sexp` can
+exclude tests instead of making you point the scan at a subdirectory. Proven
+string receivers also moved six functions into Wave 0, which now holds 68.
+More useful than either count, `call_wave` and `wave_reason` separate confirmed
+depth from ignorance: 68 leaves, 115 nodes with unresolved calls and no
+confirmed callees, 59 with confirmed callees only, and 169 with both. The
+ledger orders work by that depth and labels the unknowns, and it planned the
+whole repository (1,476 nodes) in 0.443 s.
+
+`NormalizeWhitespace.run` is stage 4 of the runner. A thin shim extracts
+`md.tab_length`, the only instance state the body reads, and one kernel call
+carries the document as `list[str]` in and out. It drops placeholder bytes,
+rewrites carriage returns, expands tabs by codepoint column, and empties later
+all-space lines while keeping spaces on the first one. Tuples, non-string
+elements, lone surrogates, and absurd tab lengths stay with upstream, because
+the generated wrapper would otherwise change the exception or the result.
+
+- **The node:** **1.10x** on upstream's 68 documentation files (7,989 lines),
+  3.857 ms to 3.497 ms medians over 15 interleaved rounds. That includes the
+  shim, both list copies, a sizing pass, and a buffer retry on larger files,
+  measured against several CPython C builtins and a regex.
+- **Parity:** 118,420 direct comparisons passed, including 2,074
+  NormalizeWhitespace documents at five tab lengths. The unmodified upstream
+  suite passed 1,290 tests with 52 skipped at stage 4.
+- **The converter:** 136.945 ms against 134.586 ms upstream on the core
+  documentation run, or 0.98x in that run. Stage 3 measured 138.090 ms, so the
+  coarse node recovered part of what the chatty nodes cost and no more. The
+  original 0.99x headline stays the honest summary.
+
+String lists and pairs don't unlock the other 19 nodes in those two groups by
+themselves. Some also need codepoint indices, a config, or a receiver, and this
+release only proves that one clean document transform crosses well. The
+unchanged-result signal and heap buffer for spilled signatures also landed, but
+the escapers below weren't reworked to use them, so their numbers haven't
+changed.
 
 ## Choosing the Repository
 
@@ -235,6 +281,7 @@ CC=/nonexistent/cc "$ALIEN_DIR/build/alien-run" \
 ```
 
 Pass `--markdown-dir` to use a checkout you already have. The run prints the static scan,
-builds `markdown_kernels` (15,864 B object, 54,552 B `.abi3.so`), checks parity against
-the original functions, runs the upstream suite with the migration applied, and writes
+builds `markdown_kernels` (17,840 B object, 63,672 B `.abi3.so`), checks parity against
+the original functions, runs the upstream suite at stage 4, prints the
+NormalizeWhitespace number on its own, and writes
 `scan.json` and `bench.json` into the output directory.

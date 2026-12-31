@@ -216,6 +216,35 @@
           (norm-annotation (if (fx>= c 0) (sub inner 0 c) inner)))
         a1)))
 
+  ;; Maps one pair component, which docs/abi.md limits to a string, an i64, or a bool.
+  (def- pair-component ((target str) (a str)) -> str
+    (cond
+      ((and (equal target "python") (equal a "str")) "str-out")
+      ((and (equal target "python") (equal a "int")) "i64")
+      ((and (equal target "python") (equal a "bool")) "bool")
+      ((and (not (equal target "python")) (equal a "string")) "str-out")
+      ((and (not (equal target "python")) (equal a "bigint")) "i64")
+      ((and (not (equal target "python")) (equal a "boolean")) "bool")
+      (t "")))
+
+  ;; Maps a two-component return to (pair A B), or explains why the pair ABI cannot carry it.
+  ;; Three or more components, floats, buffers, and lists stay TODOs, since the parser
+  ;; would refuse them by name and a guessed encoding would hide that limit.
+  (def- map-pair ((target str) (inner str) (raw str)) -> (vec str)
+    (let ((c (top-comma-loop inner 0 (len inner) 0)))
+      (if (fx< c 0)
+        (vec "" (cat "annotation " raw " is not a two-component pair"))
+        (let* ((a (norm-annotation (sub inner 0 c)))
+               (rest (sub inner (fx+ c 1) (len inner)))
+               (b (norm-annotation rest))
+               (ta (pair-component target a))
+               (tb (pair-component target b)))
+          (if (and (fx< (top-comma-loop rest 0 (len rest) 0) 0)
+                   (fx> (len ta) 0) (fx> (len tb) 0))
+            (vec (cat "(pair " ta " " tb ")") "")
+            (vec "" (cat "annotation " raw
+                         " does not fit (pair A B), which holds exactly two values from str-out, i64, and bool")))))))
+
   ;; Maps one Python annotation to #(boundary-type problem); empty type means do not guess.
   (def- map-py-type ((a str) (raw str) (is-ret bool)) -> (vec str)
     (cond
@@ -225,6 +254,14 @@
       ((equal a "bool") (vec "bool" ""))
       ((equal a "bytes") (vec (if is-ret "bytes-out" "bytes") ""))
       ((equal a "str") (vec (if is-ret "str-out" "str") ""))
+      ((or (equal a "list[str]") (equal a "List[str]"))
+       (vec (if is-ret "str-list-out" "str-list") ""))
+      ((and is-ret (or (s/starts-with a "tuple[") (s/starts-with a "Tuple[")) (s/ends-with a "]"))
+       (map-pair "python" (sub a 6 (fx- (len a) 1)) raw))
+      ((or (s/starts-with a "tuple") (s/starts-with a "Tuple"))
+       (vec "" (cat "annotation " raw " is a tuple, and only a two-component tuple return fits the pair ABI")))
+      ((or (s/starts-with a "list") (s/starts-with a "List"))
+       (vec "" (cat "annotation " raw " is a list, and the boundary carries only list[str]")))
       ((and is-ret (or (equal a "None") (equal a "NoneType"))) (vec "void" ""))
       ((or (equal a "bytearray") (equal a "memoryview"))
        (vec "" (cat "annotation " raw " does not say whether the buffer is read, mutated, or which format it holds")))
@@ -246,6 +283,12 @@
       ((and (not is-ret) (equal a "Float64Array")) (vec "f64-slice" ""))
       ((and (not is-ret) (equal a "Float32Array")) (vec "f32-slice" ""))
       ((and (not is-ret) (equal a "BigInt64Array")) (vec "i64-slice" ""))
+      ((or (equal a "string[]") (equal a "Array<string>") (equal a "readonlystring[]"))
+       (vec (if is-ret "str-list-out" "str-list") ""))
+      ((and is-ret (s/starts-with a "[") (s/ends-with a "]"))
+       (map-pair "node" (sub a 1 (fx- (len a) 1)) raw))
+      ((or (s/ends-with a "[]") (s/starts-with a "Array<") (s/starts-with a "["))
+       (vec "" (cat "annotation " raw " is an array or tuple, and the boundary carries only string[] plus a two-component pair return")))
       ((and is-ret (or (equal a "void") (equal a "undefined"))) (vec "void" ""))
       ((s/starts-with a "Promise<")
        (vec "" (cat "annotation " raw " is asynchronous and the boundary is synchronous")))

@@ -59,6 +59,7 @@
     "import markdown\n"
     "def make():\n"
     "    import markdown.serializers as ser, markdown.util as util, markdown.blockprocessors as bp\n"
+    "    import markdown.preprocessors as pre\n"
     "    import markdown.inlinepatterns as ip, markdown.postprocessors as pp, markdown.__meta__ as meta\n"
     "    import markdown.extensions as extpkg\n"
     "    from markdown.extensions import attr_list, codehilite, fenced_code, footnotes, legacy_attrs, toc, wikilinks\n"
@@ -171,10 +172,19 @@
     "            def is_blocked(self, opener, closer, ambiguous):\n"
     "                return k.is_blocked(opener[2], opener[3], closer, ambiguous)\n"
     "            ip.DelimiterProcessor.is_blocked = is_blocked\n"
+    "        if stage >= 4:\n"
+    "            o_nw = reg(pre.NormalizeWhitespace,'run')\n"
+    "            def nw_run(self, lines):\n"
+    "                tab = self.md.tab_length\n"
+    "                if type(lines) is not list or type(tab) is not int or abs(tab) > 4096: return o_nw(self, lines)\n"
+    "                try: return k.normalize_whitespace(lines, tab)\n"
+    "                except (UnicodeEncodeError, TypeError): return o_nw(self, lines)\n"
+    "            pre.NormalizeWhitespace.run = nw_run\n"
     "    return apply, O\n"
     "apply, O = make()\n"
     "import markdown.serializers as ser, markdown.util as util, markdown.blockprocessors as bp\n"
     "import markdown.inlinepatterns as ip, markdown.postprocessors as pp, markdown.__meta__ as meta\n"
+    "import markdown.preprocessors as pre\n"
     "from markdown.extensions import attr_list, codehilite, fenced_code, footnotes, toc, wikilinks\n"
     "def og(o, n):\n"
     "    v = O[(o,n)]; return v.__func__ if isinstance(v,(staticmethod,classmethod)) else v\n"
@@ -183,7 +193,7 @@
     "    for a,b in kw.items(): setattr(o, a, b)\n"
     "    return o\n"
     "def parity():\n"
-    "    apply(3); R = random.Random(42); cases = [0]\n"
+    "    apply(4); R = random.Random(42); cases = [0]\n"
     "    def ck(a, b, ctx):\n"
     "        cases[0] += 1\n"
     "        if a != b: raise SystemExit(f'MISMATCH {ctx}: {a!r} != {b!r}')\n"
@@ -255,7 +265,24 @@
     "            tt.set_level(e1); og(toc.TocTreeprocessor,'set_level')(tt,e2); ck(e1.tag,e2.tag,('sl',t,base))\n"
     "    class S2(str): pass\n"
     "    ck(type(ser._escape_cdata(S2('abc'))), type(og(ser,'_escape_cdata')(S2('abc'))), 'subclass')\n"
-    "    print(f\"parity: {cases[0]} direct comparisons OK\")\n"
+    "    class MD: pass\n"
+    "    nw = obj(pre.NormalizeWhitespace, md=MD())\n"
+    "    nw_alpha = ['a',' ','\\t','\\n','\\r','\\x02','\\x03','\\u00e9','\\U0001f600','  ','\\r\\n','x y','','# h','    code']\n"
+    "    nw_cases = [[], [''], ['   '], ['a\\r'], ['a\\r\\x02\\n b'], ['\\t\\u00e9\\t x']]\n"
+    "    for _ in range(2000):\n"
+    "        nw_cases.append([''.join(R.choice(nw_alpha) for _ in range(R.randrange(0,30))) for _ in range(R.randrange(0,8))])\n"
+    "    nw_cases += [p.read_text(encoding='utf-8').split('\\n') for p in sorted((root/'docs').rglob('*.md'))]\n"
+    "    for lines in nw_cases:\n"
+    "        for tab in (-2,0,1,4,8):\n"
+    "            nw.md.tab_length = tab\n"
+    "            ck(nw.run(lines), og(pre.NormalizeWhitespace,'run')(nw, lines), ('nw',tab,lines[:3]))\n"
+    "    nw.md.tab_length = 4\n"
+    "    for lines in [('a','b'), ['\\ud800 x'], [1], 'plain']:\n"
+    "        def nw_try(fn, lines=lines):\n"
+    "            try: return fn(lines)\n"
+    "            except Exception as e: return (type(e).__name__, str(e))\n"
+    "        ck(nw_try(nw.run), nw_try(lambda x: og(pre.NormalizeWhitespace,'run')(nw, x)), ('nw-domain',lines))\n"
+    "    print(f\"parity: {cases[0]} direct comparisons OK, including {len(nw_cases)} NormalizeWhitespace documents at five tab lengths\")\n"
     "def tests(stage):\n"
     "    apply(stage); os.chdir(MD)\n"
     "    try:\n"
@@ -289,9 +316,9 @@
     "    texts = [p.read_text(encoding='utf-8') for p in docs]\n"
     "    EXT = ['toc','attr_list','footnotes','fenced_code','tables','wikilinks','admonition','def_list','abbr','md_in_html']\n"
     "    out = {'docs_files': len(docs), 'docs_chars': sum(map(len,texts)),\n"
-    "           'stages': '0 upstream, 1 wave0, 2 wave0+wave1, 3 plus is_blocked collapse'}\n"
-    "    out['docs_core'] = med(lambda: [markdown.markdown(t) for t in texts], (0,1,2,3), 7)\n"
-    "    out['docs_extensions'] = med(lambda: [markdown.markdown(t, extensions=EXT) for t in texts], (0,1,2,3), 7)\n"
+    "           'stages': '0 upstream, 1 wave0, 2 wave0+wave1, 3 plus is_blocked collapse, 4 plus NormalizeWhitespace.run through str-list'}\n"
+    "    out['docs_core'] = med(lambda: [markdown.markdown(t) for t in texts], (0,1,2,3,4), 7)\n"
+    "    out['docs_extensions'] = med(lambda: [markdown.markdown(t, extensions=EXT) for t in texts], (0,1,2,3,4), 7)\n"
     "    dp = obj(ip.DelimiterProcessor)\n"
     "    cases = [((0,0,True,a,0),b,True) for a in range(1,10) for b in range(1,10)]*1000\n"
     "    def seam():\n"
@@ -299,6 +326,13 @@
     "        for o,b,amb in cases: s += dp.is_blocked(o,b,amb)\n"
     "        return s\n"
     "    out['seam_calls'] = len(cases); out['seam_is_blocked'] = med(seam, (0,2,3))\n"
+    "    class MD2: tab_length = 4\n"
+    "    nw = obj(pre.NormalizeWhitespace, md=MD2())\n"
+    "    doc_lines = [t.split('\\n') for t in texts]\n"
+    "    out['normalize_docs'] = med(lambda: [nw.run(x) for x in doc_lines], (0,4), 15)\n"
+    "    out['normalize_lines'] = sum(len(x) for x in doc_lines)\n"
+    "    _nw = out['normalize_docs']\n"
+    "    print(f\"NormalizeWhitespace.run on {len(docs)} docs ({out['normalize_lines']} lines): {_nw[0]['median_ms'] / _nw[4]['median_ms']:.2f}x end to end through Python ({_nw[0]['median_ms']} ms -> {_nw[4]['median_ms']} ms medians, shim and list copies included)\")\n"
     "    DOC = '\\n\\n'.join(' '.join(f'*a{i}* **b** ***c*** _d_ __e__ x*y*z' for i in range(40)) for _ in range(40))\n"
     "    out['delimiter_doc_chars'] = len(DOC); out['delimiter_doc'] = med(lambda: markdown.markdown(DOC), (0,2,3))\n"
     "    apply(0)\n"
@@ -352,13 +386,16 @@
               (t
                (let* ((_p (write-stdout (scn/format-scan-report (at scan 2))))
                       (_w (sh/write-atomic (sh/path-join out-dir "scan.json")
-                                           (cat (j/encode-pretty (at scan 2)) "\n") nil))
+                                           (if (fx< (len (at scan 3)) 1048576)
+                                             (cat (j/encode-pretty (at scan 2)) "\n")
+                                             (at scan 3))
+                                           nil))
                       (info (at build 2))
                       (_b (write-stdout (cat "\n[OK] Built markdown_kernels: obj="
                                              (str (j/jget-int info "obj_bytes" 0)) " B, so="
                                              (str (j/jget-int info "so_bytes" 0)) " B\n")))
                       (r1 (run-step (list py "-c" (harness) md-dir out-dir "parity")))
-                      (r2 (if (fx= r1 0) (run-step (list py "-c" (harness) md-dir out-dir "tests" "3")) r1))
+                      (r2 (if (fx= r1 0) (run-step (list py "-c" (harness) md-dir out-dir "tests" "4")) r1))
                       (r3 (if (fx= r2 0) (run-step (list py "-c" (harness) md-dir out-dir "bench")) r2)))
                  r3)))))))))
 

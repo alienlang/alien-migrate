@@ -222,4 +222,33 @@ The header check expands `str-list` to `const uint8_t *`, its length,
 every buffer return. A kernel whose signature drifts from the manifest fails
 the build with the parameter that doesn't match. The ABI fingerprint covers the
 pair components and the unchanged parameter too, so a packaged slice can't
-quietly reuse a receipt from a different contract.
+quietly reuse a receipt from a different contract. Adding those fields moved
+the fingerprint from v3 to v4. A build, verify, or bench receipt that still
+carries v3 is stale, and the ledger says exactly that and asks for a rebuild,
+rather than calling it a contract mismatch and leaving you to work out why.
+
+## One Real Node, Re-Run
+
+The Markdown pilot now carries `NormalizeWhitespace.run`, the clearest node its
+blocker log named for `list[str]`. The shim extracts `md.tab_length`, which is
+the only instance state the body reads, and the kernel does the rest in one
+document crossing. It drops the placeholder bytes, rewrites carriage returns,
+expands tabs by codepoint column, and empties later all-space lines while
+keeping spaces on the very first one, because the upstream regex needs a
+preceding newline.
+
+- **1.10x end to end through Python** on upstream's 68 documentation files
+  (7,989 lines, 312,396 characters): 3.857 ms to 3.497 ms medians over 15
+  interleaved rounds, shim and both list copies included.
+- **Parity held.** The pilot compares that node on 2,074 documents at five tab
+  lengths, including every documentation file, and the unmodified upstream
+  suite still passes 1,290 tests with 52 skipped.
+- **The converter didn't become fast.** Its core documentation run measured
+  136.945 ms against 134.586 ms upstream, so the migration remains slower
+  overall. Normalizing whitespace was worth about 0.4 ms of a 135 ms run, while
+  the chatty escapers had already cost more than that.
+
+That split is the useful part. A coarse document node wins modestly against
+several CPython C builtins and a regex, even with a sizing pass and a buffer
+retry on larger files. It doesn't rescue nodes that cross the boundary
+thousands of times.

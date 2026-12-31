@@ -206,10 +206,12 @@
            (use-simd (or (equal strategy "simd-numeric-slice") (numeric-hint-p seam-nm seam-fl)))
            (tmpl (emit-manifest-template slice-nm tgt mode seam-nm use-simd))
            (seam-out (if has-seam
-                       (put (put (put (put (put (put (put (make-map)
+                       (put (put (put (put (put (put (put (put (put (make-map)
                              "name" seam-nm)
                              "file" seam-fl)
                              "wave" seam-wv)
+                             "call_wave" (j/jget-int top-seam "call_wave" seam-wv))
+                             "wave_reason" (j/jget-str top-seam "wave_reason" "unknown"))
                              "scc_size" seam-scc)
                              "is_leaf" (j/json-bool seam-leaf))
                              "members" seam-members)
@@ -237,7 +239,7 @@
                      ((equal strategy "host-boundary-only")
                       "Static call-graph scan completed, but all discovered functions are host boundaries (Grade D) or blocked by a Grade-D cycle; extract pure compute helpers first.")
                      ((equal strategy "leaf-first-wholesale-wave")
-                      "Static call-graph analysis ready for gradual wholesale migration; port Wave-0 pure leaves (or complete sink SCC groups) first, verify parity, then promote callers bottom-up wave by wave.")
+                      "Static call-graph analysis ready for gradual wholesale migration; port Wave-0 pure leaves (or complete sink SCC groups) first, verify parity, then promote callers bottom-up by call_wave. Conservative Wave 1 is not a queue, because it mixes unresolved calls in with true callers; read wave_reason before trusting a depth.")
                      ((equal strategy "coalesced-event-tape")
                       "Parser/scanner seam with chatty leaves detected; coalesce into one GIL-free event-tape call.")
                      ((equal strategy "simd-numeric-slice")
@@ -339,17 +341,17 @@
               "- Fall back cleanly to the reference implementation on syntax errors, lone surrogates, or custom callbacks.\n"))
         ((equal t0 "optimize-loop")
          (cat "Iterative Gradual Wholesale Migration loop:\n"
-              "- Step 1: migrate_scan (static leaf-first default) -> compute bottom-up call-graph waves (Wave-0 leaves first).\n"
+              "- Step 1: migrate_scan (static default; pass json_out for the full graph) -> read diagnostics, then order by call_wave and wave_reason.\n"
               "- Step 2: migrate_advise -> pick Wave-0 leaf starter manifest or coalescing strategy.\n"
               "- Step 3: migrate_build with -O2 and --verify-ir (100% zero-C).\n"
               "- Step 4: migrate_verify (0 mismatches) + migrate_suite_parity (fallback=1 vs 0 both pass).\n"
               "- Step 4.5: migrate_mutate (alien-pit gate) -> kill survived_mutants by hardening tests or simplifying dead branches.\n"
-              "- Step 5: promote Wave-1 callers once Wave-0 leaves pass parity, coalescing call boundaries as waves merge.\n"
+              "- Step 5: promote the next call wave once confirmed leaves pass parity, coalescing boundaries as they merge. Conservative Wave 1 is not a queue, because it also holds unresolved calls.\n"
               "- Step 6: migrate_bench -> verify interleaved A/B medians and CV <= 10%.\n"
               "- Step 7: migrate_scorecard + migrate_render for final review.\n"))
         (t
          (cat "alien-migrate Convert + Optimize Overview:\n"
               "- Topics: overview, manifest, alien-s, alien-lib, event-tape, optimize-loop.\n"
-              "- Core rule: start from static Wave-0 leaves for gradual wholesale migration, verify semantic cliffs, and promote callers bottom-up.\n"
+              "- Core rule: start from confirmed leaves, verify unknowns and semantic cliffs, and promote callers by call_wave. For long work, freeze the graph with migrate_plan and take packets from migrate_next.\n"
               "- Always keep ALIEN_MIGRATE_FALLBACK=1 rollback working.\n"
               "- Typical targets: 0 verify mismatches, full suite parity, CV <= 10%.\n"))))))

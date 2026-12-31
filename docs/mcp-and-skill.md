@@ -40,7 +40,7 @@ to pin a specific `alien-pit` executable.
 ## Exposed MCP Tools (17)
 
 - `migrate_doctor`: read-only preflight verifying pinned Alien compiler, `alien-ir-verify`, host linker `ld`, Python `abi3`, Node N-API v8+, optional `alien-pit`, and zero-C readiness.
-- `migrate_scan`: static bottom-up leaf-first call-graph scan (default when `workload` is omitted, zero execution) with Tarjan SCC cycles and wave ordering for gradual wholesale migration, or optional `cProfile`/V8 profiled scan when `workload` is supplied (`python`, `node`, `wasm`).
+- `migrate_scan`: static bottom-up leaf-first call-graph scan (default when `workload` is omitted, zero execution), or optional `cProfile`/V8 profiled scan when `workload` is supplied. Static scan accepts `config` and `exclude`, and it returns the bounded summary described below rather than the whole graph.
 - `migrate_advise`: convert static or profiled scan and optional bench JSON receipts into strategy, wave plan, levers, gates, and a starter `migrate.sexp` template.
 - `migrate_init`: scaffold a validated `migrate.sexp`, starter Typed Alien-S `.als` kernel, and optional runnable parity test file (`with_tests: true`).
 - `migrate_build`: compile a `migrate.sexp` slice into zero-C `abi3` / N-API / `wasm32-none` artifacts, drop-in wrappers, stubs, `.render.*`, and an ABI-fingerprinted `build_receipt.json`.
@@ -51,11 +51,49 @@ to pin a specific `alien-pit` executable.
 - `migrate_scorecard`: combine slice JSON receipts, optionally enforce `min_speedup`, and optionally emit mobile-friendly `390px` paired dark and light SVGs via `svg_dir`.
 - `migrate_pack`: package verified zero-C PEP 427 `cp311-abi3` Python wheels, dual CJS+ESM Node packages, universal Wasm npm packages, multi-platform assembled npm bundles (`assemble_npm`), or verified PEP 503 Python wheelhouses (`assemble_py`).
 - `migrate_render`: render `.aln` or `.als` slices into read-only host review views (`python`, `node`, `wasm`).
-- `migrate_plan`: freeze the static call graph and waves into a committable migration ledger (`force: true` re-plans and keeps unchanged accepted work). See [docs/migration-ledger.md](migration-ledger.md), including what the ledger doesn't support yet.
-- `migrate_next`: work packet for the next node in wave order, with its source span, draft contract, tests from the graph, and how to get the rendered review view.
+- `migrate_plan`: freeze the full static call graph and call waves into a committable migration ledger (`force: true` re-plans and keeps unchanged accepted work). See [docs/migration-ledger.md](migration-ledger.md), including what the ledger doesn't support yet.
+- `migrate_next`: work packet for the next node in call-wave order, with its `wave_reason`, its source span, draft contract, tests from the graph, and how to get the rendered review view.
 - `migrate_accept`: record a node as migrated only against `migrate_verify` (`json_out`) and `migrate_bench` (`spec` + `out` + `fn`) receipts that match the current build.
-- `migrate_status`: rescan and report drift, seams remaining, and progress by wave and by lines; drift comes back as a tool error.
+- `migrate_status`: rescan and report drift, seams remaining, and progress by call wave and by lines; drift comes back as a tool error.
 - `migrate_playbook`: look up concise guidance topics (`overview`, `manifest`, `alien-s`, `alien-lib`, `event-tape`, `optimize-loop`).
+
+## Static Scan Returns a Summary, Not the Graph
+
+A whole call graph doesn't belong in a tool reply. Webpack's static graph runs
+to 99,095,093 bytes (94.5 MiB), which passes the 64 MiB Alien's JSON encoder
+accepts, and pretty-printing it made the old `migrate_scan` fail on exactly the
+repos where a graph matters most. Even a compact copy wouldn't help there,
+since the encoder limit isn't the only problem. An agent shouldn't ingest
+34,472 nodes to learn where to start.
+
+Static `migrate_scan` therefore returns a bounded summary, whatever the repo's
+size:
+
+- Counts and coverage first: files, functions, leaves, cycles, internal edges,
+  unresolved-call nodes, and import and call coverage with their denominators.
+- Call waves with an unresolved count each, conservative waves as counts only,
+  and totals by `wave_reason`. Order work by `call_wave`, because conservative
+  Wave 1 mixes unresolved calls in with true callers.
+- The scanner's 25 display candidates, stripped to scalars. A hub node's edges
+  alone can run to thousands, so edges stay in the file.
+- The first 100 diagnostics, plus the total and a count by kind. The text
+  report shows 100 too, and the summary says how many it left out.
+
+Pass `json_out` when you need every node, edge, actionable unit, and diagnostic.
+That file is the scanner's own compact JSON, written verbatim, and the summary
+names its path and byte count under `full_graph`. Hand the path to
+`migrate_advise` as `scan_path` or to `migrate_init` as `scan`. Without
+`json_out`, `full_graph` is null and no graph is written, because a scan
+shouldn't leave artifacts in someone's repo unasked.
+
+Profiled scan is different, and it still returns its whole result. It isn't a
+graph, and its candidate and seam lists are ranked samples with small caps, so
+there's nothing large to keep out of the reply. `json_out` writes that result
+to a file as well.
+
+This was measured on webpack rather than argued from sizes. The scan took
+10.01 s, the reply came back at 61,265 bytes, and the file held all 34,472
+nodes and 134,093 diagnostics.
 
 ## Tool Safety Annotations
 
@@ -78,7 +116,7 @@ artifacts, review files, or the ledger on disk.
 Copy `skills/alien-migrate-optimize/SKILL.md` into your project or user agent
 skills directory (for example `.agents/skills/alien-migrate-optimize/SKILL.md`).
 It works with both MCP tool calls (`migrate_*`) and direct CLI invocations
-(`alien-migrate scan|advise|init|build|verify|parity|mutate|bench|scorecard|pack|render`).
+(`alien-migrate scan|plan|next|accept|status|advise|init|build|verify|parity|mutate|bench|scorecard|pack|render`).
 
 ## Testing the MCP Server
 

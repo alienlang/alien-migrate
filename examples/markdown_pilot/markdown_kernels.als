@@ -1,6 +1,7 @@
 ;;; examples/markdown_pilot/markdown_kernels.als -- Typed Alien-S kernels for the Python-Markdown pilot.
 ;;; Each export is one Wave-0 or Wave-1 node from the static scan, bound only through the
-;;; generated str/i64/bool to str-out/i64/bool ABI. No custom-als bridge code is used.
+;;; generated ABI. NormalizeWhitespace also uses str-list to str-list-out, and no custom-als
+;;; bridge code is used anywhere.
 ;;; Strings cross the boundary as UTF-8, so these kernels only claim nodes whose result does
 ;;; not depend on codepoint indices. Output kernels always return the exact required length,
 ;;; writing a piece only when it fits, which is the str-out retry protocol.
@@ -570,7 +571,7 @@
 
 ;; Wave 1 collapse: DelimiterProcessor.is_blocked with rule_of_3 inside the same
 ;; kernel, so no marshaling boundary remains between caller and leaf. The shim
-;; unpacks opener[2] and opener[3], because the ABI has no tuple type.
+;; unpacks opener[2] and opener[3], because the ABI carries pairs only as returns.
 (def is_blocked ((opener_amb i64) (opener_len i64) (closer i64) (ambiguous i64)) -> i64
   (if (and (or (!= opener_amb 0) (!= ambiguous 0))
            (= (call-leaf rule-of-3-impl opener_len closer) 1))
@@ -621,3 +622,128 @@
      (return 0))
     ((!= fail 0) (return 3))
     (t (return 2))))
+
+;; True as 1 for a byte that ends an ordinary run: STX, ETX, tab, LF, or CR.
+(def- nw-special-p ((c i64)) -> i64
+  (if (or (= c 2) (= c 3) (= c 9) (= c 10) (= c 13))
+    (return 1))
+  (return 0))
+
+;; One NormalizeWhitespace pass, either sizing the result or writing it into out.
+;; Newlines are queued rather than handled inline, so a separator, a carriage
+;; return, and the two appended newlines all end a line through the same code.
+;; Dropping STX and ETX comes first, since a carriage return separated from its
+;; LF by one of them still collapses, while a trailing carriage return does not
+;; collapse into the appended pair. The upstream regex needs a preceding newline,
+;; so spaces on the very first line survive and later all-space lines go empty.
+(def- nw-pass ((tape (slice u8)) (offs (ptr i64)) (noffs i64) (tab i64)
+               (out (slice u8 mut)) (hdr i64) (writing i64)) -> i64
+  (let* ((cnt i64 (- noffs 1))
+         (pos i64 0) (line i64 0) (pending i64 0) (content i64 0) (col i64 0)
+         (cr i64 0) (k i64 0) (i i64 0) (syn i64 (if (= cnt 0) 2 0))
+         (done i64 (if (= cnt 0) 1 0)))
+    (if (!= writing 0)
+      (put-u64! out 8 0))
+    (while (or (> syn 0) (= done 0))
+      (cond
+        ((> syn 0)
+         (progn
+           (set! syn (- syn 1))
+           (if (and (= content 0) (= line 0) (> pending 0))
+             (progn
+               (if (!= writing 0)
+                 (let ((q i64 0))
+                   (while (< q pending)
+                     (put! out (+ (+ hdr pos) q) 32)
+                     (set! q (+ q 1)))))
+               (set! pos (+ pos pending))))
+           (set! line (+ line 1))
+           (if (!= writing 0)
+             (put-u64! out (+ 8 (* line 8)) pos))
+           (set! pending 0)
+           (set! content 0)
+           (set! col 0)
+           (set! cr 0)))
+        ((>= i (ptr-load-i64 offs (+ k 1)))
+         (if (< (+ k 1) cnt)
+           (progn
+             (set! k (+ k 1))
+             (set! i (ptr-load-i64 offs k))
+             (set! syn 1))
+           (progn
+             (set! done 1)
+             (set! syn (if (!= cr 0) 3 2)))))
+        (t
+         (let ((c i64 (at tape i)) (b i64 (ptr-load-i64 offs (+ k 1))))
+           (cond
+             ((or (= c 2) (= c 3))
+              (set! i (+ i 1)))
+             ((and (!= cr 0) (!= c 10))
+              (set! syn 1))
+             ((= c 13)
+              (progn
+                (set! cr 1)
+                (set! i (+ i 1))))
+             ((= c 10)
+              (progn
+                (set! i (+ i 1))
+                (set! syn 1)))
+             ((= c 9)
+              (let ((n i64 (if (> tab 0) (- tab (- col (* (/ col tab) tab))) 0)))
+                (set! col (+ col n))
+                (if (!= content 0)
+                  (progn
+                    (if (!= writing 0)
+                      (let ((q i64 0))
+                        (while (< q n)
+                          (put! out (+ (+ hdr pos) q) 32)
+                          (set! q (+ q 1)))))
+                    (set! pos (+ pos n)))
+                  (set! pending (+ pending n)))
+                (set! i (+ i 1))))
+             ((and (= content 0) (= c 32))
+              (let ((j i64 i))
+                (while (and (< j b) (= (at tape j) 32))
+                  (set! j (+ j 1)))
+                (set! pending (+ pending (- j i)))
+                (set! col (+ col (- j i)))
+                (set! i j)))
+             (t
+              (let ((j i64 i) (cp i64 0))
+                (if (> pending 0)
+                  (progn
+                    (if (!= writing 0)
+                      (let ((q i64 0))
+                        (while (< q pending)
+                          (put! out (+ (+ hdr pos) q) 32)
+                          (set! q (+ q 1)))))
+                    (set! pos (+ pos pending))
+                    (set! pending 0)))
+                (set! content 1)
+                (while (and (< j b) (= (call-leaf nw-special-p (at tape j)) 0))
+                  (if (!= (bit-and (at tape j) 192) 128)
+                    (set! cp (+ cp 1)))
+                  (set! j (+ j 1)))
+                (if (!= writing 0)
+                  (call-leaf put-span out (+ hdr pos) tape i j))
+                (set! pos (+ pos (- j i)))
+                (set! col (+ col cp))
+                (set! i j))))))))
+    (put-u64! out 0 (+ line 1))
+    (return pos)))
+
+;; Wave 1: preprocessors.NormalizeWhitespace.run, whole-document list[str] in and out.
+;; The shim extracts md.tab_length, which is the only instance state the body reads.
+;; Tab columns count codepoints rather than UTF-8 bytes, matching str.expandtabs.
+;; The sizing pass leaves the line count in the output header, where it belongs.
+(def normalize_whitespace ((tape (slice u8)) (offs (ptr i64)) (noffs i64) (tab i64)
+                           (out (slice u8 mut))) -> i64
+  (let* ((bytes i64 (call-leaf nw-pass tape offs noffs tab out 0 0))
+         (cnt i64 (load-u64 out 0))
+         (hdr i64 (+ 16 (* cnt 8)))
+         (need i64 (+ hdr bytes)))
+    (if (> need (len out))
+      (return need))
+    (call-leaf nw-pass tape offs noffs tab out hdr 1)
+    (put-u64! out (+ 8 (* cnt 8)) bytes)
+    (return need)))

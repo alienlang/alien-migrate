@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       alien_migrate_version:
-        description: "alien-migrate version ('local' or release tag like 'v0.6.0')"
+        description: "alien-migrate version ('local' or release tag like 'v0.7.0')"
         required: false
         default: "local"
         type: string
@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/reusable-pack.yml
     with:
       spec: examples/codec_simd_pilot/migrate_py.sexp
-      version: "0.6.0"
+      version: "0.7.0"
       target: python
       alien_migrate_version: ${{ inputs.alien_migrate_version }}
       artifact_name: smoke-codec-py-dist
@@ -28,7 +28,7 @@ jobs:
     uses: ./.github/workflows/reusable-pack.yml
     with:
       spec: examples/codec_simd_pilot/migrate_node.sexp
-      version: "0.6.0"
+      version: "0.7.0"
       target: node
       alien_migrate_version: ${{ inputs.alien_migrate_version }}
       artifact_name: smoke-codec-node-dist

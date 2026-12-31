@@ -38,8 +38,9 @@ Core design goals:
 ## 2. Five-Stage Migration Pipeline
 
 - **Stage 1: Static Leaf-First Call-Graph & Optional Profiled Seam Discovery (`src/am_scan.aln`):**
-  - Default mode (`--static`, or whenever `--workload` is omitted): runs isolated zero-execution static call-graph analysis (`python -I` AST for Python; linear-time JS/TS lexer for Node/Wasm), computes Tarjan SCCs, and outputs bottom-up topological migration waves starting at Wave-0 pure leaves (`actionable_units`) for gradual wholesale migration.
-  - Static limits: the scanner fails closed on calls it cannot confirm (unresolved calls keep a function out of Wave 0), but alias setups in build scripts that never mention a bundler by name can escape it, and property access and operator methods are not calls it tracks, so a property or operator can hide in-repo work behind an apparent leaf. Verify Wave-0 code for properties and operators before porting it.
+  - Default mode (`--static`, or whenever `--workload` is omitted): runs isolated zero-execution static call-graph analysis (`python -I` AST for Python; linear-time JS/TS lexer for Node/Wasm) and returns the whole graph in `nodes`, plus edges, actionable units, diagnostics with overrides, and import and call coverage. `call_wave` separates confirmed call depth from the conservative `wave`, and `wave_reason` says which nodes are unknowns to verify. `alien-migrate.sexp` declares aliases and excludes, and MCP returns a bounded summary with the graph in a `json_out` file.
+  - The ledger (`src/am_ledger.aln`) freezes that graph into committable plain text, orders work by call wave, drafts contracts from annotations that state a boundary, and records a node only against verify and bench receipts bound to the current build. It refuses a truncated graph or a stale receipt by name.
+  - Static limits live in `docs/support.md`, which is the scope contract for users and review alike. The scanner fails closed on calls it cannot confirm, but alias setups in build scripts that never mention a bundler by name can escape it, and property access and operator methods are not calls it tracks, so a property or operator can hide in-repo work behind an apparent leaf. Verify Wave-0 code for properties and operators before porting it.
   - Optional profiled mode (`--workload`): profiles Python via `cProfile` or Node.js via built-in V8 `inspector.Session` CPU profiling, grading seams `[A]` through `[D]` and flagging chatty leaves.
 - **Stage 2: Declarative Slice Manifest (`src/am_spec.aln`):**
   - Each migrated slice is described by a `migrate.sexp` file naming `target`
@@ -48,7 +49,9 @@ Core design goals:
     Alien source path, optional `(als-extra "<file>.als")` (`python`/`node`),
     optional `(esm t)` (`node`), optimization level, `--verify-ir` setting,
     rollback env var, and typed `exports` (including optional `(custom-als "<sym>")`
-    and `(py-sig ...)` / `(ts-sig ...)`).
+    and `(py-sig ...)` / `(ts-sig ...)`). Generated exports can carry `str-list`
+    and return `str-list-out`, `(pair A B)`, or an unchanged string, and
+    `docs/abi.md` starts with what stays unsupported.
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /
     `(custom-c ...)` under the Zero-C Rule.
 - **Stage 3: Zero-C Native Bridge Generation and Build (`src/am_py_als_bridge.aln`, `src/am_node_als_bridge.aln`, `src/am_abi_check.aln`, `src/am_build.aln`):**
@@ -135,6 +138,7 @@ Core design goals:
 
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
+- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.99x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the new `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes.
 - **Chatty per-item FFI and tiny linear-memory copies do not win:** Crossing Python
   or V8 N-API thousands of times for short strings (`1.10x` on `tomli` Slice 1,
   `0.44x-0.68x` on 200x short V8 strings), or copying 64 KiB into Wasm linear memory
@@ -146,5 +150,7 @@ Core design goals:
   `5.46x-8.03x` on Wasm32 SIMD128 64 KiB byte scans) is where large wins materialize.
 - **CI coverage:** GitHub Actions CI runs `CC=/nonexistent/cc` across Linux `x86-64`,
   Linux `aarch64`, and macOS Apple Silicon (`aarch64-apple-darwin`) for code changes,
-  with a fast docs/SVG check path for documentation-only commits. Windows COFF
-  `abi3`/N-API linking remains a future extension.
+  with a fast docs/SVG check path for documentation-only commits. Native Windows doesn't ship: the pinned compiler cross-compiles kernels but
+  refuses both generated bridges, so there's nothing to link yet. See
+  `docs/windows.md` for the exact compiler messages and what a Windows job
+  would have to prove.

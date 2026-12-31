@@ -653,7 +653,7 @@
            repo (ledger-path m repo) (at frc-r 1) (at inc-r 1))
          (flag-or m "--json" ""))))))
 
-;; Executes `next`, which prints the work packet for the following node in wave order.
+;; Executes `next`, which prints the work packet for the following node in call-wave order.
 (def- cmd-next ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((repo (flag-or m "--repo" ".")))
     (emit-ledger-result
@@ -698,7 +698,7 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.6.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.7.0\n") 0))
           ((equal cmd "scan")
            (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--static" "--workload" "--config" "--exclude" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))

@@ -12,6 +12,14 @@ migrated 26 of them, so this file accounts for the other 204. I've ordered the g
 how many nodes each gap blocks, and the two groups worth building first say so where
 they appear.
 
+This is the pilot's record, not a current ABI list. String lists and pairs
+have since landed, and `NormalizeWhitespace.run` now runs through them at 1.10x
+end to end through Python, as [the pilot report](pilot-markdown.md) describes.
+The other nodes in those two groups mostly need something else as well, so I
+haven't rewritten their reasons as if a type alone had unlocked them. The
+scanner also returns the whole graph now and separates `call_wave` from the
+conservative waves used here.
+
 
 ## No object or handle type: 78 nodes, 806 upstream lines
 

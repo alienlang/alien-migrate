@@ -973,7 +973,7 @@
                  (tgt (sp/slicespec-target spec)))
             (cond
               ((and (windows-host-p) (or (equal tgt "python") (equal tgt "node")))
-               (vec nil "native Windows python/node builds are not yet supported (Win64 COFF direct extern-c landed upstream; remaining prerequisites are extern-data, leaf-addr/.rdata ADDR64 relocations, and PE import-library linking); use --target wasm, build on Linux/macOS, or use pack --matrix for verified Win64 COFF kernel cross-compilation" (map)))
+               (vec nil "native Windows python/node builds are not yet supported (the pinned Win64 COFF compiler handles kernels, direct extern-c, extern-data, and statics-only pointer tables, but it refuses the generated bridge: alloca-fixed, :borrowed, typed struct pointers and u8 scalars in extern-c, statics beside host calls, and mutable pointers to static or heap storage; see docs/windows.md); use --target wasm, build on Linux/macOS, or use pack --matrix for verified Win64 COFF kernel cross-compilation" (map)))
               ((equal tgt "python")
                (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin))
               ((equal tgt "node")

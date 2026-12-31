@@ -2394,7 +2394,9 @@
              (cc (j/jget-int r "callee_count" 0))
              (cr (j/jget-int r "caller_count" 0))
              (adv (j/jget-str r "advice" ""))
-             (line-s (cat "- [Wave " (str wv) "][" gr "] " nm " (" fl ":" (str ln) ", " (str loc) " LOC"
+             (line-s (cat "- [Call wave " (str (j/jget-int r "call_wave" wv)) ", "
+                          (j/jget-str r "wave_reason" "unknown") "; wave " (str wv) "][" gr "] "
+                          nm " (" fl ":" (str ln) ", " (str loc) " LOC"
                           (if lp ", loop" "") ")\n"
                           "  - Graph: " (str cc) " internal callee(s), " (str cr) " internal caller(s)\n"
                           "  - Guidance: " adv "\n")))
@@ -2457,9 +2459,9 @@
                             (str (j/jget-int ccov "unresolved" 0)) " unresolved; "
                             (str (j/jget-int m "internal_edges" 0)) " internal edge(s), "
                             (str (j/jget-int m "unresolved_call_nodes" 0)) " node(s) with unresolved calls)\n\n"
-                            "Bottom-Up Wholesale Migration Waves:\n")))
+                            "Conservative Waves (not a work queue; order by call_wave and read wave_reason):\n")))
              (a2 (fmt-wave-summary ws 0 (len ws) a1))
-             (a3 (cons "\nPrioritized Leaf-First Migration Order:\n" a2))
+             (a3 (cons "\nDisplay Candidates (first 25; the JSON nodes array holds the whole graph):\n" a2))
              (a4 (fmt-static-rows cands 0 (len cands) a3))
              (shown (if (fx> (len diags) 100) 100 (len diags)))
              (a5 (cons (cat "\nDiagnostics (" (str (len diags)) "):\n"

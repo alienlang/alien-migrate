@@ -13,7 +13,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 ## Tool Mapping (MCP or CLI)
 
 - Doctor: MCP `migrate_doctor` or `alien-migrate doctor [--json doctor.json]`
-- Scan (static leaf-first default, zero target execution): MCP `migrate_scan` (omit `workload`) or `alien-migrate scan --repo <dir> --target python|node|wasm --json scan.json` (pass `--workload <code>` for optional profiled scan)
+- Scan (static leaf-first default, zero target execution): MCP `migrate_scan` (omit `workload`; it returns a bounded summary, so pass `json_out` for the full graph, plus optional `config` and `exclude`) or `alien-migrate scan --repo <dir> --target python|node|wasm --json scan.json [--config alien-migrate.sexp] [--exclude tests,bench]`
 - Advise: MCP `migrate_advise` or `alien-migrate advise --scan scan.json [--bench bench.json]`
 - Init: MCP `migrate_init` or `alien-migrate init --scan scan.json --out <dir> --target python|node|wasm [--with-tests]`
 - Build: MCP `migrate_build` or `alien-migrate build --spec migrate.sexp --out <out>`
@@ -24,15 +24,15 @@ never claim a speedup without an interleaved A/B JSON receipt.
 - Scorecard: MCP `migrate_scorecard` or `alien-migrate scorecard --inputs a.json,b.json [--svg-dir <dir>]`
 - Pack: MCP `migrate_pack` or `alien-migrate pack --spec migrate.sexp --out <out>|--assemble-npm <dirs>|--assemble-py <whls> --dist <dist> --version <ver>`
 - Render review view: MCP `migrate_render` or `alien-migrate render --file <src.als|src.aln> --target python|node|wasm`
+- Ledger: MCP `migrate_plan` / `migrate_next` / `migrate_accept` / `migrate_status`, or the matching CLI commands
 - Playbook lookup: MCP `migrate_playbook` (topics: `overview`, `manifest`, `alien-s`, `alien-lib`, `event-tape`, `optimize-loop`)
 
 ## Phase 1: Discover Migration Waves (Leaf-First)
 
-1. Run `migrate_doctor` to verify zero-C readiness, then run `migrate_scan` on the repository (omit `workload` for default zero-execution static leaf-first call-graph waves, or supply `workload` for optional runtime profiling).
-2. Read the JSON receipt:
-   - Static leaf-first mode: follow `actionable_units` starting from Wave-0 pure leaves (`[A]`/`[B]`), migrating mutual-recursion SCC groups (`[C]`) together and leaving async/generator/dynamic host boundaries (`[D]`) as thin adapters.
-   - Profiled mode: `[A]` coarse loop, `[B]` non-loop leaf, `[C]` chatty leaf (coalesce), `[D]` async/dynamic boundary.
-3. Run `migrate_advise` on `scan.json` to get the recommended migration unit, strategy, optimization levers, and starter `migrate.sexp` template. For string/byte outputs, declare `(return str-out)` or `(return bytes-out)`, `str-list`/`str-list-out` for a flat list of strings, or `(pair A B)` for exactly two values, so `alien-migrate` generates the zero-C output-buffer bridge automatically (zero `custom-als` required; see `docs/abi.md`, including `(unchanged-from ...)` and what stays unsupported).
+1. Run `migrate_doctor` to verify zero-C readiness, then run `migrate_scan` on the repository (omit `workload` for the static graph, or supply `workload` for optional runtime profiling). Put aliases and excludes in `alien-migrate.sexp` at the repo root when the setup needs them, and read the diagnostics before you trust a leaf. `docs/support.md` in the alien-migrate repo says what the scanner resolves, refuses, and doesn't claim.
+2. Order work by `call_wave`, and read `wave_reason` on every node you take. Conservative Wave 1 isn't the first ring of callers, because it mixes true callers with functions whose callees the scanner couldn't confirm. A node with `unresolved-calls` is an unknown to verify, not a leaf. Migrate mutual-recursion groups together, and leave async, generator, and dynamic boundaries as thin host adapters.
+3. The MCP reply is a summary, so pass `json_out` when you need every node and edge, then hand that path to `migrate_advise` as `scan_path` or `migrate_init` as `scan`. For string outputs, declare `(return str-out)` or `(return bytes-out)`, `str-list` and `str-list-out` for a flat list of strings, or `(pair A B)` for exactly two values. See `docs/abi.md` for `(unchanged-from ...)`, copy costs, and what stays unsupported.
+4. Check the shape of the work against the real pilots before you promise a gain. Coarse kernels can be several times faster, but the expressible nodes of Python-Markdown ran at 0.99x overall and marked at 0.50x, because chatty string helpers crossed the boundary thousands of times. Prefer a coarse document or buffer seam, and measure the whole library, not only the kernel.
 
 ## Phase 2: Choose Architecture and Mode
 
@@ -73,6 +73,6 @@ you shouldn't reconstruct it from notes. Run `migrate_plan` once and commit
 `migration.sexp`, take work from `migrate_next`, and record it with
 `migrate_accept`, which only accepts verify and bench receipts bound to the
 current build. Start each later session with `migrate_status`, because drift
-under an accepted slice means its proof is stale. See
-`docs/migration-ledger.md` for the limits, starting with the scanner's
-25-row cap.
+under an accepted slice means its proof is stale. The ledger reads the full graph and orders it by call wave, and it refuses a
+truncated report or a stale receipt by name. See `docs/migration-ledger.md`
+for its limits.

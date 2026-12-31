@@ -3,7 +3,7 @@
 ;;; receipt-backed work, and `status` rescans for drift. See docs/migration-ledger.md for the
 ;;; supported scope, including what the ledger deliberately does not handle yet.
 (module am_ledger
-  (export plan-ledger next-work accept-node status-ledger
+  (export plan-ledger next-work accept-node status-ledger nodes-from-scan
           bind-verify-receipt bind-bench-receipt)
   (import str :as s)
   (import sh :as sh)
@@ -118,7 +118,8 @@
       (index-nodes nodes (fx+ i 1) (put acc (j/jget-str (at nodes i) "id" "") (at nodes i)))))
 
   ;; Returns the scan rows that hold the graph, which is the ledger's one scanner coupling point.
-  ;; v0.6.0 calls them candidates and caps them; a scanner that emits a full nodes array wins here.
+  ;; The scanner's full nodes array is the graph; candidates is only its 25-row display view,
+  ;; so the fallback exists for an older report and the completeness check below still applies.
   (def- scan-rows ((scan (map str any))) -> (vec any)
     (if (has scan "nodes")
       (j/jget-vec scan "nodes" (vec))
@@ -144,6 +145,8 @@
              (line (j/jget-int r "line" 0))
              (loc (j/jget-int r "loc" 0))
              (wave (j/jget-int r "wave" -1))
+             (call-wave (j/jget-int r "call_wave" -1))
+             (wave-reason (j/jget-str r "wave_reason" ""))
              (callees (j/jget-vec r "callees" (vec)))
              (callers (j/jget-vec r "callers" (vec)))
              (unknown (let ((u (edges-known-loop callees 0 known)))
@@ -152,8 +155,11 @@
           ((or (fx= (len id) 0) (fx= (len name) 0) (fx= (len file) 0))
            (vec nil nil "static scan returned a node without an id, name, or file"))
           ((has seen id) (vec nil nil (cat "static scan returned node " id " twice")))
-          ((or (fx< line 1) (fx< loc 1) (fx< wave 0))
-           (vec nil nil (cat "static scan returned an invalid span or wave for " id)))
+          ((or (fx< line 1) (fx< loc 1) (fx< wave 0) (fx< call-wave 0)
+               (not (or (equal wave-reason "leaf") (equal wave-reason "unresolved-calls")
+                        (equal wave-reason "callees")
+                        (equal wave-reason "callees-and-unresolved-calls"))))
+           (vec nil nil (cat "static scan returned an invalid span, wave, call_wave, or wave_reason for " id)))
           ((fx> (len unknown) 0)
            (vec nil nil (cat "static scan graph is incomplete: " id " points at " unknown
                              ", which the scan did not return")))
@@ -162,13 +168,15 @@
                   (span (if (at lr 0) (span-from-lines (at lr 1) file line loc) (vec nil "" (at lr 2)))))
              (if (not (at span 0))
                (vec nil nil (at span 2))
-               (let ((node (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+               (let ((node (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                  "id" id)
                  "name" name)
                  "file" file)
                  "line" line)
                  "loc" loc)
                  "wave" wave)
+                 "call_wave" call-wave)
+                 "wave_reason" wave-reason)
                  "order" i)
                  "grade" (j/jget-str r "grade" "?"))
                  "role" (if (and (not include-tests) (test-file-p file)) "test" "code"))
@@ -191,7 +199,7 @@
 
   ;; Verifies a static scan actually holds the whole graph, then normalizes it into ledger nodes.
   ;; A partial graph is refused outright, because a ledger built on one would lose work silently.
-  (def- nodes-from-scan ((scan (map str any)) (repo str) (include-tests bool)) -> (vec any) (!fs-ro !try)
+  (def nodes-from-scan ((scan (map str any)) (repo str) (include-tests bool)) -> (vec any) (!fs-ro !try)
     (let* ((rows (scan-rows scan))
            (total (j/jget-int scan "total_functions" -1))
            (skipped (j/jget-int scan "skipped_files" 0)))
@@ -201,44 +209,60 @@
         ((fx> skipped 0)
          (vec nil nil (cat "static scan skipped " (str skipped)
                            " file(s) it could not read or parse, so the graph is incomplete; fix those files first")))
+        ((fx> total (len rows))
+         (vec nil nil (cat "truncated static scan: the scanner found " (str total)
+                           " functions but its graph holds only " (str (len rows))
+                           " node(s), so the ledger would silently drop the rest. "
+                           "Re-run with a scanner that returns the full nodes array "
+                           "(see docs/migration-ledger.md)")))
         ((not (fx= total (len rows)))
-         (vec nil nil (cat "static scan found " (str total) " functions but returned only "
-                           (str (len rows)) " graph node(s), so the ledger would silently drop the rest. "
-                           "The v0.6.0 scanner caps its candidate rows; the ledger needs a scanner that "
-                           "returns the full graph (see docs/migration-ledger.md)")))
+         (vec nil nil (cat "inconsistent static scan: total_functions is " (str total)
+                           " but the graph holds " (str (len rows)) " node(s)")))
         (t (normalize-rows rows 0 repo include-tests (known-ids rows 0 (make-map)) (make-map) (make-map) (vec))))))
 
-  ;; Groups nodes by wave into a map from wave number to scan-ordered node list.
+  ;; True when a wave reason leaves part of the callee set unconfirmed.
+  ;; Both unresolved reasons count, and so does a ledger old enough to say "unknown".
+  (def- unconfirmed-p ((n (map str any))) -> bool
+    (let ((r (j/jget-str n "wave_reason" "unknown")))
+      (not (or (equal r "leaf") (equal r "callees")))))
+
+  ;; Groups nodes by call wave and confirmation, keeping scan order inside each bucket.
   (def- bucket-waves ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
     (if (fx>= i (len nodes))
       acc
       (let* ((n (at nodes i))
-             (k (str (j/jget-int n "wave" 0)))
+             (k (cat (str (j/jget-int n "call_wave" 0)) ":" (if (unconfirmed-p n) "1" "0")))
              (cur (if (has acc k) (get acc k) nil)))
         (bucket-waves nodes (fx+ i 1) (put acc k (cons n cur))))))
 
-  ;; Finds the largest wave number among nodes, or -1 for an empty graph.
-  (def- max-wave ((nodes (vec any)) (i i64) (acc i64)) -> i64
+  ;; Finds the largest call wave among nodes, or -1 for an empty graph.
+  (def- max-call-wave ((nodes (vec any)) (i i64) (acc i64)) -> i64
     (if (fx>= i (len nodes))
       acc
-      (let ((w (j/jget-int (at nodes i) "wave" 0)))
-        (max-wave nodes (fx+ i 1) (if (fx> w acc) w acc)))))
+      (let ((w (j/jget-int (at nodes i) "call_wave" 0)))
+        (max-call-wave nodes (fx+ i 1) (if (fx> w acc) w acc)))))
 
   ;; Appends a reversed node list to a vector in its original order.
   (def- push-rev-nodes ((xs (list any)) (acc (vec any))) -> (vec any)
     (if (null xs) acc (push-rev-nodes (cdr xs) (vec-push acc (car xs)))))
 
-  ;; Walks waves in ascending order, flattening buckets into one vector.
+  ;; Appends one bucket to a vector when the bucket exists.
+  (def- push-bucket ((buckets (map str any)) (k str) (acc (vec any))) -> (vec any)
+    (if (has buckets k) (push-rev-nodes (reverse (get buckets k)) acc) acc))
+
+  ;; Walks call waves in ascending order, confirmed nodes before unconfirmed ones.
   (def- flatten-waves ((buckets (map str any)) (w i64) (hi i64) (acc (vec any))) -> (vec any)
     (if (fx> w hi)
       acc
-      (let ((k (str w)))
-        (flatten-waves buckets (fx+ w 1) hi
-          (if (has buckets k) (push-rev-nodes (reverse (get buckets k)) acc) acc)))))
+      (flatten-waves buckets (fx+ w 1) hi
+        (push-bucket buckets (cat (str w) ":1") (push-bucket buckets (cat (str w) ":0") acc)))))
 
-  ;; Orders nodes by wave first and scan order second, which is the frozen migration queue.
+  ;; Orders the frozen queue by confirmed call depth first, which is call_wave.
+  ;; The conservative wave is not a queue, because it lifts every unresolved call to Wave 1
+  ;; and mixes unknowns in with true callers. Inside one call wave, confirmed nodes come
+  ;; before unconfirmed ones, and scan order breaks the remaining ties.
   (def- order-nodes ((nodes (vec any))) -> (vec any)
-    (flatten-waves (bucket-waves nodes 0 (make-map)) 0 (max-wave nodes 0 -1) (vec)))
+    (flatten-waves (bucket-waves nodes 0 (make-map)) 0 (max-call-wave nodes 0 -1) (vec)))
 
   ;; Escapes a string for the ledger's S-expression text.
   (def- escape-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -295,7 +319,10 @@
          "      (name " (qstr (j/jget-str n "name" "")) ")\n"
          "      (file " (qstr (j/jget-str n "file" "")) ")\n"
          "      (line " (str (j/jget-int n "line" 0)) ") (loc " (str (j/jget-int n "loc" 0))
-         ") (wave " (str (j/jget-int n "wave" 0)) ") (order " (str (j/jget-int n "order" 0)) ")\n"
+         ") (wave " (str (j/jget-int n "wave" 0)) ") (call-wave "
+         (str (j/jget-int n "call_wave" 0)) ") (wave-reason "
+         (qstr (j/jget-str n "wave_reason" "unknown")) ") (order "
+         (str (j/jget-int n "order" 0)) ")\n"
          "      (grade " (qstr (j/jget-str n "grade" "?")) ") (role " (j/jget-str n "role" "code")
          ") (nparams " (str (j/jget-int n "nparams" 0))
          ") (external-calls " (str (j/jget-int n "external_calls" 0)) ")\n"
@@ -323,7 +350,7 @@
                       "  (target " (j/jget-str ledger "target" "") ")\n"
                       "  (scan-mode \"static-leaf-first\")\n"
                       "  (include-tests " (if (j/jget-bool ledger "include_tests" nil) "t" "nil") ")\n"
-                      "  (wave-count " (str (fx+ (max-wave nodes 0 -1) 1)) ")\n"
+                      "  (call-wave-count " (str (fx+ (max-call-wave nodes 0 -1) 1)) ")\n"
                       "  (nodes\n")))
       (s/join-nonempty (reverse (cons "  ))\n" (emit-nodes nodes 0 (list head)))) "")))
 
@@ -400,6 +427,8 @@
         nil)))
 
   ;; Parses one node block, returning #(node-or-nil err).
+  ;; A node written before call waves existed reads its conservative wave as the call wave
+  ;; and says "unknown" for the reason, so an old ledger still opens and orders cautiously.
   (def- parse-node ((form any)) -> (vec any)
     (if (not (and (pairp form) (equal (str (car form)) "node")))
       (vec nil "ledger nodes must each be a (node ...) block")
@@ -412,13 +441,17 @@
              (callers (clause-strs-loop (clause-args cs "callers") (vec)))
              (scc (clause-strs-loop (clause-args cs "scc") (vec)))
              (accepted (if (clause-p cs "accepted") (parse-accepted (clause-args cs "accepted")) nil))
-             (node0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+             (wave (clause-int cs "wave" -1))
+             (reason (clause-str cs "wave-reason"))
+             (node0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                "id" id)
                "name" (clause-str cs "name"))
                "file" (clause-str cs "file"))
                "line" (clause-int cs "line" 0))
                "loc" (clause-int cs "loc" 0))
-               "wave" (clause-int cs "wave" -1))
+               "wave" wave)
+               "call_wave" (clause-int cs "call-wave" wave))
+               "wave_reason" (if (fx> (len reason) 0) reason "unknown"))
                "order" (clause-int cs "order" 0))
                "grade" (clause-str cs "grade"))
                "role" role)
@@ -434,7 +467,7 @@
           ((or (fx= (len id) 0) (fx= (len (j/jget-str node0 "name" "")) 0)
                (not (safe-rel-path-p (j/jget-str node0 "file" "")))
                (fx< (j/jget-int node0 "line" 0) 1) (fx< (j/jget-int node0 "loc" 0) 1)
-               (fx< (j/jget-int node0 "wave" -1) 0)
+               (fx< (j/jget-int node0 "wave" -1) 0) (fx< (j/jget-int node0 "call_wave" -1) 0)
                (fx= (len (j/jget-str node0 "source_sha256" "")) 0)
                (not (or (equal role "code") (equal role "test")))
                (not (or (equal state "pending") (equal state "migrated")))
@@ -507,14 +540,14 @@
   (def- write-ledger ((path str) (ledger (map str any))) -> bool (!fs !try)
     (sh/write-atomic path (emit-ledger ledger) nil))
 
-  ;; Counts nodes matching a role and, when wave is non-negative, one wave.
+  ;; Counts nodes matching a role and, when wave is non-negative, one call wave.
   (def- count-nodes ((nodes (vec any)) (i i64) (role str) (wave i64) (state str) (acc i64)) -> i64
     (if (fx>= i (len nodes))
       acc
       (let ((n (at nodes i)))
         (count-nodes nodes (fx+ i 1) role wave state
           (if (and (or (fx= (len role) 0) (equal (j/jget-str n "role" "") role))
-                   (or (fx< wave 0) (fx= (j/jget-int n "wave" -1) wave))
+                   (or (fx< wave 0) (fx= (j/jget-int n "call_wave" -1) wave))
                    (or (fx= (len state) 0) (equal (j/jget-str n "state" "") state)))
             (fx+ acc 1)
             acc)))))
@@ -576,24 +609,25 @@
       ((has fresh (car ids)) (removed-ids (cdr ids) fresh acc))
       (t (removed-ids (cdr ids) fresh (cons (car ids) acc)))))
 
-  ;; Accumulates per-wave code totals in one pass, keyed by wave number.
+  ;; Accumulates per-call-wave code totals in one pass, keyed by call wave.
   (def- wave-stats ((nodes (vec any)) (i i64) (acc (map str any))) -> (map str any)
     (if (fx>= i (len nodes))
       acc
       (let ((n (at nodes i)))
         (if (not (equal (j/jget-str n "role" "") "code"))
           (wave-stats nodes (fx+ i 1) acc)
-          (let* ((k (str (j/jget-int n "wave" 0)))
-                 (cur (if (has acc k) (get acc k) (vec 0 0 0 0)))
+          (let* ((k (str (j/jget-int n "call_wave" 0)))
+                 (cur (if (has acc k) (get acc k) (vec 0 0 0 0 0)))
                  (done (equal (j/jget-str n "state" "") "migrated"))
                  (loc (j/jget-int n "loc" 0)))
             (wave-stats nodes (fx+ i 1)
               (put acc k (vec (fx+ (at cur 0) 1)
                               (fx+ (at cur 1) (if done 1 0))
                               (fx+ (at cur 2) loc)
-                              (fx+ (at cur 3) (if done loc 0))))))))))
+                              (fx+ (at cur 3) (if done loc 0))
+                              (fx+ (at cur 4) (if (unconfirmed-p n) 1 0))))))))))
 
-  ;; Summarizes waves as bullet lines for code nodes, by node and by line.
+  ;; Summarizes call waves as bullet lines for code nodes, by node and by line.
   (def- wave-lines ((stats (map str any)) (w i64) (hi i64) (acc (list str))) -> str
     (if (fx> w hi)
       (s/join-nonempty (reverse acc) "")
@@ -601,11 +635,16 @@
         (wave-lines stats (fx+ w 1) hi
           (if (not (vecp cur))
             acc
-            (cons (cat "  - Wave " (str w) (if (fx= w 0) " (leaves first)" "") ": "
+            (cons (cat "  - Call wave " (str w) ": "
                        (str (at cur 1)) "/" (str (at cur 0)) " code node(s) ("
                        (pct-text (at cur 1) (at cur 0)) "), "
                        (str (at cur 3)) "/" (str (at cur 2)) " line(s) ("
-                       (pct-text (at cur 3) (at cur 2)) ")\n")
+                       (pct-text (at cur 3) (at cur 2)) ")"
+                       (if (fx> (at cur 4) 0)
+                         (cat "; " (str (at cur 4))
+                              " node(s) here have unresolved calls, so verify them rather than trusting the depth")
+                         "")
+                       "\n")
                   acc))))))
 
   ;; Runs `plan`: scan statically, freeze graph and waves, and refuse to clobber without --force.
@@ -646,14 +685,15 @@
                          (ledger (put (put (put (make-map) "target" target) "include_tests" (j/json-bool include-tests)) "nodes" nodes))
                          (code (count-nodes nodes 0 "code" -1 "" 0))
                          (tests (count-nodes nodes 0 "test" -1 "" 0))
-                         (hi (max-wave nodes 0 -1)))
+                         (hi (max-call-wave nodes 0 -1)))
                     (if (not (write-ledger path ledger))
                       (vec nil (cat "failed to write ledger: " path) (make-map))
                       (vec t
                         (cat "=== alien-migrate " (if exists "Re-plan" "Plan") " (target=" target ") ===\n"
                              "- Ledger: " path " (format " (str (ledger-format)) ", plain text, no timestamps)\n"
                              "- Frozen graph: " (str (len nodes)) " node(s), " (str code) " code and "
-                             (str tests) " test, across " (str (fx+ hi 1)) " wave(s)\n"
+                             (str tests) " test, across " (str (fx+ hi 1))  " call wave(s)\n"
+                             "- Work is ordered by call_wave, the confirmed call depth. The conservative wave stays on each node, because it is not a queue: it lifts unresolved calls into Wave 1 beside true callers.\n"
                              "- Code lines in the graph: " (str (sum-loc nodes 0 "code" "" 0)) "\n"
                              (wave-lines (wave-stats nodes 0 (make-map)) 0 hi nil)
                              (if exists
@@ -670,7 +710,7 @@
                           "nodes" (len nodes))
                           "code_nodes" code)
                           "test_nodes" tests)
-                          "waves" (fx+ hi 1))
+                          "call_waves" (fx+ hi 1))
                           "preserved" (strs-vec preserved (vec)))
                           "reset" (strs-vec reset (vec)))
                           "added" (strs-vec added (vec)))))))))))))))
@@ -680,7 +720,7 @@
     (and (equal (j/jget-str n "role" "") "code")
          (equal (j/jget-str n "state" "") "pending")))
 
-  ;; Finds the first pending code node in frozen wave order, or nil when the queue is empty.
+  ;; Finds the first pending code node in frozen call-wave order, or nil when the queue is empty.
   (def- first-pending ((nodes (vec any)) (i i64)) -> any
     (cond
       ((fx>= i (len nodes)) nil)
@@ -721,14 +761,15 @@
   (def- callee-lines ((ids (vec any)) (i i64) (index (map str any)) (acc (list str))) -> str
     (if (fx>= i (len ids))
       (if (fx= (len ids) 0)
-        "- Internal callees: none, so this node is a leaf in the frozen graph\n"
+        "- Internal callees: none confirmed in the frozen graph\n"
         (cat "- Internal callees:\n" (s/join-nonempty (reverse acc) "")))
       (let* ((id (str (at ids i)))
              (n (if (has index id) (get index id) nil))
              (state (if (mapp n) (j/jget-str n "state" "pending") "unknown"))
-             (wave (if (mapp n) (j/jget-int n "wave" 0) 0)))
+             (wave (if (mapp n) (j/jget-int n "call_wave" 0) 0))
+             (reason (if (mapp n) (j/jget-str n "wave_reason" "unknown") "unknown")))
         (callee-lines ids (fx+ i 1) index
-          (cons (cat "  - " id " (wave " (str wave) ", " state ")\n") acc)))))
+          (cons (cat "  - " id " (call wave " (str wave) ", wave_reason " reason ", " state ")\n") acc)))))
 
   ;; Turns contract notes into bullet lines.
   (def- note-lines ((notes (vec any)) (i i64) (acc (list str))) -> str
@@ -742,6 +783,21 @@
   (def- render-view-name ((target str) (slice str)) -> str
     (cat slice (if (equal target "python") ".render.py" ".render.js")))
 
+  ;; Explains a wave_reason in the terms a person needs before trusting the queue position.
+  (def- wave-reason-line ((n (map str any))) -> str
+    (let ((r (j/jget-str n "wave_reason" "unknown")))
+      (cond
+        ((equal r "leaf")
+         "- Why here: a confirmed leaf, with no internal callees and no unresolved calls.\n")
+        ((equal r "callees")
+         "- Why here: its deepest confirmed callee sits one call wave below, and the scanner resolved every call it found.\n")
+        ((equal r "unresolved-calls")
+         "- Warning: this is an unknown to verify, not a leaf and not a first-ring caller. It has no confirmed internal callees, but the scanner could not resolve every call, so read the body for hidden callees before you trust call wave 0. The conservative wave lifted it for exactly that reason.\n")
+        ((equal r "callees-and-unresolved-calls")
+         "- Warning: the confirmed callees set this call wave, and unresolved calls mean there may be more below it. Read the body for hidden callees before you treat the depth as complete.\n")
+        (t
+         "- Warning: this ledger predates wave reasons, so the call wave came from the conservative wave. Re-plan with --force to get confirmed depth and a reason.\n"))))
+
   ;; Builds the work packet text for one node, including the exact proof commands accept will check.
   (def- packet-text ((target str) (repo str) (path str) (n (map str any)) (span str)
                      (index (map str any)) (tests (vec any)) (draft (map str any))) -> str
@@ -754,10 +810,13 @@
            (scc (j/jget-vec n "scc" (vec)))
            (grade (j/jget-str n "grade" "?")))
       (cat "=== alien-migrate Work Packet: " id " ===\n"
-           "- Wave " (str (j/jget-int n "wave" 0)) ", grade " grade ", "
+           "- Call wave " (str (j/jget-int n "call_wave" 0))
+           " (wave_reason " (j/jget-str n "wave_reason" "unknown")
+           ", conservative wave " (str (j/jget-int n "wave" 0)) "), grade " grade ", "
            (str (j/jget-int n "loc" 0)) " line(s) at " file ":" (str (j/jget-int n "line" 0))
            (if (fx> (len flags) 0) (cat ", flags: " (s/join-nonempty (vec-strs flags 0 nil) ", ")) "")
            "\n"
+           (wave-reason-line n)
            (cond
              ((equal grade "D")
               "- Warning: this is a grade D host boundary (async, yield, or dynamic calls). Migrate a pure core behind a thin host adapter, or pick another node with --id.\n")
@@ -766,9 +825,6 @@
                    " member(s), so migrate the cycle together: "
                    (s/join-nonempty (vec-strs scc 0 nil) ", ") "\n"))
              (t ""))
-           (if (vec-has flags "unresolved-calls" 0)
-             "- Warning: the scanner could not resolve every in-repo call here, so read the body for hidden callees before trusting the wave.\n"
-             "")
            (callee-lines (j/jget-vec n "callees" (vec)) 0 index nil)
            (id-bullets "- Tests that call it directly" (at tests 0))
            (id-bullets "- Tests that reach it through other callers" (at tests 1))
@@ -881,6 +937,26 @@
         (bld/snapshot-sources-py py-bin src aex "" "")
         (bld/snapshot-sources-node node-bin src aex "" ""))))
 
+  ;; Returns an ABI fingerprint's version prefix, or "" when it carries none.
+  (def- fingerprint-version ((fp str) (i i64)) -> str
+    (cond
+      ((fx>= i (len fp)) "")
+      ((fx= (at fp i) 124) (sub fp 0 i))
+      (t (fingerprint-version fp (fx+ i 1)))))
+
+  ;; Names the v3-to-v4 receipt transition as stale, or "" for any other version pair.
+  ;; The fingerprint moved from v3 to v4 when string lists, pairs, and unchanged results
+  ;; joined the contract, and a v3 receipt cannot describe a v4 build however honest it was.
+  (def- stale-fingerprint ((label str) (got str) (want str)) -> str
+    (let ((g (fingerprint-version got 0))
+          (w (fingerprint-version want 0)))
+      (if (not (and (equal g "v3") (equal w "v4")))
+        ""
+        (cat "stale " label " receipt: it carries ABI fingerprint " g
+             " and this build writes " w
+             ", so it predates the current generated ABI. Rebuild the slice, "
+             "then rerun verify and bench before recording proof"))))
+
   ;; Checks a build receipt against the manifest and the kernel bytes on disk right now.
   ;; Returns #(ok binding-map err), where the binding is what verify and bench receipts must echo.
   (def- build-binding ((py-bin str) (node-bin str) (spec-path str) (out-dir str)) -> (vec any)
@@ -902,6 +978,8 @@
            (cond
              ((not (mapp rcpt)) (vec nil nil (cat "build receipt is not a JSON object: " rcpt-path)))
              ((not (at kr 0)) (vec nil nil (at kr 2)))
+             ((fx> (len (stale-fingerprint "build" (j/jget-str rcpt "abi_fingerprint" "") fp)) 0)
+              (vec nil nil (stale-fingerprint "build" (j/jget-str rcpt "abi_fingerprint" "") fp)))
              ((not (equal (j/jget-str rcpt "abi_fingerprint" "") fp))
               (vec nil nil "build receipt does not match the manifest ABI fingerprint; rebuild before recording proof"))
              ((not (equal (j/jget-str rcpt "source_sha256" "") (at kr 1)))
@@ -971,6 +1049,10 @@
             "rerun the command with --json (bench also needs --spec, --out, and --fn)"))
       ((not (fx= (j/jget-int r "format_version" -1) 1))
        (cat label " receipt format version is not 1"))
+      ((fx> (len (stale-fingerprint label (j/jget-str r "abi_fingerprint" "")
+                                    (j/jget-str binding "abi_fingerprint" ""))) 0)
+       (stale-fingerprint label (j/jget-str r "abi_fingerprint" "")
+                          (j/jget-str binding "abi_fingerprint" "")))
       ((not (equal (j/jget-str r "abi_fingerprint" "") (j/jget-str binding "abi_fingerprint" "")))
        (cat label " receipt was made for a different manifest contract than the spec you passed"))
       ((not (equal (j/jget-str r "kernel_sha256" "") (j/jget-str binding "kernel_sha256" "")))
@@ -1157,7 +1239,11 @@
                                        (j/jget-str cur "source_sha256" ""))))
                  (is-migrated (equal (j/jget-str n "state" "") "migrated"))
                  (line-moved (not (fx= (j/jget-int n "line" 0) (j/jget-int cur "line" 0))))
-                 (wave-moved (not (fx= (j/jget-int n "wave" 0) (j/jget-int cur "wave" 0)))))
+                 (wave-moved (or (not (fx= (j/jget-int n "wave" 0) (j/jget-int cur "wave" 0)))
+                                 (not (fx= (j/jget-int n "call_wave" 0)
+                                           (j/jget-int cur "call_wave" 0)))
+                                 (not (equal (j/jget-str n "wave_reason" "unknown")
+                                             (j/jget-str cur "wave_reason" "unknown"))))))
             (compare-nodes nodes (fx+ i 1) current
               (if (and changed is-migrated) (cons id migrated-changed) migrated-changed)
               (if (and changed (not is-migrated)) (cons id pending-changed) pending-changed)
@@ -1167,7 +1253,11 @@
                            (str (j/jget-int cur "line" 0)) ", source unchanged)") moved)
                 moved)
               (if wave-moved
-                (cons (cat id " (wave " (str (j/jget-int n "wave" 0)) " -> "
+                (cons (cat id " (call wave " (str (j/jget-int n "call_wave" 0)) " -> "
+                           (str (j/jget-int cur "call_wave" 0)) ", wave_reason "
+                           (j/jget-str n "wave_reason" "unknown") " -> "
+                           (j/jget-str cur "wave_reason" "unknown")
+                           ", conservative wave " (str (j/jget-int n "wave" 0)) " -> "
                            (str (j/jget-int cur "wave" 0)) ")") rewaved)
                 rewaved)))))))
 
@@ -1222,7 +1312,7 @@
        (count-grade-d nodes (fx+ i 1) (fx+ acc 1)))
       (t (count-grade-d nodes (fx+ i 1) acc))))
 
-  ;; Builds per-wave progress as a JSON vector.
+  ;; Builds per-call-wave progress as a JSON vector.
   (def- wave-progress ((stats (map str any)) (w i64) (hi i64) (acc (vec any))) -> (vec any)
     (if (fx> w hi)
       acc
@@ -1230,12 +1320,13 @@
         (wave-progress stats (fx+ w 1) hi
           (if (not (vecp cur))
             acc
-            (vec-push acc (put (put (put (put (put (make-map)
-              "wave" w)
+            (vec-push acc (put (put (put (put (put (put (make-map)
+              "call_wave" w)
               "code_nodes" (at cur 0))
               "migrated_nodes" (at cur 1))
               "code_lines" (at cur 2))
-              "migrated_lines" (at cur 3))))))))
+              "migrated_lines" (at cur 3))
+              "unresolved_nodes" (at cur 4))))))))
 
   ;; Runs `status`: rescan, compare against the frozen graph, and report seams and progress.
   ;; Drift is a finding in the result map, and the CLI and MCP layers turn it into a failure.
@@ -1264,7 +1355,7 @@
                        (gone-edges (map-difference (map-keys frozen-edges) frozen-edges current-edges nil))
                        (seams (seam-summary nodes 0 index nil nil 0 0))
                        (stats (wave-stats nodes 0 (make-map)))
-                       (hi (max-wave nodes 0 -1))
+                       (hi (max-call-wave nodes 0 -1))
                        (code (count-nodes nodes 0 "code" -1 "" 0))
                        (migrated (count-nodes nodes 0 "code" -1 "migrated" 0))
                        (code-lines (sum-loc nodes 0 "code" "" 0))
@@ -1295,7 +1386,7 @@
                                 (id-bullets "- Nodes the rescan no longer finds" (at cmp 2))
                                 (id-bullets "- Nodes added since the plan" added)
                                 (id-bullets "- Nodes that moved within their file" (at cmp 3))
-                                (id-bullets "- Nodes whose wave changed" (at cmp 4))
+                                (id-bullets "- Nodes whose call wave or wave reason changed" (at cmp 4))
                                 (id-bullets "- New call edges" new-edges)
                                 (id-bullets "- Removed call edges" gone-edges)
                                 "\nRun alien-migrate plan --force to re-freeze the graph. Accepted work whose\n"
@@ -1308,7 +1399,7 @@
                       "migrated_nodes" migrated)
                       "code_lines" code-lines)
                       "migrated_lines" migrated-lines)
-                      "waves" (wave-progress stats 0 hi (vec)))
+                      "call_waves" (wave-progress stats 0 hi (vec)))
                       "host_to_alien_seams" (strs-vec (at seams 0) (vec)))
                       "reverse_seams" (strs-vec (at seams 1) (vec)))
                       "host_only_edges" (at seams 2))

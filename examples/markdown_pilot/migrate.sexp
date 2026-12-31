@@ -112,4 +112,8 @@
     (fn "parse_bool"
       (c-name "parse_bool")
       (params (src str) (fail i64) (preserve i64))
-      (return i64))) )
+      (return i64))
+    (fn "normalize_whitespace"
+      (c-name "normalize_whitespace")
+      (params (lines str-list) (tab i64))
+      (return str-list-out))) )

@@ -37,6 +37,36 @@ migrated library runs slower than the JavaScript it replaced.
   stage, 2,228 upstream spec inputs produced identical HTML, and 136,442
   seeded differential kernel checks found no mismatch.
 
+## What v0.7.0 Integration Changed
+
+The pilot below ran against v0.6.0, and its numbers still describe that tree.
+I re-ran its correctness stages after integration rather than quietly updating
+the claims.
+
+The scanner now returns the whole graph with diagnostics, explicit aliases and
+excludes, and `call_wave` beside `wave_reason`. Simple TypeScript annotations
+prove string and array receivers too, so the whole-repo scan finds the same 332
+functions but 63 Wave-0 leaves instead of 52. Call-free helpers such as `rtrim`
+no longer sit in Wave 1 just because `str.slice` looked unproven, while nodes
+with genuinely unresolved calls stay labeled as unknowns. The ledger planned
+the whole repository (332 nodes, 257 code and 75 test) in 0.654 s and rescanned
+it cleanly in 0.672 s.
+
+One seam did break, and it was worth catching. The runner used to show an
+unguarded native escaper replacing a lone surrogate with U+FFFD. The generated
+bridge now refuses that input with a `RangeError`, so the runner asserts the
+refusal instead. The pilot's JavaScript guard still earns its place, although
+its job changed: it preserves exact upstream behavior now, rather than
+preventing silent corruption. All four staged trees passed the same 452
+unmodified unit tests, 2,228 spec inputs produced identical HTML, and 136,442
+differential kernel checks found no mismatch.
+
+String lists, pairs, and unchanged results landed in the same release, but no
+marked node was re-migrated through them here. `splitEscapedCells` looks like
+the obvious candidate, and the timing evidence below still says a borrowed
+string view would matter more. I didn't measure either claim in this lane, so
+the 0.50x whole-library result stands.
+
 ## Choosing the Repository on Evidence
 
 We scanned both suggested candidates first, once as whole repositories and

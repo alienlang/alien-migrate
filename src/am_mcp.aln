@@ -20,7 +20,7 @@
   (import am_ledger :as led)
 
   ;; Returns MCP server semantic version string.
-  (def- server-version () -> str "0.6.0")
+  (def- server-version () -> str "0.7.0")
 
   ;; Returns concise MCP server instructions guiding agents to convert and optimize.
   (def- server-instructions () -> str
@@ -30,7 +30,9 @@
          "migrate_bench -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render. "
          "For a migration that outlives a session, migrate_plan freezes the graph into a committable ledger, "
          "migrate_next hands out one node, migrate_accept records it only against bound verify and bench receipts, "
-         "and migrate_status reports drift."))
+         "and migrate_status reports drift. "
+         "Static migrate_scan returns a bounded summary, because a whole graph can pass 90 MiB; pass json_out when you need every node, edge, and diagnostic in a file. "
+         "Order work by call_wave and read wave_reason, since the conservative Wave 1 mixes unresolved calls in with true callers."))
 
   ;; Resolves Python executable from tool args, PYTHON3 env, or python3.
   (def- arg-python ((args (map str any))) -> str (!fs-ro !exec)
@@ -94,8 +96,8 @@
   (def- build-core-tools () -> (vec any)
     (vec
       (tool-def "migrate_scan"
-        "Static bottom-up leaf-first call-graph scan (default, zero execution), or optional cProfile/V8 scan when workload is supplied."
-        (put (put (put (put (put (put (put (make-map)
+        "Static bottom-up leaf-first call-graph scan (default, zero execution) returning a bounded summary, with the full graph written to json_out when you ask for it, or optional cProfile/V8 scan when workload is supplied."
+        (put (put (put (put (put (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root directory to scan"))
           "static" (prop "boolean" "Force static leaf-first call-graph analysis (default when workload is omitted)"))
           "workload" (prop "string" "Optional host snippet for profiled scan (omit for static leaf-first scan)"))
@@ -103,6 +105,9 @@
           "pythonpath" (prop "string" "Optional extra PYTHONPATH or NODE_PATH"))
           "python" (prop "string" "Optional Python interpreter path"))
           "node" (prop "string" "Optional Node.js executable path"))
+          "config" (prop "string" "Optional alien-migrate.sexp path for static scan aliases and excludes"))
+          "exclude" (prop "string" "Optional comma-separated static scan exclude patterns"))
+          "json_out" (prop "string" "Optional path for the full compact scanner JSON, including nodes, edges, units, and every diagnostic"))
         (vec "repo") nil t t)
       (tool-def "migrate_advise"
         "Analyze scan/bench JSON receipts to pick strategy, levers, gates, and manifest template."
@@ -228,7 +233,7 @@
   (def- build-ledger-tools () -> (vec any)
     (vec
       (tool-def "migrate_plan"
-        "Freeze the static call graph and waves into a committable ledger; force re-plans and keeps unchanged accepted work."
+        "Freeze the full static call graph and call waves into a committable ledger; force re-plans and keeps unchanged accepted work."
         (put (put (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root"))
           "ledger" (prop "string" "Ledger path (default repo/migration.sexp)"))
@@ -239,7 +244,7 @@
           "node" (prop "string" "Optional Node.js path"))
         (vec "repo") nil t nil)
       (tool-def "migrate_next"
-        "Work packet for the next node in wave order: source span, draft contract, tests, render view."
+        "Work packet for the next node in call-wave order, with its wave_reason: source span, draft contract, tests, render view."
         (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root"))
           "ledger" (prop "string" "Ledger path"))
@@ -262,7 +267,7 @@
           "node" (prop "string" "Optional Node.js path"))
         (vec "repo" "id" "spec" "out" "verify" "bench") nil t nil)
       (tool-def "migrate_status"
-        "Rescan and report drift, seams remaining, and progress by wave and by lines."
+        "Rescan and report drift, seams remaining, and progress by call wave and by lines."
         (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root"))
           "ledger" (prop "string" "Ledger path"))
@@ -418,6 +423,122 @@
                                        rep) nil))
                 (t (tool-reply (cat rep "\n[FAIL] one or more slices fell below min_speedup=" (s/fmt-f64-2 min-sp) "x") t)))))))))
 
+
+  ;; Takes the first n entries of a vector.
+  (def- take-vec ((v (vec any)) (i i64) (n i64) (acc (vec any))) -> (vec any)
+    (if (or (fx>= i (len v)) (fx>= i n)) acc (take-vec v (fx+ i 1) n (vec-push acc (at v i)))))
+
+  ;; Counts diagnostics by kind in one pass, so a summary keeps the shape of 100,000 findings.
+  (def- diagnostic-kinds ((ds (vec any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (fx>= i (len ds))
+      acc
+      (let ((k (j/jget-str (at ds i) "kind" "?")))
+        (diagnostic-kinds ds (fx+ i 1) (put acc k (fx+ (j/jget-int acc k 0) 1))))))
+
+  ;; Accumulates node counts by call wave plus unresolved counts, and totals by wave reason.
+  ;; Returns #(by-call-wave by-reason max-call-wave) from one pass over the full graph.
+  (def- scan-node-stats ((nodes (vec any)) (i i64) (by-wave (map str any))
+                         (by-reason (map str any)) (hi i64)) -> (vec any)
+    (if (fx>= i (len nodes))
+      (vec by-wave by-reason hi)
+      (let* ((n (at nodes i))
+             (w (j/jget-int n "call_wave" 0))
+             (k (str w))
+             (cur (if (has by-wave k) (get by-wave k) (vec 0 0)))
+             (r (j/jget-str n "wave_reason" "unknown"))
+             (unresolved (or (equal r "unresolved-calls") (equal r "callees-and-unresolved-calls"))))
+        (scan-node-stats nodes (fx+ i 1)
+          (put by-wave k (vec (fx+ (at cur 0) 1) (fx+ (at cur 1) (if unresolved 1 0))))
+          (put by-reason r (fx+ (j/jget-int by-reason r 0) 1))
+          (if (fx> w hi) w hi)))))
+
+  ;; Builds call-wave summary rows in ascending order.
+  (def- call-wave-rows ((stats (map str any)) (w i64) (hi i64) (acc (vec any))) -> (vec any)
+    (if (fx> w hi)
+      acc
+      (let ((cur (if (has stats (str w)) (get stats (str w)) nil)))
+        (call-wave-rows stats (fx+ w 1) hi
+          (if (not (vecp cur))
+            acc
+            (vec-push acc (put (put (put (make-map) "call_wave" w) "count" (at cur 0))
+                               "unresolved_nodes" (at cur 1))))))))
+
+  ;; Strips conservative waves to their counts, since each one also lists every function.
+  (def- wave-count-rows ((ws (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len ws))
+      acc
+      (wave-count-rows ws (fx+ i 1)
+        (vec-push acc (put (put (make-map) "wave" (j/jget-int (at ws i) "wave" 0))
+                           "count" (j/jget-int (at ws i) "count" 0))))))
+
+  ;; Strips one display row to scalars, because a hub node's edges alone can run to thousands.
+  (def- candidate-summary ((r (map str any))) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+      "id" (j/jget-str r "id" ""))
+      "name" (j/jget-str r "name" ""))
+      "file" (j/jget-str r "file" ""))
+      "line" (j/jget-int r "line" 0))
+      "loc" (j/jget-int r "loc" 0))
+      "grade" (j/jget-str r "grade" "?"))
+      "wave" (j/jget-int r "wave" 0))
+      "call_wave" (j/jget-int r "call_wave" 0))
+      "wave_reason" (j/jget-str r "wave_reason" "unknown"))
+      "callee_count" (j/jget-int r "callee_count" 0))
+      "caller_count" (j/jget-int r "caller_count" 0))
+      "external_calls" (j/jget-int r "external_calls" 0))
+      "scc_size" (j/jget-int r "scc_size" 1))
+      "unresolved_calls" (j/json-bool (j/jget-bool r "unresolved_calls" nil)))
+      "in_cycle" (j/json-bool (j/jget-bool r "in_cycle" nil)))
+      "advice" (j/jget-str r "advice" "")))
+
+  ;; Summarizes the display rows, which the scanner already caps at 25.
+  (def- candidate-summaries ((rows (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      acc
+      (candidate-summaries rows (fx+ i 1) (vec-push acc (candidate-summary (at rows i))))))
+
+  ;; Builds the bounded static-scan summary MCP returns instead of the whole graph.
+  ;; Webpack's full JSON is 94.5 MiB, past the 64 MiB the JSON encoder accepts and far past
+  ;; anything an agent should ingest, so the graph itself only ever travels as a file.
+  (def- static-scan-summary ((d (map str any)) (json-out str) (raw-bytes i64)) -> (map str any)
+    (let* ((nodes (j/jget-vec d "nodes" (vec)))
+           (diags (j/jget-vec d "diagnostics" (vec)))
+           (stats (scan-node-stats nodes 0 (make-map) (make-map) -1))
+           (shown (if (fx> (len diags) 100) 100 (len diags))))
+      (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+        "mode" (j/jget-str d "mode" ""))
+        "summary" (j/json-bool t))
+        "target" (j/jget-str d "target" ""))
+        "repo" (j/jget-str d "repo" ""))
+        "files_scanned" (j/jget-int d "files_scanned" 0))
+        "skipped_files" (j/jget-int d "skipped_files" 0))
+        "total_functions" (j/jget-int d "total_functions" 0))
+        "leaf_count" (j/jget-int d "leaf_count" 0))
+        "wave_count" (j/jget-int d "wave_count" 0))
+        "call_wave_count" (fx+ (at stats 2) 1))
+        "cycle_count" (j/jget-int d "cycle_count" 0))
+        "internal_edges" (j/jget-int d "internal_edges" 0))
+        "unresolved_call_nodes" (j/jget-int d "unresolved_call_nodes" 0))
+        "resolver_coverage" (j/jget-map d "resolver_coverage" (make-map)))
+        "call_coverage" (j/jget-map d "call_coverage" (make-map)))
+        "node_count" (len nodes))
+        "actionable_unit_count" (len (j/jget-vec d "actionable_units" (vec))))
+        "diagnostic_count" (len diags))
+        "diagnostic_kinds" (diagnostic-kinds diags 0 (make-map)))
+        "call_waves" (call-wave-rows (at stats 0) 0 (at stats 2) (vec)))
+        "waves" (wave-count-rows (j/jget-vec d "waves" (vec)) 0 (vec)))
+        "wave_reasons" (at stats 1))
+        "candidates" (candidate-summaries (j/jget-vec d "candidates" (vec)) 0 (vec)))
+        "diagnostics" (take-vec diags 0 shown (vec)))
+        "diagnostics_shown" shown)
+        "full_graph" (if (fx> (len json-out) 0)
+          (put (put (put (make-map) "path" json-out) "bytes" raw-bytes)
+               "format" "compact scanner JSON with every node, edge, actionable unit, and diagnostic")
+          (j/json-null)))
+        "note" (if (fx> (len json-out) 0)
+          "This is a summary. The complete graph is in full_graph.path; read it from disk, or hand that path to migrate_advise as scan_path or migrate_init as scan."
+          "This is a summary, and no full graph was written. Pass json_out to write every node, edge, actionable unit, and diagnostic to a file."))))
+
   ;; Executes migrate_scan, migrate_advise, migrate_build, and migrate_verify.
   (def- exec-tool-group-a ((name str) (args (map str any))) -> (map str any) (!io !fs-ro !fs !exec !try)
     (cond
@@ -426,18 +547,36 @@
               (repo (j/jget-str args "repo" ""))
               (wl (j/jget-str args "workload" ""))
               (st-p (j/jget-bool args "static" nil))
+              (cfg (j/jget-str args "config" ""))
+              (excl (j/jget-str args "exclude" ""))
+              (json-out (j/jget-str args "json_out" ""))
               (pp (j/jget-str args "pythonpath" "")))
          (cond
            ((fx= (len repo) 0) (tool-reply "repo is required" t))
            ((and st-p (fx> (len wl) 0)) (tool-reply "static cannot be combined with workload" t))
+           ((and (or (fx> (len cfg) 0) (fx> (len excl) 0)) (fx> (len wl) 0))
+            (tool-reply "config and exclude apply to static scan and cannot be combined with workload" t))
            (t
             (let* ((hbin (if (node-target-p tgt) (arg-node args) (arg-python args)))
-                   (r (if (or st-p (fx= (len wl) 0))
-                        (scn/run-static-scan tgt hbin repo)
+                   (static-p (or st-p (fx= (len wl) 0)))
+                   (r (if static-p
+                        (scn/run-static-scan-config tgt hbin repo cfg excl)
                         (scn/run-scan tgt hbin repo wl pp))))
-              (if (at r 0)
-                (tool-reply (j/encode-pretty (at r 2)) nil)
-                (tool-reply (at r 1) t)))))))
+              (if (not (at r 0))
+                (tool-reply (at r 1) t)
+                (let ((wok (if (fx> (len json-out) 0)
+                             (sh/write-atomic json-out (at r 3) nil)
+                             t)))
+                  (cond
+                    ((not wok) (tool-reply (cat "failed to write scan JSON: " json-out) t))
+                    (static-p
+                     (tool-reply (j/encode-pretty (static-scan-summary (at r 2) json-out (len (at r 3)))) nil))
+                    ((fx> (len json-out) 0)
+                     (tool-reply (j/encode-pretty
+                                   (put (at r 2) "full_graph"
+                                        (put (put (make-map) "path" json-out) "bytes" (len (at r 3)))))
+                                 nil))
+                    (t (tool-reply (j/encode-pretty (at r 2)) nil))))))))))
       ((equal name "migrate_advise")
        (let ((sr (load-opt-json-map (j/jget-str args "scan_json" "") (j/jget-str args "scan_path" "") "scan"))
              (br (load-opt-json-map (j/jget-str args "bench_json" "") (j/jget-str args "bench_path" "") "bench")))

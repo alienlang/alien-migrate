@@ -223,7 +223,7 @@
     (req-line 29 "tools/call" (call-params "migrate_mutate"
                                 (put (put (put (put (make-map) "target" "examples/vec_f32_simd_pilot/vec_f32.als") "test_cmd" "true") "min_score" 10000) "pit_bin" pit-stub)))
     (req-line 30 "tools/call" (call-params "migrate_doctor" (make-map)))
-    (req-line 31 "tools/call" (call-params "migrate_scan" (put (make-map) "repo" rdir)))
+    (req-line 31 "tools/call" (call-params "migrate_scan" (put (put (make-map) "repo" rdir) "json_out" (sh/path-join tmp "mcp-scan.json"))))
     (req-line 32 "tools/call" (call-params "migrate_scan" (put (put (put (make-map) "repo" rdir) "static" (j/json-bool t)) "workload" "1+1")))
     (req-line 33 "tools/call" (call-params "migrate_pack"
                                 (put (put (put (put (make-map)
@@ -236,7 +236,9 @@
     (req-line 35 "tools/call" (call-params "migrate_plan" (put (make-map) "repo" rdir)))
     (req-line 36 "tools/call" (call-params "migrate_next" (put (make-map) "repo" rdir)))
     (req-line 37 "tools/call" (call-params "migrate_status" (put (make-map) "repo" rdir)))
-    (req-line 38 "tools/call" (call-params "migrate_accept" (put (make-map) "repo" rdir)))))
+    (req-line 38 "tools/call" (call-params "migrate_accept" (put (make-map) "repo" rdir)))
+    (req-line 39 "tools/call" (call-params "migrate_scan" (put (put (make-map) "repo" rdir) "exclude" "work.py")))
+    (req-line 40 "tools/call" (call-params "migrate_scan" (put (put (put (make-map) "repo" rdir) "workload" "1+1") "exclude" "work.py")))))
 
 ;; Verifies core MCP initialize, ping, tools/list, prompts, and primary tool call responses (ids 1..20).
 (def- verify-mcp-core ((pr (vec any)) (rs (vec any)) (has-pit bool) (sout str) (iout str) (pj str)) -> bool (!io !fs-ro)
@@ -265,7 +267,7 @@
                    (and (tool-err-p r16) (s/contains (j/encode r16) "alien-pit binary not found")))))
     (and
       (chk (fx= (at pr 0) 0) "mcp server: exits 0 cleanly on EOF")
-      (chk (fx= (len rs) 41) (cat "mcp framing: 41 responses (notification emitted none), got " (str (len rs))))
+      (chk (fx= (len rs) 43) (cat "mcp framing: 43 responses (notification emitted none), got " (str (len rs))))
       (chk (and (mapp r1) (equal (j/jget-str (j/jget-map (j/jget-map r1 "result" (make-map)) "serverInfo" (make-map)) "name" "") "alien-migrate"))
            "mcp initialize: returns serverInfo alien-migrate")
       (chk (and (mapp r2) (has r2 "result")) "mcp ping: returns empty result")
@@ -297,7 +299,7 @@
                     "mcp tool: migrate_mutate (fail-closed install hint when alien-pit absent)")))))
 
 ;; Verifies negative controls and v0.5.0/v0.6.0 MCP responses (ids 17, 18, 21..34).
-(def- verify-mcp-extra ((pr (vec any)) (rs (vec any)) (bad-ren-p str) (iout-scan str) (par-mark str) (iout-wt str)) -> bool (!io !fs-ro !try)
+(def- verify-mcp-extra ((pr (vec any)) (rs (vec any)) (bad-ren-p str) (iout-scan str) (par-mark str) (iout-wt str) (scan-p str)) -> bool (!io !fs-ro !try)
   (let* ((r17 (find-by-id rs 17 0 (len rs)))
          (r18 (find-by-id rs 18 0 (len rs)))
          (r21 (find-by-id rs 21 0 (len rs)))
@@ -317,7 +319,9 @@
          (r35 (find-by-id rs 35 0 (len rs)))
          (r36 (find-by-id rs 36 0 (len rs)))
          (r37 (find-by-id rs 37 0 (len rs)))
-         (r38 (find-by-id rs 38 0 (len rs))))
+         (r38 (find-by-id rs 38 0 (len rs)))
+         (r39 (find-by-id rs 39 0 (len rs)))
+         (r40 (find-by-id rs 40 0 (len rs))))
     (and
       (chk (s/contains (at pr 1) "-32700") "mcp negative: invalid JSON returns -32700")
       (chk (and (mapp r17) (fx= (j/jget-int (j/jget-map r17 "error" (make-map)) "code" 0) -32601))
@@ -343,8 +347,22 @@
            "mcp v0.5.0: migrate_mutate passes live pit_bin stub gate")
       (chk (and (tool-ok-contains-p r30 "\"overall_ok\": true") (tool-ok-contains-p r30 "summary_report"))
            "mcp v0.6.0: migrate_doctor returns overall_ok and summary_report")
-      (chk (and (tool-ok-contains-p r31 "\"mode\": \"static-leaf-first\"") (tool-ok-contains-p r31 "leaf"))
-           "mcp v0.6.0: migrate_scan defaults to static leaf-first call-graph scan when workload omitted")
+      (chk (and (tool-ok-contains-p r31 "\"mode\": \"static-leaf-first\"")
+                (tool-ok-contains-p r31 "\"summary\": true")
+                (tool-ok-contains-p r31 "\"node_count\"")
+                (tool-ok-contains-p r31 "\"call_waves\"")
+                (tool-ok-contains-p r31 "\"wave_reason\"")
+                (tool-ok-contains-p r31 "\"full_graph\"")
+                (not (tool-ok-contains-p r31 "\"nodes\":"))
+                (not (tool-ok-contains-p r31 "\"actionable_units\":"))
+                (s/contains (sh/read-file-or scan-p "") "\"nodes\"")
+                (s/contains (sh/read-file-or scan-p "") "\"actionable_units\""))
+           "mcp v0.7.0: static migrate_scan returns a bounded summary and writes the full graph to json_out")
+      (chk (and (tool-ok-contains-p r39 "\"summary\": true") (tool-ok-contains-p r39 "\"full_graph\": null")
+                (not (tool-ok-contains-p r39 "parse_items")))
+           "mcp v0.7.0: migrate_scan honors exclude and writes no graph without json_out")
+      (chk (tool-err-p r40)
+           "mcp v0.7.0: migrate_scan rejects exclude combined with a workload")
       (chk (tool-err-p r32)
            "mcp v0.6.0: migrate_scan rejects conflicting static=true and workload")
       (chk (tool-ok-contains-p r33 "\"format\": \"alien-python-wheelhouse\"")
@@ -394,7 +412,7 @@
          (pr (sh/exec-env env (list bin "mcp") req))
          (rs (decode-lines (s/split-lines (at pr 1)) (vec)))
          (ok (and (verify-mcp-core pr rs has-pit sout iout pj)
-                  (verify-mcp-extra pr rs bad-ren-p iout-scan par-mark iout-wt)))
+                  (verify-mcp-extra pr rs bad-ren-p iout-scan par-mark iout-wt (sh/path-join tmp "mcp-scan.json"))))
          (_rm (sh/rm-rf tmp)))
     (if ok
       (progn (write-stdout "\n[OK] ALL alien-migrate MCP tests passed.\n") 0)

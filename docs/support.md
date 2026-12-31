@@ -64,7 +64,10 @@ keeps a cap, and it says so in its shape rather than hiding the rest.
   and the text report shows the first 100 diagnostics beside their total.
   Scan JSON past 1 MiB is the scanner's own compact output rather than a
   pretty-printed copy, since a large repo's whole graph outgrows what pretty
-  printing can hold in one string.
+  printing can hold in one string. MCP goes one step further and never puts
+  the graph in a reply at all: static `migrate_scan` returns a bounded summary
+  and writes the compact graph only to a `json_out` file you asked for, as
+  [docs/mcp-and-skill.md](mcp-and-skill.md) describes.
 - Each row also carries `params`, a list of name, annotation, and kind, plus
   `return_annotation`. Python annotation text comes from the AST exactly as
   written, including `vararg`, `kwonly`, and `kwarg` kinds. JS and TS rows

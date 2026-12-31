@@ -11,16 +11,13 @@ next to the code it describes.
 Read this part first, because several limits decide whether the ledger fits
 your repo today.
 
-- **Repos where the static scan finds more than 25 functions.** The v0.6.0
-  scanner caps the graph rows it returns at 25 (`candidates`), plus 25
-  actionable units and 12 names per wave, which was plenty for advice and
-  isn't enough for a ledger. Rather than freezing a partial graph and
-  losing the rest quietly, `plan` and `status` refuse by name ("found 26
-  functions but returned only 25"). The ledger reads a full `nodes` array
-  when the scanner emits one and falls back to `candidates` until then, and
-  that choice lives in one function (`scan-rows` in `src/am_ledger.aln`), so
-  lifting the cap on the scanner side is the whole fix. `plan` also refuses
-  a scan that skipped a file it couldn't parse.
+- **A graph the scanner didn't finish.** Size alone is no longer a limit,
+  because the ledger reads the scanner's full `nodes` array rather than its
+  25-row `candidates` display view. `plan` and `status` still refuse a report
+  whose `total_functions` is larger than its graph, and they call that what it
+  is, a truncated static scan. They also refuse a scan that skipped a file it
+  couldn't parse. Freezing either one would lose work quietly, which is worse
+  than stopping.
 - **Renames, moves across files, merges, and splits.** Node identity is the
   scanner's `file:qualified-name`, which is stable while a function keeps
   its name and file, and only then. Rename it or move it to another file
@@ -75,11 +72,26 @@ need a shell to keep going.
 ### plan
 
 `plan` runs the static, zero-execution leaf-first scan and freezes the
-whole graph: stable node ids, waves in migration order, callees, callers,
+whole graph: stable node ids, call waves and wave reasons, callees, callers,
 recursion cycles, grades, flags, spans, and a SHA-256 of each recorded
 source span. The file is plain S-expression text with a `(format 1)`
 version, no timestamps, and no absolute paths, so a re-plan that changed
 nothing produces no diff.
+
+Work is ordered by `call_wave`, the confirmed call depth, and each node keeps
+its conservative `wave` and `wave_reason` beside it. That distinction matters
+because Wave 1 isn't the first ring of callers. It also holds every function
+whose callees the scanner couldn't confirm, which put `Markdown.convert` there
+in the Python-Markdown pilot. Inside one call wave, confirmed nodes come before
+unconfirmed ones. A node with `wave_reason unresolved-calls` therefore sits at
+call wave 0 as an unknown to verify, and its packet says so rather than calling
+it a leaf.
+
+Scoping belongs in `alien-migrate.sexp` at the repo root, where `plan` keeps
+aliases and excludes next to the code. `status` reads the same file, so it
+rescans the graph you planned. The `--config` and `--exclude` flags stay on
+one-run `scan` for exactly that reason; a ledger flag that status couldn't
+reproduce would manufacture drift.
 
 Tests are in the graph but not in the queue. `plan` classifies a node as a
 test from conventional names (`tests/`, `__tests__/`, `test_*.py`,
@@ -94,15 +106,16 @@ the code. The report names what was kept, reset, added, and removed.
 
 ### next
 
-`next` prints the work packet for the following pending code node in wave
+`next` prints the work packet for the following pending code node in call-wave
 order, which is everything you need to start without re-reading the repo.
 
 - The recorded source span, checked against its hash first. If the source
   drifted, `next` refuses instead of handing you a packet for what might
   be the wrong code.
-- Callees with their migration state, plus warnings for grade D
-  boundaries, recursion cycles that should move together, and unresolved
-  calls.
+- Its call wave, `wave_reason`, and conservative wave, with a plain warning
+  when unresolved calls mean the depth isn't complete.
+- Callees with their call waves, reasons, and migration state, plus warnings
+  for grade D boundaries and recursion cycles that should move together.
 - Tests that call the node directly, and tests that only reach it through
   other callers, both from the frozen graph.
 - A draft `migrate.sexp`, described below, and the exact build, verify,
@@ -119,13 +132,19 @@ Contract drafting reads annotations statically. Python goes through
 blanks comments and literals before it looks for the parameter list.
 
 Only unambiguous annotations become boundary types. Python `int`, `float`,
-`bool`, `bytes`, and `str` map cleanly, as do TS `string`, `boolean`,
-`bigint`, `Uint8Array`, `Buffer`, and the typed arrays that match a slice
-type. Everything else becomes `TODO-type` with a plain note, because the
+`bool`, `bytes`, `str`, and `list[str]` map cleanly, as do TS `string`,
+`string[]`, `boolean`, `bigint`, `Uint8Array`, `Buffer`, and the typed arrays
+that match a slice type. A two-component tuple return fits the pair ABI when
+both components do, so `tuple[str, str]` drafts
+`(return (pair str-out str-out))` and `[string, bigint]` drafts
+`(return (pair str-out i64))`. Everything else becomes `TODO-type` with a plain note, because the
 drafter would rather stop you than guess:
 
 - A missing annotation, `Any` or `any`, unions, and `Optional[...]`, which
   don't pick one boundary type.
+- Lists of anything but strings, tuple parameters, and tuple returns that
+  don't fit exactly two pair components. The note names the limit instead of
+  inventing an encoding.
 - TS `number`, which doesn't say integer or float, let alone the width.
 - `bytearray` and `memoryview`, which don't say whether the buffer is read
   or mutated, or which format a view holds.
@@ -162,6 +181,13 @@ or nothing is recorded.
 - The node's own source has to match the plan too. Proof gathered against
   code that has since changed proves nothing about the recorded slice.
 
+A v3 receipt gets named as stale, whichever half
+carries it. The fingerprint moved from v3 to v4 when string lists, pairs, and
+unchanged results joined the contract, so `accept` says, for example, "stale
+verify receipt: it carries ABI fingerprint v3 and this build writes v4", and
+then tells you to rebuild and rerun verify and bench. It doesn't report a v3
+receipt as a mysterious contract mismatch.
+
 What lands in the ledger is the export, a portable spec path, the
 fingerprint and kernel hash, the verify totals, the bench medians, and a
 hash of each receipt file, so the record still points at the exact proof
@@ -178,7 +204,8 @@ gets one acceptance per member, each with its own bench receipt.
 `status` rescans and compares, and it exits 1 when something drifted, so
 CI can hold the line without parsing text.
 
-- Progress by wave and by lines, for code nodes. Lines are the sum of
+- Progress by call wave and by lines, for code nodes, and each call wave says
+  how many of its nodes have unresolved calls. Lines are the sum of
   recorded node spans, not the size of the repo, and node spans come from
   the scanner (a JS span can end before the closing brace, for instance).
 - Seams remaining: host-to-Alien seams where pending code calls migrated
@@ -186,7 +213,7 @@ CI can hold the line without parsing text.
   reverse seams where migrated code still calls pending code.
 - Drift by kind: source changed under migrated slices, source changed
   under pending nodes, nodes added or no longer found, nodes that moved
-  within their file, nodes whose wave changed, and new or removed call
+  within their file, nodes whose call wave or wave reason changed, and new or removed call
   edges.
 
 A line-ending rewrite isn't drift, because spans normalize to LF before
@@ -218,17 +245,40 @@ convention and the ledger stays about your code.
 
 ## Scanner Coupling
 
-The ledger consumes the static scan as it exists in v0.6.0 and doesn't
-reimplement any of it. Three things follow from that.
+The ledger consumes the static scan in [the support contract](support.md) and
+doesn't reimplement any of it. Three things follow from that.
 
-- Row fields are the contract: `id`, `name`, `file`, `line`, `loc`,
-  `wave`, `grade`, `callees`, `callers`, `scc_members`, the boolean flags,
-  plus `total_functions` and `skipped_files` at the top. Diagnostics the
-  scanner adds later are ignored rather than rejected.
-- The scanner doesn't return annotation text (Python gives a typed
-  parameter count, JS and TS give zero), so contract drafting reads the
-  signature itself. If the scanner starts returning signatures, the
-  readers in `src/am_ledger_contract.aln` are the part to retire.
+- The full `nodes` array is the graph, and `candidates` is only the display
+  view. Row fields are the contract: `id`, `name`, `file`, `line`, `loc`,
+  `wave`, `call_wave`, `wave_reason`, `grade`, `callees`, `callers`,
+  `scc_members`, the boolean flags, plus `total_functions` and
+  `skipped_files` at the top. A report without a valid call wave and reason is
+  refused, because ordering it would mean guessing. Diagnostics the scanner
+  adds later are ignored rather than rejected.
+- Contract drafting still reads the signature itself. Scan rows now carry
+  Python annotation text, but JS and TS rows leave it empty on purpose, since
+  the lexer shouldn't invent type spellings. One reader per language in
+  `src/am_ledger_contract.aln` keeps the drafting rules in one place.
 - Waves, grades, and spans are whatever the scanner decided. The ledger
   freezes them and reports when a rescan disagrees, but it doesn't second
-  guess the ordering.
+  guess the ordering. A ledger written before call waves existed still opens:
+  its conservative wave stands in for the call wave, the reason reads
+  `unknown`, and the packet asks you to re-plan.
+
+## Real Repos, Measured
+
+These runs used the pinned pilot checkouts, whole repositories included, on
+Linux x86-64. They aren't synthetic size claims.
+
+- **Python-Markdown:** `plan` froze 1,476 nodes (417 code and 1,059 test)
+  across 9 call waves in 0.443 s. `next` took 0.079 s, and a clean `status`
+  rescan took 0.451 s. Call wave 0 holds 182 code nodes, and 115 of them have
+  unresolved calls, so the queue keeps confirmed leaves in front and labels
+  the rest as unknowns.
+- **marked:** `plan` froze 332 nodes (257 code and 75 test) across 7 call
+  waves in 0.654 s. `next` took 0.447 s, and a clean `status` rescan took
+  0.672 s. Call wave 0 holds 141 code nodes, with 89 unresolved.
+
+The ledger hasn't been exercised on a webpack-sized repo. Static scan has, and
+it produces a 94.5 MiB graph for webpack, but freezing and diffing 34,472 nodes
+as plain text would be a different claim. This release doesn't make it.

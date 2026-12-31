@@ -15,10 +15,14 @@ before making changes:
 ## Repository-Specific Boundaries
 
 - **Scope:** `alien-migrate` is a multi-target piecemeal
-  codebase-to-Alien migration tool. Python (`--target python`) is the first
-  implemented host target; future host targets plug into the same
-  `scan` / `build` / `render` / `verify` / `bench` / `scorecard` CLI and
-  `(migrate-slice (target <lang>) ...)` manifest format.
+  codebase-to-Alien migration tool for Python, Node.js, and WebAssembly. The
+  static scanner returns the whole call graph under `docs/support.md`, the
+  ledger in `docs/migration-ledger.md` carries long migrations across
+  sessions, and `docs/abi.md` defines the generated kernel boundary. Native
+  Windows doesn't ship yet; `docs/windows.md` says why.
+- **Review cap:** Five review rounds maximum for a release, with no R6+.
+  Document unsupported constructs upfront rather than hardening for contrived
+  inputs outside the supported scope.
 - **Pure-Alien & Zero-C Repo:** Follow the mandatory
   [Zero-C Rule](https://github.com/alienlang/alien/blob/main/AGENTS.md#zero-c-rule).
   Keep all tracked source code, bridge emitters, custom host materializers,
