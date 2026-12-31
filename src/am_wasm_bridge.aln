@@ -76,6 +76,8 @@
          (cons (cat "    const " pn " = __am_pushI64(" an ", \"" nm "\");\n") acc))
         ((equal ty "str")
          (cons (cat "    const " pn " = __am_pushStr(" an ", \"" nm "\");\n") acc))
+        ((equal ty "str-list")
+         (cons (cat "    const " pn " = __am_pushStrList(" an ", \"" nm "\");\n") acc))
         (t acc))))
 
   (def- emit-params-marshal ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
@@ -88,9 +90,13 @@
       (s/join-nonempty (reverse acc) ", ")
       (let ((ty (sp/paramspec-ty (car ps)))
             (pn (cat "__p" (str idx))))
-        (if (or (slice-ty-p ty) (equal ty "str"))
-          (wasm-call-args (cdr ps) (fx+ idx 1) (cons (cat pn ".ptr, BigInt(" pn ".len)") acc))
-          (wasm-call-args (cdr ps) (fx+ idx 1) (cons pn acc))))))
+        (cond
+          ((equal ty "str-list")
+           (wasm-call-args (cdr ps) (fx+ idx 1)
+             (cons (cat pn ".ptr, BigInt(" pn ".len), " pn ".off, BigInt(" pn ".noff)") acc)))
+          ((or (slice-ty-p ty) (equal ty "str"))
+           (wasm-call-args (cdr ps) (fx+ idx 1) (cons (cat pn ".ptr, BigInt(" pn ".len)") acc)))
+          (t (wasm-call-args (cdr ps) (fx+ idx 1) (cons pn acc)))))))
 
   ;; Emits copy-back statements for any mutable slice parameter.
   (def- emit-mut-writebacks ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
@@ -123,8 +129,15 @@
       ((equal ty "bool") "    return __am_res !== 0n;\n")
       ((equal ty "u64") "    return BigInt.asUintN(64, __am_res);\n")
       ((equal ty "bytes-out") "    return __am_out;\n")
-      ((equal ty "str-out") "    return __am_str;\n")
+      ((or (equal ty "str-out") (equal ty "str-list-out") (equal ty "pair")) "    return __am_str;\n")
       (t "    return __am_fromI64(__am_res);\n")))
+
+  ;; Index of parameter nm in ps, counting from idx, or -1 when ps has no such parameter.
+  (def- param-index-of ((ps (list sp/ParamSpec)) (nm str) (idx i64)) -> i64
+    (cond
+      ((null ps) -1)
+      ((equal (sp/paramspec-name (car ps)) nm) idx)
+      (t (param-index-of (cdr ps) nm (fx+ idx 1)))))
 
   ;; Emits one bound function inside __am_bind(instance) under internal __am_fn_<name> to prevent global shadowing.
   ;; Checks err-i64/bytes-out/str-out failure BEFORE mut-slice writeback and rejects overlapping or SharedArrayBuffer mutable views.
@@ -133,7 +146,16 @@
            (cnm (sp/fnspec-c-name f))
            (ps (sp/fnspec-params f))
            (ret (sp/fnspec-ret f))
-           (is-out (or (equal ret "bytes-out") (equal ret "str-out")))
+           (is-out (sp/ret-out-buf-p ret))
+           (unch-idx (if (fx> (len (sp/fnspec-unchanged-from f)) 0)
+                       (param-index-of ps (sp/fnspec-unchanged-from f) 0)
+                       -1))
+           (unch-line (if (fx>= unch-idx 0)
+                        (cat "    if (__am_res === -1n) return __a" (str unch-idx) ";\n")
+                        ""))
+           (unch-line2 (if (fx>= unch-idx 0)
+                         (cat "      if (__am_res === -1n) return __a" (str unch-idx) ";\n")
+                         ""))
            (np (len ps))
            (sc (count-slices ps 0 nil))
            (ov-line (if (at sc 1)
@@ -152,6 +174,7 @@
                     (cons (cat "    const __am_o0 = __am_alloc(4096, 16);\n"
                                "    new Uint8Array(__am_mem.buffer, __am_o0, 4096).fill(0);\n"
                                "    let __am_res = __am_exp." cnm "(" c1 ");\n"
+                               unch-line
                                "    if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n"
                                "    let __am_op = __am_o0;\n"
                                "    if (__am_res > 4096n) {\n"
@@ -160,6 +183,7 @@
                                "      const __am_o1 = __am_alloc(__am_need, 16);\n"
                                "      new Uint8Array(__am_mem.buffer, __am_o1, __am_need).fill(0);\n"
                                "      __am_res = __am_exp." cnm "(" c2 ");\n"
+                               unch-line2
                                "      if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n"
                                "      if (__am_res > BigInt(__am_need)) throw new Error(\"kernel returned inconsistent output length on retry\");\n"
                                "      __am_op = __am_o1;\n"
@@ -167,7 +191,13 @@
                                "    const __am_on = Number(__am_res);\n"
                                "    const __am_out = new Uint8Array(__am_on);\n"
                                "    __am_out.set(new Uint8Array(__am_mem.buffer, __am_op, __am_on));\n"
-                               (if (equal ret "str-out") "    const __am_str = __am_dec.decode(__am_out);\n" ""))
+                               (cond
+                                 ((equal ret "str-out") "    const __am_str = __am_dec.decode(__am_out);\n")
+                                 ((equal ret "str-list-out") "    const __am_str = __am_decodeStrList(__am_out);\n")
+                                 ((equal ret "pair")
+                                  (cat "    const __am_str = __am_decodePair(__am_out, \"" (sp/fnspec-ret-a f)
+                                       "\", \"" (sp/fnspec-ret-b f) "\");\n"))
+                                 (t "")))
                           a2b))
                   (let ((a3 (cons (cat "    const __am_res = __am_exp." cnm "(" cargs ");\n") a2b)))
                     (if (equal ret "err-i64")
@@ -278,7 +308,51 @@
       "      }\n"
       "    }\n"
       "  }\n"
-      "}\n"))
+      "}\n"
+      "function __am_checkStr(v, name, ty) {\n"
+      "  if (typeof v !== \"string\") throw new TypeError(name + \" must be \" + (ty || \"string\"));\n"
+      "  const ok = v.isWellFormed ? v.isWellFormed() : !/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/.test(v);\n"
+      "  if (!ok) throw new RangeError(\"lone UTF-16 surrogate in string argument: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\");\n"
+      "}\n"
+      "function __am_layoutErr() { return new Error(\"kernel returned a malformed str-list-out/pair buffer\"); }\n"
+      "function __am_smallWord(dv, off) {\n"
+      "  const w = dv.getBigInt64(off, true);\n"
+      "  if (w < 0n || w > 268435456n) throw __am_layoutErr();\n"
+      "  return Number(w);\n"
+      "}\n"
+      "function __am_decodeStrList(bytes) {\n"
+      "  if (bytes.byteLength < 16) throw __am_layoutErr();\n"
+      "  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n"
+      "  const cnt = __am_smallWord(dv, 0);\n"
+      "  if (cnt > 16777216) throw __am_layoutErr();\n"
+      "  const hdr = 16 + cnt * 8;\n"
+      "  if (hdr > bytes.byteLength || __am_smallWord(dv, 8) !== 0) throw __am_layoutErr();\n"
+      "  const tape = bytes.byteLength - hdr, out = new Array(cnt);\n"
+      "  let prev = 0;\n"
+      "  for (let i = 0; i < cnt; i++) {\n"
+      "    const a = __am_smallWord(dv, 8 + i * 8), b = __am_smallWord(dv, 16 + i * 8);\n"
+      "    if (a !== prev || b < a || b > tape) throw __am_layoutErr();\n"
+      "    out[i] = __am_dec.decode(bytes.subarray(hdr + a, hdr + b));\n"
+      "    prev = b;\n"
+      "  }\n"
+      "  if (prev !== tape) throw __am_layoutErr();\n"
+      "  return out;\n"
+      "}\n"
+      "function __am_pairComp(bytes, dv, kind, word, off, slen) {\n"
+      "  if (kind === \"str-out\") return __am_dec.decode(bytes.subarray(off, off + slen));\n"
+      "  if (kind === \"bool\") return word !== 0n;\n"
+      "  return __am_fromI64(word);\n"
+      "}\n"
+      "function __am_decodePair(bytes, ka, kb) {\n"
+      "  if (bytes.byteLength < 16) throw __am_layoutErr();\n"
+      "  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n"
+      "  const wa = dv.getBigInt64(0, true), wb = dv.getBigInt64(8, true);\n"
+      "  const la = ka === \"str-out\" ? __am_smallWord(dv, 0) : 0;\n"
+      "  const lb = kb === \"str-out\" ? __am_smallWord(dv, 8) : 0;\n"
+      "  if (la + lb !== bytes.byteLength - 16) throw __am_layoutErr();\n"
+      "  return [__am_pairComp(bytes, dv, ka, wa, 16, la), __am_pairComp(bytes, dv, kb, wb, 16 + la, lb)];\n"
+      "}\n"
+      ""))
 
   ;; Shared linear-memory arena and export binder for Wasm wrappers.
   (def- wasm-runtime-core ((spec sp/SliceSpec)) -> str
@@ -331,11 +405,34 @@
         "    return { ptr, len: v.length };\n"
         "  }\n"
         "  function __am_pushStr(v, name) {\n"
-        "    if (typeof v !== \"string\") throw new TypeError(name + \" must be string\");\n"
+        "    __am_checkStr(v, name);\n"
         "    const bs = __am_enc.encode(v);\n"
         "    const ptr = __am_alloc(bs.byteLength, 16);\n"
         "    new Uint8Array(__am_mem.buffer, ptr, bs.byteLength).set(bs);\n"
         "    return { ptr, len: bs.byteLength };\n"
+        "  }\n"
+        "  function __am_pushStrList(v, name) {\n"
+        "    if (!Array.isArray(v)) throw new TypeError(name + \" must be string[]\");\n"
+        "    if (v.length > 16777216) throw new RangeError(\"str-list argument exceeds ABI cap (16777216 strings or 256 MiB of UTF-8)\");\n"
+        "    const parts = new Array(v.length);\n"
+        "    let total = 0;\n"
+        "    for (let i = 0; i < v.length; i++) {\n"
+        "      __am_checkStr(v[i], name, \"string[]\");\n"
+        "      parts[i] = __am_enc.encode(v[i]);\n"
+        "      total += parts[i].byteLength;\n"
+        "      if (total > 268435456) throw new RangeError(\"str-list argument exceeds ABI cap (16777216 strings or 256 MiB of UTF-8)\");\n"
+        "    }\n"
+        "    const ptr = __am_alloc(Math.max(total, 1), 16);\n"
+        "    const off = __am_alloc((v.length + 1) * 8, 8);\n"
+        "    const dv = new DataView(__am_mem.buffer, off, (v.length + 1) * 8);\n"
+        "    let at = 0;\n"
+        "    for (let i = 0; i < v.length; i++) {\n"
+        "      dv.setBigInt64(i * 8, BigInt(at), true);\n"
+        "      new Uint8Array(__am_mem.buffer, ptr + at, parts[i].byteLength).set(parts[i]);\n"
+        "      at += parts[i].byteLength;\n"
+        "    }\n"
+        "    dv.setBigInt64(v.length * 8, BigInt(at), true);\n"
+        "    return { ptr, len: total, off, noff: v.length + 1 };\n"
         "  }\n"
         fn-body
         "  return { ALIEN_SLICE: \"" nm "\", BACKEND: \"alien-wasm\", memory: __am_mem, _instance: instance, " fn-props " };\n"
@@ -444,13 +541,19 @@
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "bool") "boolean")
       ((equal ty "str") "string")
+      ((equal ty "str-list") "string[]")
       ((or (equal ty "bytes") (equal ty "mut-bytes")) "Uint8Array | Int8Array")
       ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) "Float32Array")
       ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "Float64Array")
       ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "BigInt64Array")
       (t "unknown")))
 
-  (def- ts-ret-type ((ty str)) -> str
+  ;; Maps one pair component to its TypeScript type.
+  (def- ts-pair-type ((ty str)) -> str
+    (cond ((equal ty "str-out") "string") ((equal ty "bool") "boolean") (t "number | bigint")))
+
+  (def- ts-ret-type ((f sp/FnSpec)) -> str
+    (let ((ty (sp/fnspec-ret f)))
     (cond
       ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "number | bigint")
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
@@ -458,8 +561,11 @@
       ((equal ty "bool") "boolean")
       ((equal ty "bytes-out") "Uint8Array")
       ((equal ty "str-out") "string")
+      ((equal ty "str-list-out") "string[]")
+      ((equal ty "pair")
+       (cat "[" (ts-pair-type (sp/fnspec-ret-a f)) ", " (ts-pair-type (sp/fnspec-ret-b f)) "]"))
       ((equal ty "void") "void")
-      (t "unknown")))
+      (t "unknown"))))
 
   (def- fmt-ts-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
     (if (null ps)
@@ -474,7 +580,7 @@
              (nm (sp/fnspec-host-name f)))
         (emit-dts-fns (cdr fs)
           (cons (cat "export function " nm "(" (fmt-ts-params (sp/fnspec-params f) nil) "): "
-                     (ts-ret-type (sp/fnspec-ret f)) ";\n") acc)))))
+                     (ts-ret-type f) ";\n") acc)))))
 
   (def emit-wasm-dts ((spec sp/SliceSpec)) -> str
     (let ((a1 (list (cat "// Generated by alien-migrate (target=wasm). Do not edit by hand.\n"

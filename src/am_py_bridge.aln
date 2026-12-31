@@ -39,6 +39,7 @@
       ((or (equal ty "f32") (equal ty "f64")) "float")
       ((equal ty "bool") "bool")
       ((equal ty "str") "str")
+      ((equal ty "str-list") "list[str]")
       ((equal ty "bytes") "bytes | bytearray | memoryview")
       ((equal ty "mut-bytes") "bytearray | memoryview")
       ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")
@@ -46,16 +47,24 @@
       ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "memoryview | array.array[int]")
       (t "object")))
 
+  ;; Maps one pair component to its PEP 484 type.
+  (def- py-pair-type ((ty str)) -> str
+    (cond ((equal ty "str-out") "str") ((equal ty "bool") "bool") (t "int")))
+
   ;; Maps a manifest return type to a PEP 484 Python return type annotation.
-  (def- py-ret-type ((ty str)) -> str
+  (def- py-ret-type ((f sp/FnSpec)) -> str
+    (let ((ty (sp/fnspec-ret f)))
     (cond
       ((or (equal ty "i64") (equal ty "int") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "err-i64")) "int")
       ((or (equal ty "f32") (equal ty "f64")) "float")
       ((equal ty "bool") "bool")
       ((equal ty "bytes-out") "bytes")
       ((equal ty "str-out") "str")
+      ((equal ty "str-list-out") "list[str]")
+      ((equal ty "pair")
+       (cat "tuple[" (py-pair-type (sp/fnspec-ret-a f)) ", " (py-pair-type (sp/fnspec-ret-b f)) "]"))
       ((equal ty "void") "None")
-      (t "object")))
+      (t "object"))))
 
   ;; Formats Python stub parameter list `a: int, b: bytes` for ps.
   (def- fmt-py-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
@@ -148,7 +157,7 @@
              (line (if (fx> (len psig) 0)
                      (cat "def " pnm psig ": ...\n")
                      (cat "def " pnm "(" sig-s ") -> "
-                          (py-ret-type (sp/fnspec-ret f)) ": ...\n"))))
+                          (py-ret-type f) ": ...\n"))))
         (emit-pyi-fns (cdr fs) (cons line acc)))))
 
   ;; Emits a PEP 484 .pyi type stub for spec.

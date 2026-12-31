@@ -19,11 +19,14 @@
     (if (null fs)
       acc
       (let* ((f (car fs))
-             (m (put (put (put (put (make-map)
+             (m (put (put (put (put (put (put (put (make-map)
                        "name" (sp/fnspec-host-name f))
                        "params" (params-types-vec (sp/fnspec-params f) (vec)))
                        "ret" (sp/fnspec-ret f))
-                       "custom_als" (sp/fnspec-custom-als f))))
+                       "custom_als" (sp/fnspec-custom-als f))
+                       "ret_a" (sp/fnspec-ret-a f))
+                       "ret_b" (sp/fnspec-ret-b f))
+                       "unchanged_from" (sp/fnspec-unchanged-from f))))
         (exports-json-vec (cdr fs) (vec-push acc m)))))
 
   ;; Returns part 1 of the inline Python semantic-cliff differential fuzzer script (stdlib only).
@@ -110,6 +113,8 @@
       "        return [bytearray(b''), bytearray(b'abc'), bytearray(range(64))]\n"
       "    if ty == 'str':\n"
       "        return ['', 'a', 'hello\\t\\n', 'cafe\\u00e9', '\\u4e2d\\u6587', '\\U0001f680ascii', '0' * 65]\n"
+      "    if ty == 'str-list':\n"
+      "        return [[], [''], ['a'], ['', ''], ['a\\tb  ', 'cafe\\u00e9', '\\u4e2d\\U0001f680'], ['x' * 300], ['line%d' % i for i in range(40)]]\n"
       "    if ty in ('f32-slice', 'mut-f32-slice'):\n"
       "        return [array.array('f', []), array.array('f', [0.0, -0.0]), array.array('f', [-1.5, 0.0, 2.25, 100.0]), array.array('f', [float('nan'), float('inf')])]\n"
       "    if ty in ('f64-slice', 'mut-f64-slice'):\n"
@@ -130,6 +135,8 @@
       "    if ty == 'str':\n"
       "        alphabet = 'abcXYZ0123 \\t\\n#\"\\'=_-\\u00e9\\u4e2d'\n"
       "        return ''.join(rng.choice(alphabet) for _ in range(rng.randint(0, 128)))\n"
+      "    if ty == 'str-list':\n"
+      "        return [rand_val('str') for _ in range(rng.randint(0, 12))]\n"
       "    if ty in ('f32-slice', 'mut-f32-slice'):\n"
       "        return array.array('f', [rng.uniform(-50.0, 50.0) for _ in range(rng.randint(0, 64))])\n"
       "    if ty in ('f64-slice', 'mut-f64-slice'):\n"
@@ -140,9 +147,12 @@
       "def clone_arg(v):\n"
       "    if isinstance(v, bytearray): return bytearray(v)\n"
       "    if isinstance(v, array.array): return array.array(v.typecode, v)\n"
+      "    if isinstance(v, list): return list(v)\n"
       "    return v\n"
       "def same_val(a, b):\n"
       "    if type(a) is not type(b): return False\n"
+      "    if type(a) in (list, tuple):\n"
+      "        return len(a) == len(b) and all(same_val(x, y) for x, y in zip(a, b))\n"
       "    if type(a) is float:\n"
       "        return struct.pack('<d', a) == struct.pack('<d', b)\n"
       "    return a == b\n"))
@@ -275,6 +285,7 @@
       "  if (ty === 'bytes') return [new Uint8Array(0), Uint8Array.from([0]), Buffer.from('hello world\\n'), Uint8Array.from({length:256}, (_,i)=>i)];\n"
       "  if (ty === 'mut-bytes') return [new Uint8Array(0), Uint8Array.from([1,2,3]), Uint8Array.from({length:64}, (_,i)=>i)];\n"
       "  if (ty === 'str') return ['', 'a', 'hello\\t\\n', 'cafe\\u00e9', '\\u4e2d\\u6587', '\\u{1f680}ascii'];\n"
+      "  if (ty === 'str-list') return [[], [''], ['a'], ['', ''], ['a\\tb  ', 'cafe\\u00e9', '\\u4e2d\\u{1f680}'], ['x'.repeat(300)], Array.from({length:40}, (_,i)=>'line'+i)];\n"
       "  if (ty === 'f32-slice' || ty === 'mut-f32-slice') return [new Float32Array(0), new Float32Array([0, -0]), new Float32Array([-1.5, 0, 2.25, 100])];\n"
       "  if (ty === 'f64-slice' || ty === 'mut-f64-slice') return [new Float64Array(0), new Float64Array([0, -0]), new Float64Array([-1.5, 0, 2.25, 100])];\n"
       "  if (ty === 'i64-slice' || ty === 'mut-i64-slice') return [new BigInt64Array(0), new BigInt64Array([0n]), new BigInt64Array([-5n, 0n, 7n, 1024n])];\n"
@@ -290,6 +301,7 @@
       "  if (ty === 'bool') return nextRand() >= 0.5;\n"
       "  if (ty === 'bytes' || ty === 'mut-bytes') { const n = randInt(0, 256); const a = new Uint8Array(n); for (let i=0;i<n;i++) a[i]=randInt(0,255); return a; }\n"
       "  if (ty === 'str') { const al = 'abcXYZ0123 \\t\\n#\"\\'=_-\\u00e9'; let s=''; const n=randInt(0,64); for (let i=0;i<n;i++) s+=al[randInt(0,al.length-1)]; return s; }\n"
+      "  if (ty === 'str-list') { const n=randInt(0,12); return Array.from({length:n}, () => randVal('str')); }\n"
       "  if (ty === 'f32-slice' || ty === 'mut-f32-slice') { const n=randInt(0,64); const a=new Float32Array(n); for (let i=0;i<n;i++) a[i]=Math.fround((nextRand()-0.5)*100); return a; }\n"
       "  if (ty === 'f64-slice' || ty === 'mut-f64-slice') { const n=randInt(0,64); const a=new Float64Array(n); for (let i=0;i<n;i++) a[i]=(nextRand()-0.5)*100; return a; }\n"
       "  if (ty === 'i64-slice' || ty === 'mut-i64-slice') { const n=randInt(0,64); const a=new BigInt64Array(n); for (let i=0;i<n;i++) a[i]=BigInt(randInt(-1000,1000)); return a; }\n"
@@ -300,6 +312,7 @@
       "  if (v instanceof Float32Array) return new Float32Array(v);\n"
       "  if (v instanceof Float64Array) return new Float64Array(v);\n"
       "  if (v instanceof BigInt64Array) return new BigInt64Array(v);\n"
+      "  if (Array.isArray(v)) return v.slice();\n"
       "  return v;\n"
       "}\n"
       "const fb64 = new DataView(new ArrayBuffer(8)), gb64 = new DataView(new ArrayBuffer(8));\n"
@@ -310,6 +323,7 @@
       "    fb64.setFloat64(0, a, true); gb64.setFloat64(0, b, true);\n"
       "    return fb64.getBigUint64(0, true) === gb64.getBigUint64(0, true);\n"
       "  }\n"
+      "  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
       "  if (a instanceof Uint8Array && b instanceof Uint8Array) return a.length === b.length && a.every((x,i)=>x===b[i]);\n"
       "  if (a instanceof Float32Array && b instanceof Float32Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
       "  if (a instanceof Float64Array && b instanceof Float64Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"

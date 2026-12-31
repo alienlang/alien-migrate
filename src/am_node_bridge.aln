@@ -40,14 +40,20 @@
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "bool") "boolean")
       ((equal ty "str") "string")
+      ((equal ty "str-list") "string[]")
       ((or (equal ty "bytes") (equal ty "mut-bytes")) "Buffer | Uint8Array | Int8Array")
       ((or (equal ty "f32-slice") (equal ty "mut-f32-slice")) "Float32Array")
       ((or (equal ty "f64-slice") (equal ty "mut-f64-slice")) "Float64Array")
       ((or (equal ty "i64-slice") (equal ty "mut-i64-slice")) "BigInt64Array")
       (t "unknown")))
 
+  ;; Maps one pair component to its TypeScript type (i64 keeps the number-or-bigint rule).
+  (def- ts-pair-type ((ty str)) -> str
+    (cond ((equal ty "str-out") "string") ((equal ty "bool") "boolean") (t "number | bigint")))
+
   ;; Maps a manifest return type to a TypeScript return type annotation.
-  (def- ts-ret-type ((ty str)) -> str
+  (def- ts-ret-type ((f sp/FnSpec)) -> str
+    (let ((ty (sp/fnspec-ret f)))
     (cond
       ((or (equal ty "i64") (equal ty "int") (equal ty "err-i64")) "number | bigint")
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
@@ -55,8 +61,11 @@
       ((equal ty "bool") "boolean")
       ((equal ty "bytes-out") "Buffer")
       ((equal ty "str-out") "string")
+      ((equal ty "str-list-out") "string[]")
+      ((equal ty "pair")
+       (cat "[" (ts-pair-type (sp/fnspec-ret-a f)) ", " (ts-pair-type (sp/fnspec-ret-b f)) "]"))
       ((equal ty "void") "void")
-      (t "unknown")))
+      (t "unknown"))))
 
   ;; Formats TypeScript parameter list `a: number, b: Uint8Array` for ps.
   (def- fmt-ts-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
@@ -179,7 +188,7 @@
              (line (if (fx> (len sig) 0)
                      (cat "export function " nm sig ";\n")
                      (cat "export function " nm "(" (fmt-ts-params (sp/fnspec-params f) nil) "): "
-                          (ts-ret-type (sp/fnspec-ret f)) ";\n"))))
+                          (ts-ret-type f) ";\n"))))
         (emit-dts-fns (cdr fs) (cons line acc)))))
 
   ;; Emits a TypeScript .d.ts declaration file for spec.
