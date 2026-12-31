@@ -32,7 +32,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 2. Read the JSON receipt:
    - Static leaf-first mode: follow `actionable_units` starting from Wave-0 pure leaves (`[A]`/`[B]`), migrating mutual-recursion SCC groups (`[C]`) together and leaving async/generator/dynamic host boundaries (`[D]`) as thin adapters.
    - Profiled mode: `[A]` coarse loop, `[B]` non-loop leaf, `[C]` chatty leaf (coalesce), `[D]` async/dynamic boundary.
-3. Run `migrate_advise` on `scan.json` to get the recommended migration unit, strategy, optimization levers, and starter `migrate.sexp` template. For string/byte outputs, declare `(return str-out)` or `(return bytes-out)` so `alien-migrate` generates the zero-C output-buffer bridge automatically (zero `custom-als` required).
+3. Run `migrate_advise` on `scan.json` to get the recommended migration unit, strategy, optimization levers, and starter `migrate.sexp` template. For string/byte outputs, declare `(return str-out)` or `(return bytes-out)`, `str-list`/`str-list-out` for a flat list of strings, or `(pair A B)` for exactly two values, so `alien-migrate` generates the zero-C output-buffer bridge automatically (zero `custom-als` required; see `docs/abi.md`, including `(unchanged-from ...)` and what stays unsupported).
 
 ## Phase 2: Choose Architecture and Mode
 

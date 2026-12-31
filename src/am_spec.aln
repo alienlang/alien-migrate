@@ -5,6 +5,7 @@
     ParamSpec make-ParamSpec paramspec-name paramspec-ty
     FnSpec make-FnSpec fnspec-host-name fnspec-c-name fnspec-params fnspec-ret
     fnspec-gil-release fnspec-err-exc fnspec-doc fnspec-custom-als fnspec-py-sig
+    fnspec-ret-a fnspec-ret-b fnspec-unchanged-from ret-out-buf-p
     SliceSpec make-SliceSpec slicespec-name slicespec-target slicespec-mode slicespec-source
     slicespec-host-module slicespec-fallback-module slicespec-fallback-env
     slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-als-extra
@@ -28,7 +29,10 @@
     (err-exc str)
     (doc str)
     (custom-als str)
-    (py-sig str))
+    (py-sig str)
+    (ret-a str)
+    (ret-b str)
+    (unchanged-from str))
 
   ;; Complete validated migration slice manifest parsed from migrate.sexp.
   (struct SliceSpec
@@ -251,11 +255,12 @@
                      (fp-seg (fnspec-custom-als f)) (fp-seg (fnspec-err-exc f))
                      (fp-seg (if (fnspec-gil-release f) "nogil" "gil"))
                      (fp-seg (fnspec-py-sig f)) (fp-seg (fnspec-doc f))
-                     (fp-seg (fnspec-ret f)) (fp-params-loop (fnspec-params f) nil))
+                     (fp-seg (fnspec-ret f)) (fp-seg (fnspec-ret-a f)) (fp-seg (fnspec-ret-b f))
+                     (fp-seg (fnspec-unchanged-from f)) (fp-params-loop (fnspec-params f) nil))
                 acc)))))
 
   (def spec-abi-fingerprint ((spec SliceSpec)) -> str
-    (cat "v3|"
+    (cat "v4|"
          (fp-seg (slicespec-target spec)) (fp-seg (slicespec-mode spec))
          (fp-seg (slicespec-name spec)) (fp-seg (slicespec-source spec))
          (fp-seg (slicespec-host-module spec)) (fp-seg (if (slicespec-esm spec) "esm" "dual"))
@@ -269,7 +274,7 @@
   (def valid-param-type-p ((s0 str)) -> bool
     (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
         (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64") (equal s0 "bool")
-        (equal s0 "bytes") (equal s0 "mut-bytes") (equal s0 "str")
+        (equal s0 "bytes") (equal s0 "mut-bytes") (equal s0 "str") (equal s0 "str-list")
         (equal s0 "f32-slice") (equal s0 "mut-f32-slice")
         (equal s0 "f64-slice") (equal s0 "mut-f64-slice")
         (equal s0 "i64-slice") (equal s0 "mut-i64-slice")))
@@ -291,7 +296,23 @@
     (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
         (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64")
         (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")
-        (equal s0 "bytes-out") (equal s0 "str-out")))
+        (equal s0 "bytes-out") (equal s0 "str-out") (equal s0 "str-list-out") (equal s0 "pair")))
+
+  ;; True when a return type uses the generated output-buffer sizing and retry protocol.
+  (def ret-out-buf-p ((ret str)) -> bool
+    (or (equal ret "bytes-out") (equal ret "str-out")
+        (equal ret "str-list-out") (equal ret "pair")))
+
+  ;; True when s0 may be one component of a (pair A B) return (docs/abi.md explains the narrow set).
+  (def- valid-pair-component-p ((s0 str)) -> bool
+    (or (equal s0 "str-out") (equal s0 "i64") (equal s0 "bool")))
+
+  ;; Returns the declared type of parameter nm in ps, or "" when ps has no such parameter.
+  (def- param-type-of ((ps (list ParamSpec)) (nm str)) -> str
+    (cond
+      ((null ps) "")
+      ((equal (paramspec-name (car ps)) nm) (paramspec-ty (car ps)))
+      (t (param-type-of (cdr ps) nm))))
 
   ;; True when s0 is a supported optimization flag (-O0, -O1, -O2, -Os).
   (def- valid-opt-p ((s0 str)) -> bool
@@ -344,10 +365,33 @@
              (safe-line-p s0 (fx+ i 1) n)
              nil)))))
 
+  ;; Parses a (return ...) body into #(ok ret ret-a ret-b err), accepting one type or (pair A B).
+  ;; Three or more returns are documented as unsupported in docs/abi.md, so they fail here by name.
+  (def- parse-return-clause ((v any)) -> (vec any)
+    (if (not (and (pairp v) (null (cdr v))))
+      (vec nil "" "" "" "return expects one type argument or (pair A B)")
+      (let ((x (car v)))
+        (cond
+          ((not (pairp x))
+           (let ((ty (atom->str x)))
+             (if (equal ty "pair")
+               (vec nil "" "" "" "pair return must name both components: (return (pair <str-out|i64|bool> <str-out|i64|bool>))")
+               (vec t ty "" "" ""))))
+          ((not (eq (car x) 'pair))
+           (vec nil "" "" "" "unsupported return form: only a type name or (pair A B) is supported (three or more returns are unsupported, see docs/abi.md)"))
+          ((not (and (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))))
+           (vec nil "" "" "" "pair return expects exactly two components: (return (pair <str-out|i64|bool> <str-out|i64|bool>)); three or more returns are unsupported (see docs/abi.md)"))
+          (t
+           (let ((a (atom->str (car (cdr x))))
+                 (b (atom->str (car (cdr (cdr x))))))
+             (if (and (valid-pair-component-p a) (valid-pair-component-p b))
+               (vec t "pair" a b "")
+               (vec nil "" "" "" (cat "unsupported pair component(s) '" a "' and '" b "': pair components are str-out, i64, or bool (see docs/abi.md)")))))))))
+
   ;; Parses clauses inside one `(fn "host_name" ...)` declaration fail-closed on duplicates.
   (def- parse-fn-clauses ((h-nm str) (cs any) (seen (map str bool)) (c-nm str)
                           (ps (list ParamSpec)) (ret str) (gil bool) (exc str)
-                          (doc str) (cust str) (psig str)) -> (vec any)
+                          (doc str) (cust str) (psig str) (reta str) (retb str) (unch str)) -> (vec any)
     (cond
       ((null cs)
        (cond
@@ -359,12 +403,19 @@
          ((not (valid-exc-p exc)) (vec nil nil (cat "unsupported err-exc: " exc)))
          ((and gil (has-mut-param-p ps))
           (vec nil nil (cat "gil-release cannot be enabled with mutable buffer params in " h-nm)))
-         ((and (or (equal ret "bytes-out") (equal ret "str-out")) (has-mut-param-p ps))
+         ((and (ret-out-buf-p ret) (has-mut-param-p ps))
           (vec nil nil (cat "bytes-out/str-out cannot be combined with mutable input slice params in " h-nm
-                            " (retry invokes kernel twice on buffer growth)")))
+                            " (retry invokes kernel twice on buffer growth, and the same holds for str-list-out and pair)")))
+         ((and (fx> (len unch) 0) (not (equal ret "str-out")))
+          (vec nil nil (cat "(unchanged-from " unch ") requires (return str-out) in " h-nm)))
+         ((and (fx> (len unch) 0) (fx> (len cust) 0))
+          (vec nil nil (cat "(unchanged-from " unch ") cannot be combined with custom-als in " h-nm
+                            " (the custom bridge owns its return value)")))
+         ((and (fx> (len unch) 0) (not (equal (param-type-of ps unch) "str")))
+          (vec nil nil (cat "(unchanged-from " unch ") must name a str parameter in " h-nm)))
          ((not (safe-line-p psig 0 (len psig)))
           (vec nil nil (cat "py-sig must be single-line printable ASCII in " h-nm)))
-         (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig) ""))))
+         (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig reta retb unch) ""))))
       ((not (pairp cs)) (vec nil nil "malformed fn clause list"))
       (t
        (let ((cl (car cs)))
@@ -377,41 +428,46 @@
                  (cond
                    ((eq k 'c-name)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 (atom->str (car v)) ps ret gil exc doc cust psig)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 (atom->str (car v)) ps ret gil exc doc cust psig reta retb unch)
                       (vec nil nil "c-name expects one argument")))
                    ((eq k 'params)
                     (let ((pr (parse-params-loop v (make-map) nil)))
                       (if (at pr 0)
-                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm (at pr 1) ret gil exc doc cust psig)
+                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm (at pr 1) ret gil exc doc cust psig reta retb unch)
                         pr)))
                    ((eq k 'return)
-                    (if (and (pairp v) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps (atom->str (car v)) gil exc doc cust psig)
-                      (vec nil nil "return expects one type argument")))
+                    (let ((rr (parse-return-clause v)))
+                      (if (at rr 0)
+                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps (at rr 1) gil exc doc cust psig (at rr 2) (at rr 3) unch)
+                        (vec nil nil (at rr 4)))))
                    ((eq k 'gil-release)
                     (if (and (pairp v) (null (cdr v)))
                       (let ((br (parse-bool-atom (car v))))
                         (if (at br 0)
-                          (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret (at br 1) exc doc cust psig)
+                          (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret (at br 1) exc doc cust psig reta retb unch)
                           (vec nil nil "gil-release expects boolean t/nil")))
                       (vec nil nil "gil-release expects one argument")))
                    ((eq k 'err-exc)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil (atom->str (car v)) doc cust psig)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil (atom->str (car v)) doc cust psig reta retb unch)
                       (vec nil nil "err-exc expects one argument")))
                    ((eq k 'doc)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig reta retb unch)
                       (vec nil nil "doc expects one string argument")))
                    ((eq k 'custom-als)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig reta retb unch)
                       (vec nil nil "custom-als expects one string argument")))
                    ((eq k 'custom-c)
                     (vec nil nil "custom-c is removed under the Zero-C Rule (AGENTS.md#zero-c-rule); use (custom-als \"<sym>\")"))
+                   ((eq k 'unchanged-from)
+                    (if (and (pairp v) (null (cdr v)) (fx> (len (atom->str (car v))) 0))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust psig reta retb (atom->str (car v)))
+                      (vec nil nil "unchanged-from expects one str parameter name")))
                    ((or (eq k 'py-sig) (eq k 'ts-sig))
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v) reta retb unch)
                       (vec nil nil "py-sig/ts-sig expects one string argument")))
                    (t (vec nil nil (cat "unknown fn clause: " ks))))))))))))
 
@@ -425,7 +481,7 @@
          (if (or (not (pairp f)) (not (eq (car f) 'fn)) (not (pairp (cdr f))))
            (vec nil nil "each export must start with (fn \"name\" ...)")
            (let* ((hnm (atom->str (car (cdr f))))
-                  (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "")))
+                  (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "" "" "" "")))
              (cond
                ((not (at fr 0)) fr)
                ((get seen (cat "h:" hnm))

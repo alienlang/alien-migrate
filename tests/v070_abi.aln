@@ -1,0 +1,733 @@
+;;; tests/v070_abi.aln -- String-list, pair, unchanged-result, and spilled-argument ABI tests.
+;;; The kernels keep the shapes the Markdown pilots logged, and the same source builds
+;;; for Python, Node, and Wasm so one contract has to hold in all three bridges.
+(module v070_abi
+  (export test-v070-abi)
+  (import str :as s)
+  (import sh :as sh)
+  (import am_spec :as sp)
+  (import am_build :as bld)
+  (import am_verify :as vrf)
+
+  ;; Asserts ok, printing the same pass or fail line the main suite uses.
+  (def- chk ((ok bool) (label str)) -> bool !io
+    (if ok
+      (progn (write-stdout (cat "[PASS] " label "\n")) t)
+      (progn (print-err (cat "[FAIL] " label)) nil)))
+
+  ;; Part 1 of the shared ABI test kernels (docs/abi.md shows the layouts).
+  (def- kernel-p1 () -> str
+    (cat
+      ";;; Test kernels shaped like the nodes the real Markdown pilots could not express.\n"
+      "\n"
+      ";; True as 1 when line src[a..b) holds only ASCII spaces, tabs, or carriage returns.\n"
+      "(def- blank-p ((src (slice u8)) (a i64) (b i64)) -> i64\n"
+      "  (let ((i i64 a))\n"
+      "    (while (< i b)\n"
+      "      (let ((c i64 (at src i)))\n"
+      "        (if (and (!= c 32) (!= c 9) (!= c 13)) (return 0))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; End of src[a..b) after trimming trailing spaces, tabs, and carriage returns.\n"
+      "(def- trim-end ((src (slice u8)) (a i64) (b i64)) -> i64\n"
+      "  (let ((e i64 b))\n"
+      "    (while (and (> e a)\n"
+      "                (or (= (at src (- e 1)) 32) (= (at src (- e 1)) 9) (= (at src (- e 1)) 13)))\n"
+      "      (set! e (- e 1)))\n"
+      "    (return e)))\n"
+      "\n"
+      ";; Output length of one normalized line (trailing blank bytes dropped, tabs become four spaces).\n"
+      "(def- norm-len ((src (slice u8)) (a i64) (b i64)) -> i64\n"
+      "  (let* ((e i64 (call-leaf trim-end src a b)) (i i64 a) (n i64 0))\n"
+      "    (while (< i e)\n"
+      "      (set! n (+ n (if (= (at src i) 9) 4 1)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return n)))\n"
+      "\n"
+      ";; NormalizeWhitespace.run shape: list[str] in, list[str] out, one kernel call for the document.\n"
+      "(def normalize_lines ((tape (slice u8)) (offs (ptr i64)) (noffs i64) (out (slice u8 mut))) -> i64\n"
+      "  (let* ((cnt i64 (- noffs 1)) (total i64 0) (i i64 0))\n"
+      "    (while (< i cnt)\n"
+      "      (set! total (+ total (call-leaf norm-len tape (ptr-load-i64 offs i) (ptr-load-i64 offs (+ i 1)))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (let* ((hdr i64 (+ 16 (* cnt 8))) (need i64 (+ hdr total)))\n"
+      "      (if (> need (len out)) (return need))\n"
+      "      (put-u64! out 0 cnt)\n"
+      "      (let ((at-out i64 0))\n"
+      "        (set! i 0)\n"
+      "        (while (< i cnt)\n"
+      "          (put-u64! out (+ 8 (* i 8)) at-out)\n"
+      "          (let* ((a i64 (ptr-load-i64 offs i))\n"
+      "                 (e i64 (call-leaf trim-end tape a (ptr-load-i64 offs (+ i 1))))\n"
+      "                 (j i64 a))\n"
+      "            (while (< j e)\n"
+      "              (if (= (at tape j) 9)\n"
+      "                (let ((k i64 0))\n"
+      "                  (while (< k 4)\n"
+      "                    (put! out (+ hdr at-out) 32)\n"
+      "                    (set! at-out (+ at-out 1))\n"
+      "                    (set! k (+ k 1))))\n"
+      "                (progn (put! out (+ hdr at-out) (at tape j)) (set! at-out (+ at-out 1))))\n"
+      "              (set! j (+ j 1))))\n"
+      "          (set! i (+ i 1)))\n"
+      "        (put-u64! out (+ 8 (* cnt 8)) at-out)\n"
+      "        (return need)))))\n"
+      "\n"
+      ";; True as 1 when the pipe at src[i] carries an odd run of backslashes before it.\n"
+      "(def- escaped-p ((src (slice u8)) (i i64)) -> i64\n"
+      "  (let ((j i64 i) (n i64 0))\n"
+      "    (while (and (> j 0) (= (at src (- j 1)) 92))\n"
+      "      (set! j (- j 1))\n"
+      "      (set! n (+ n 1)))\n"
+      "    (return (bit-and n 1))))\n"
+      "\n"
+      ";; Table row scanner shape (TableProcessor._split, splitEscapedCells): one row in, cells out.\n"
+      "(def split_row ((row (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let* ((n i64 (len row)) (cnt i64 1) (i i64 0))\n"
+      "    (while (< i n)\n"
+      "      (if (and (= (at row i) 124) (= (call-leaf escaped-p row i) 0))\n"
+      "        (set! cnt (+ cnt 1)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (let* ((hdr i64 (+ 16 (* cnt 8))) (need i64 (+ hdr (- n (- cnt 1)))))\n"
+      "      (if (> need (len out)) (return need))\n"
+      "      (put-u64! out 0 cnt)\n"
+      "      (put-u64! out 8 0)\n"
+      "      (let ((cell i64 0) (at-out i64 0))\n"
+      "        (set! i 0)\n"
+      "        (while (< i n)\n"
+      "          (if (and (= (at row i) 124) (= (call-leaf escaped-p row i) 0))\n"
+      "            (progn (set! cell (+ cell 1)) (put-u64! out (+ 8 (* cell 8)) at-out))\n"
+      "            (progn (put! out (+ hdr at-out) (at row i)) (set! at-out (+ at-out 1))))\n"
+      "          (set! i (+ i 1)))\n"
+      "        (put-u64! out (+ 8 (* cnt 8)) at-out)\n"
+      "        (return need)))))\n"
+      "\n"
+      ";; Markdown.is_block_level shape: membership in a host-owned list of tags.\n"
+      "(def is_block_level ((tag (slice u8)) (tape (slice u8)) (offs (ptr i64)) (noffs i64)) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i (- noffs 1))\n"
+      "      (let* ((a i64 (ptr-load-i64 offs i)) (b i64 (ptr-load-i64 offs (+ i 1))))\n"
+      "        (if (and (= (- b a) (len tag)) (= (slice-memcmp tape a tag 0 (len tag)) 0))\n"
+      "          (return 1)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return 0)))\n"))
+
+  ;; Part 2 of the shared ABI test kernels (docs/abi.md shows the layouts).
+  (def- kernel-p2 () -> str
+    (cat
+      ";; Joins lines with sep; the list plus the separator already puts the output in a spilled slot.\n"
+      "(def join_lines ((tape (slice u8)) (offs (ptr i64)) (noffs i64) (sep (slice u8))\n"
+      "                 (out (slice u8 mut))) -> i64\n"
+      "  (let* ((cnt i64 (- noffs 1))\n"
+      "         (need i64 (+ (len tape) (if (> cnt 1) (* (- cnt 1) (len sep)) 0))))\n"
+      "    (if (> need (len out)) (return need))\n"
+      "    (let ((i i64 0) (at-out i64 0))\n"
+      "      (while (< i cnt)\n"
+      "        (if (> i 0)\n"
+      "          (progn (slice-memcpy! out at-out sep 0 (len sep)) (set! at-out (+ at-out (len sep)))))\n"
+      "        (let* ((a i64 (ptr-load-i64 offs i)) (l i64 (- (ptr-load-i64 offs (+ i 1)) a)))\n"
+      "          (slice-memcpy! out at-out tape a l)\n"
+      "          (set! at-out (+ at-out l)))\n"
+      "        (set! i (+ i 1)))\n"
+      "      (return need))))\n"
+      "\n"
+      ";; End of the line starting at a (the newline itself, or the end of src).\n"
+      "(def- line-end ((src (slice u8)) (a i64)) -> i64\n"
+      "  (let ((i i64 a))\n"
+      "    (while (and (< i (len src)) (!= (at src i) 10)) (set! i (+ i 1)))\n"
+      "    (return i)))\n"
+      "\n"
+      ";; BlockProcessor.detab shape: the detabbed prefix and the remainder, as two strings.\n"
+      "(def detab ((text (slice u8)) (length i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (< length 0) (return -2))\n"
+      "  (let* ((n i64 (len text)) (a i64 0) (la i64 0) (kept i64 0) (rem i64 -1))\n"
+      "    (while (< rem 0)\n"
+      "      (let* ((b i64 (call-leaf line-end text a))\n"
+      "             (spaces i64 1)\n"
+      "             (j i64 0))\n"
+      "        (if (> length (- b a)) (set! spaces 0))\n"
+      "        (while (and (< j length) (!= spaces 0))\n"
+      "          (if (!= (at text (+ a j)) 32) (set! spaces 0))\n"
+      "          (set! j (+ j 1)))\n"
+      "        (if (and (= spaces 0) (= (call-leaf blank-p text a b) 0))\n"
+      "          (set! rem a)\n"
+      "          (progn\n"
+      "            (if (> kept 0) (set! la (+ la 1)))\n"
+      "            (if (!= spaces 0) (set! la (+ la (- (- b a) length))))\n"
+      "            (set! kept (+ kept 1))\n"
+      "            (if (>= b n) (set! rem n) (set! a (+ b 1)))))))\n"
+      "    (let* ((lb i64 (if (>= rem n) 0 (- n rem))) (need i64 (+ 16 (+ la lb))))\n"
+      "      (if (> need (len out)) (return need))\n"
+      "      (put-u64! out 0 la)\n"
+      "      (put-u64! out 8 lb)\n"
+      "      (let ((at-out i64 16) (k i64 0) (src-a i64 0))\n"
+      "        (while (< k kept)\n"
+      "          (let* ((b i64 (call-leaf line-end text src-a)) (spaces i64 1) (j i64 0))\n"
+      "            (if (> length (- b src-a)) (set! spaces 0))\n"
+      "            (while (and (< j length) (!= spaces 0))\n"
+      "              (if (!= (at text (+ src-a j)) 32) (set! spaces 0))\n"
+      "              (set! j (+ j 1)))\n"
+      "            (if (> k 0) (progn (put! out at-out 10) (set! at-out (+ at-out 1))))\n"
+      "            (if (!= spaces 0)\n"
+      "              (progn\n"
+      "                (slice-memcpy! out at-out text (+ src-a length) (- (- b src-a) length))\n"
+      "                (set! at-out (+ at-out (- (- b src-a) length)))))\n"
+      "            (set! src-a (+ b 1))\n"
+      "            (set! k (+ k 1))\n"
+      "            ))\n"
+      "        (slice-memcpy! out (+ 16 la) text rem lb)\n"
+      "        (return need)))))\n"
+      "\n"
+      ";; skipNestedMarkers shape: the remaining line and how much indent the markers took.\n"
+      "(def skip_markers ((line (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let ((a i64 0))\n"
+      "    (while (and (<= (+ a 2) (len line)) (= (at line a) 62) (= (at line (+ a 1)) 32))\n"
+      "      (set! a (+ a 2)))\n"
+      "    (let* ((la i64 (- (len line) a)) (need i64 (+ 16 la)))\n"
+      "      (if (> need (len out)) (return need))\n"
+      "      (put-u64! out 0 la)\n"
+      "      (put-u64! out 8 a)\n"
+      "      (slice-memcpy! out 16 line a la)\n"
+      "      (return need))))\n"
+      "\n"
+      ";; find_code_spans shape: two indexes, with -1 where the host would have used None.\n"
+      "(def find_code_span ((src (slice u8)) (start i64) (out (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 (if (< start 0) 0 start)) (a i64 -1) (b i64 -1))\n"
+      "    (while (< i (len src))\n"
+      "      (if (= (at src i) 96)\n"
+      "        (if (< a 0) (set! a i) (if (< b 0) (set! b i))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (> 16 (len out)) (return 16))\n"
+      "    (put-u64! out 0 a)\n"
+      "    (put-u64! out 8 b)\n"
+      "    (return 16)))\n"
+      "\n"
+      ";; A string and a flag, which is the third pair combination the evidence asked for.\n"
+      "(def flagged ((src (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let* ((hit i64 (if (and (> (len src) 0) (= (at src 0) 33)) 1 0))\n"
+      "         (la i64 (- (len src) hit))\n"
+      "         (need i64 (+ 16 la)))\n"
+      "    (if (> need (len out)) (return need))\n"
+      "    (put-u64! out 0 la)\n"
+      "    (put-u64! out 8 hit)\n"))
+
+  ;; Part 3 of the shared ABI test kernels (docs/abi.md shows the layouts).
+  (def- kernel-p3 () -> str
+    (cat
+      "    (slice-memcpy! out 16 src hit la)\n"
+      "    (return need)))\n"
+      "\n"
+      ";; wikilinks.build_url shape: three strings, which used to fail before the bridge even compiled.\n"
+      "(def build_url ((base (slice u8)) (label (slice u8)) (tail (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let ((need i64 (+ (+ (len base) (len label)) (len tail))))\n"
+      "    (if (> need (len out)) (return need))\n"
+      "    (slice-memcpy! out 0 base 0 (len base))\n"
+      "    (let ((i i64 0))\n"
+      "      (while (< i (len label))\n"
+      "        (put! out (+ (len base) i) (if (= (at label i) 32) 95 (at label i)))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (slice-memcpy! out (+ (len base) (len label)) tail 0 (len tail))\n"
+      "    (return need)))\n"
+      "\n"
+      ";; Four strings plus an output buffer, so several arguments travel on the stack.\n"
+      "(def join4 ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let ((need i64 (+ (+ (len a) (len b)) (+ (len c) (len d)))))\n"
+      "    (if (> need (len out)) (return need))\n"
+      "    (slice-memcpy! out 0 a 0 (len a))\n"
+      "    (slice-memcpy! out (len a) b 0 (len b))\n"
+      "    (slice-memcpy! out (+ (len a) (len b)) c 0 (len c))\n"
+      "    (slice-memcpy! out (+ (+ (len a) (len b)) (len c)) d 0 (len d))\n"
+      "    (return need)))\n"
+      "\n"
+      ";; The escaper from the pilot: clean input answers -1, so the host keeps its own string.\n"
+      "(def escape_html ((src (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 0) (need i64 0) (dirty i64 0))\n"
+      "    (while (< i (len src))\n"
+      "      (let ((c i64 (at src i)))\n"
+      "        (if (= c 38) (progn (set! dirty 1) (set! need (+ need 5)))\n"
+      "          (if (or (= c 60) (= c 62)) (progn (set! dirty 1) (set! need (+ need 4)))\n"
+      "            (set! need (+ need 1)))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (= dirty 0) (return -1))\n"
+      "    (if (> need (len out)) (return need))\n"
+      "    (let ((at-out i64 0))\n"
+      "      (set! i 0)\n"
+      "      (while (< i (len src))\n"
+      "        (let ((c i64 (at src i)))\n"
+      "          (cond\n"
+      "            ((= c 38)\n"
+      "             (put! out at-out 38) (put! out (+ at-out 1) 97) (put! out (+ at-out 2) 109) (put! out (+ at-out 3) 112) (put! out (+ at-out 4) 59)\n"
+      "             (set! at-out (+ at-out 5)))\n"
+      "            ((= c 60)\n"
+      "             (put! out at-out 38) (put! out (+ at-out 1) 108) (put! out (+ at-out 2) 116) (put! out (+ at-out 3) 59)\n"
+      "             (set! at-out (+ at-out 4)))\n"
+      "            ((= c 62)\n"
+      "             (put! out at-out 38) (put! out (+ at-out 1) 103) (put! out (+ at-out 2) 116) (put! out (+ at-out 3) 59)\n"
+      "             (set! at-out (+ at-out 4)))\n"
+      "            (t (put! out at-out c) (set! at-out (+ at-out 1)))))\n"
+      "        (set! i (+ i 1)))\n"
+      "      (return need))))\n"
+      "\n"
+      ";; An error code through a list return, and an empty list when the code is not asked for.\n"
+      "(def list_or_error ((x i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (= x 0) (return -7))\n"
+      "  (if (> 16 (len out)) (return 16))\n"
+      "  (put-u64! out 0 0)\n"
+      "  (put-u64! out 8 0)\n"
+      "  (return 16))\n"
+      "\n"
+      ";; A layout the bridge must refuse: the offsets do not cover the tape.\n"
+      "(def bad_list ((out (slice u8 mut))) -> i64\n"
+      "  (put-u64! out 0 1)\n"
+      "  (put-u64! out 8 0)\n"
+      "  (put-u64! out 16 5)\n"
+      "  (put! out 24 97)\n"
+      "  (return 25))\n"
+      "\n"
+      ";; A pair whose string length does not match the buffer it claims.\n"
+      "(def bad_pair ((out (slice u8 mut))) -> i64\n"
+      "  (put-u64! out 0 9)\n"
+      "  (put-u64! out 8 0)\n"
+      "  (return 16))\n"
+      "\n"
+      ";; A full-range integer and its sign, so Node has to answer with a bigint past the safe range.\n"
+      "(def extremes ((x i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> 16 (len out)) (return 16))\n"
+      "  (put-u64! out 0 x)\n"
+      "  (put-u64! out 8 (if (< x 0) 1 0))\n"
+      "  (return 16))\n"))
+
+  ;; Python checks: real shapes, empty and large inputs, identity, and lone surrogates.
+  (def- py-checks () -> str
+    (cat
+      "import sys\n"
+      "sys.path.insert(0, sys.argv[1])\n"
+      "import abi_py as m\n"
+      "\n"
+      "def norm(lines):\n"
+      "    return [x.rstrip(\" \\t\\r\").replace(\"\\t\", \"    \") for x in lines]\n"
+      "def split(row):\n"
+      "    out, start, i = [], 0, 0\n"
+      "    while i < len(row):\n"
+      "        if row[i] == \"|\":\n"
+      "            j = i\n"
+      "            while j > 0 and row[j-1] == \"\\\\\": j -= 1\n"
+      "            if (i - j) % 2 == 0:\n"
+      "                out.append(row[start:i]); start = i + 1\n"
+      "        i += 1\n"
+      "    out.append(row[start:])\n"
+      "    return out\n"
+      "def detab(text, length):\n"
+      "    new, lines = [], text.split(\"\\n\")\n"
+      "    for line in lines:\n"
+      "        if line.startswith(\" \" * length): new.append(line[length:])\n"
+      "        elif not line.strip(\" \\t\\r\"): new.append(\"\")\n"
+      "        else: break\n"
+      "    return \"\\n\".join(new), \"\\n\".join(lines[len(new):])\n"
+      "\n"
+      "cases = [[], [\"\"], [\"\", \"\"], [\"plain\"], [\"a\\tb  \", \"  \\r\", \"cafe\\u00e9\\t\\u4e2d\\U0001f680 \", \"x\" * 3000],\n"
+      "         [\"line %d\\ttext  \" % i for i in range(2000)], [\"\\ufffd\", \"a\\ufffdb\"], [\"\\x00in\", \"\"]]\n"
+      "for c in cases:\n"
+      "    assert m.normalize_lines(c) == norm(c), c[:3]\n"
+      "# subclass of list and of str both work, and the result is a plain list of plain strings\n"
+      "class Lines(list): pass\n"
+      "class S(str): pass\n"
+      "r = m.normalize_lines(Lines([S(\"a\\tb \")]))\n"
+      "assert type(r) is list and r == [\"a    b\"] and type(r[0]) is str\n"
+      "for row in [\"\", \"|\", \"a\", \"a|b|c\", \"|a||b|\", \"a\\\\|b|c\", \"a\\\\\\\\|b\", \"a\\\\\\\\\\\\|b|x\",\n"
+      "            \"\\u4e2d|\\U0001f680|cafe\\u00e9\", \"x|\".join(str(i) for i in range(1000)), \"y\" * 5000 + \"|\" + \"z\" * 5000]:\n"
+      "    assert m.split_row(row) == split(row), row[:40]\n"
+      "assert m.is_block_level(\"div\", [\"p\", \"div\", \"table\"]) is True\n"
+      "assert m.is_block_level(\"span\", [\"p\", \"div\"]) is False\n"
+      "assert m.is_block_level(\"\", []) is False and m.is_block_level(\"\", [\"\"]) is True\n"
+      "assert m.join_lines([], \",\") == \"\" and m.join_lines([\"a\"], \",\") == \"a\"\n"
+      "assert m.join_lines([\"a\", \"\", \"\\u4e2d\"], \" | \") == \"a |  | \\u4e2d\"\n"
+      "assert m.join_lines([\"x\" * 100] * 100, \"\\n\") == \"\\n\".join([\"x\" * 100] * 100)\n"
+      "for text, length in [(\"\", 4), (\"    a\\n    b\", 4), (\"    a\\nb\\n    c\", 4), (\"a\\n    b\", 4),\n"
+      "                     (\"    a\\n\\n    b\\nc\", 4), (\"   \\n    b\", 4), (\"  a\\n \\n  b\\nz\", 2),\n"
+      "                     (\"abc\", 0), (\"    \\u4e2d\\U0001f680\\nzz\", 4), (\"    \" + \"x\" * 3000 + \"\\n\" + \"y\" * 3000, 4),\n"
+      "                     (\"\\n\".join(\"    line%d\" % i for i in range(500)) + \"\\nend\", 4)]:\n"
+      "    assert m.detab(text, length) == detab(text, length), (text[:30], length)\n"
+      "assert type(m.detab(\"    a\", 4)) is tuple\n"
+      "assert m.skip_markers(\"> > text\") == (\"text\", 4)\n"
+      "assert m.skip_markers(\"plain\") == (\"plain\", 0) and m.skip_markers(\"\") == (\"\", 0)\n"
+      "assert m.skip_markers(\"> \" * 2000 + \"end\") == (\"end\", 4000)\n"
+      "assert m.find_code_span(\"a `b` c\", 0) == (2, 4)\n"
+      "assert m.find_code_span(\"none\", 0) == (-1, -1) and m.find_code_span(\"`x\", 0) == (0, -1)\n"
+      "assert m.flagged(\"!bold\") == (\"bold\", True) and m.flagged(\"plain\") == (\"plain\", False)\n"
+      "assert m.flagged(\"\") == (\"\", False)\n"
+      "assert m.build_url(\"https://x/\", \"a b c\", \".html\") == \"https://x/a_b_c.html\"\n"
+      "assert m.build_url(\"\", \"\", \"\") == \"\"\n"
+      "assert m.build_url(\"b\" * 2000, \"l l\" * 1000, \"t\" * 2000) == \"b\" * 2000 + \"l_l\" * 1000 + \"t\" * 2000\n"
+      "assert m.join4(\"a\", \"b\", \"c\", \"d\") == \"abcd\"\n"
+      "assert m.join4(\"a\" * 3000, \"\\u4e2d\" * 1000, \"\", \"d\" * 3000) == \"a\" * 3000 + \"\\u4e2d\" * 1000 + \"d\" * 3000\n"
+      "\n"
+      "clean = \"clean text, cafe\\u00e9 and \\u4e2d\\U0001f680 \" * 2000\n"
+      "assert m.escape_html(clean) is clean\n"
+      "sub = S(\"also clean\")\n"
+      "assert m.escape_html(sub) is sub\n"
+      "assert m.escape_html(\"\") == \"\"\n"
+      "assert m.escape_html(\"a<&>b\") == \"a&lt;&amp;&gt;b\"\n"
+      "big = \"<x> & \" * 5000\n"
+      "assert m.escape_html(big) == big.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\")\n"
+      "assert m.extremes(-(1 << 63)) == (-(1 << 63), True)\n"
+      "assert m.extremes((1 << 63) - 1) == ((1 << 63) - 1, False)\n"
+      "assert m.list_or_error(1) == []\n"
+      "for fn, exc, frag in [\n"
+      "    (lambda: m.list_or_error(0), ValueError, \"-7\"),\n"
+      "    (lambda: m.bad_list(), RuntimeError, \"malformed\"),\n"
+      "    (lambda: m.bad_pair(), RuntimeError, \"malformed\"),\n"
+      "    (lambda: m.normalize_lines(\"not a list\"), TypeError, \"list[str]\"),\n"
+      "    (lambda: m.normalize_lines((\"a\",)), TypeError, \"list[str]\"),\n"
+      "    (lambda: m.normalize_lines([\"a\", 3]), TypeError, \"list[str]\"),\n"
+      "    (lambda: m.normalize_lines([\"a\", None]), TypeError, \"'lines'\"),\n"
+      "    (lambda: m.detab(\"x\", -1), ValueError, \"-2\"),\n"
+      "]:\n"
+      "    try:\n"
+      "        fn(); raise AssertionError(\"no raise for %s\" % frag)\n"
+      "    except exc as e:\n"
+      "        assert frag in str(e), (frag, str(e))\n"
+      "# Python refuses lone surrogates in PyUnicode_AsUTF8AndSize, so nothing is silently replaced\n"
+      "for fn in [lambda: m.escape_html(\"a\" + chr(0xD800) + \"<\"),\n"
+      "           lambda: m.normalize_lines([\"ok\", \"a\" + chr(0xD800)]),\n"
+      "           lambda: m.split_row(chr(0xDC00) + \"|x\")]:\n"
+      "    try:\n"
+      "        fn(); raise AssertionError(\"lone surrogate accepted\")\n"
+      "    except UnicodeEncodeError:\n"
+      "        pass\n"
+      "assert m.escape_html(\"\\ufffd<\") == \"\\ufffd&lt;\"\n"
+      "assert m.normalize_lines([\"\\ufffd\"]) == [\"\\ufffd\"]\n"
+      "# refcounts stay put across the new paths, including the unchanged return\n"
+      "s = \"keep me\"\n"
+      "r0 = sys.getrefcount(s)\n"
+      "for _ in range(500):\n"
+      "    assert m.escape_html(s) is s\n"
+      "    m.normalize_lines([\"a\\tb\", \"c\"]); m.detab(\"    a\\nb\", 4); m.split_row(\"a|b\")\n"
+      "assert sys.getrefcount(s) == r0\n"
+      "print(\"ABI_PY_OK\")\n"))
+
+  ;; The same checks for Node and Wasm, run against both wrappers in one process.
+  (def- js-checks () -> str
+    (cat
+      "const assert = require(\"assert\");\n"
+      "for (const path of process.argv.slice(2)) {\n"
+      "  const m = require(path);\n"
+      "  const norm = (ls) => ls.map((x) => x.replace(/[ \\t\\r]+$/, \"\").replaceAll(\"\\t\", \"    \"));\n"
+      "  const split = (row) => {\n"
+      "    const out = []; let start = 0;\n"
+      "    for (let i = 0; i < row.length; i++) {\n"
+      "      if (row[i] !== \"|\") continue;\n"
+      "      let j = i; while (j > 0 && row[j - 1] === \"\\\\\") j--;\n"
+      "      if ((i - j) % 2 === 0) { out.push(row.slice(start, i)); start = i + 1; }\n"
+      "    }\n"
+      "    out.push(row.slice(start)); return out;\n"
+      "  };\n"
+      "  const detab = (text, length) => {\n"
+      "    const nw = [], lines = text.split(\"\\n\");\n"
+      "    for (const line of lines) {\n"
+      "      if (line.startsWith(\" \".repeat(length))) nw.push(line.slice(length));\n"
+      "      else if (!/[^ \\t\\r]/.test(line)) nw.push(\"\");\n"
+      "      else break;\n"
+      "    }\n"
+      "    return [nw.join(\"\\n\"), lines.slice(nw.length).join(\"\\n\")];\n"
+      "  };\n"
+      "  for (const c of [[], [\"\"], [\"\", \"\"], [\"plain\"],\n"
+      "                   [\"a\\tb  \", \"  \\r\", \"caf\\u00e9\\t\\u4e2d\\u{1f680} \", \"x\".repeat(3000)],\n"
+      "                   Array.from({length: 2000}, (_, i) => \"line \" + i + \"\\ttext  \"),\n"
+      "                   [\"\\ufffd\", \"a\\ufffdb\"], [\"\\0in\", \"\"]]) {\n"
+      "    assert.deepStrictEqual(m.normalize_lines(c), norm(c));\n"
+      "  }\n"
+      "  for (const row of [\"\", \"|\", \"a\", \"a|b|c\", \"|a||b|\", \"a\\\\|b|c\", \"a\\\\\\\\|b\", \"a\\\\\\\\\\\\|b|x\",\n"
+      "                     \"\\u4e2d|\\u{1f680}|caf\\u00e9\", Array.from({length: 1000}, (_, i) => i).join(\"x|\"),\n"
+      "                     \"y\".repeat(5000) + \"|\" + \"z\".repeat(5000)]) {\n"
+      "    assert.deepStrictEqual(m.split_row(row), split(row));\n"
+      "  }\n"
+      "  assert.strictEqual(m.is_block_level(\"div\", [\"p\", \"div\", \"table\"]), true);\n"
+      "  assert.strictEqual(m.is_block_level(\"\", []), false);\n"
+      "  assert.strictEqual(m.is_block_level(\"\", [\"\"]), true);\n"
+      "  assert.strictEqual(m.join_lines([], \",\"), \"\");\n"
+      "  assert.strictEqual(m.join_lines([\"a\", \"\", \"\\u4e2d\"], \" | \"), \"a |  | \\u4e2d\");\n"
+      "  assert.strictEqual(m.join_lines(Array(100).fill(\"x\".repeat(100)), \"\\n\"),\n"
+      "                     Array(100).fill(\"x\".repeat(100)).join(\"\\n\"));\n"
+      "  for (const [text, length] of [[\"\", 4], [\"    a\\n    b\", 4], [\"    a\\nb\\n    c\", 4],\n"
+      "      [\"a\\n    b\", 4], [\"    a\\n\\n    b\\nc\", 4], [\"   \\n    b\", 4], [\"  a\\n \\n  b\\nz\", 2],\n"
+      "      [\"abc\", 0], [\"    \\u4e2d\\u{1f680}\\nzz\", 4], [\"    \" + \"x\".repeat(3000) + \"\\n\" + \"y\".repeat(3000), 4]]) {\n"
+      "    assert.deepStrictEqual(m.detab(text, length), detab(text, length));\n"
+      "  }\n"
+      "  assert.deepStrictEqual(m.skip_markers(\"> > text\"), [\"text\", 4]);\n"
+      "  assert.deepStrictEqual(m.skip_markers(\"> \".repeat(2000) + \"end\"), [\"end\", 4000]);\n"
+      "  assert.deepStrictEqual(m.find_code_span(\"a `b` c\", 0), [2, 4]);\n"
+      "  assert.deepStrictEqual(m.find_code_span(\"none\", 0), [-1, -1]);\n"
+      "  assert.deepStrictEqual(m.flagged(\"!bold\"), [\"bold\", true]);\n"
+      "  assert.deepStrictEqual(m.flagged(\"\"), [\"\", false]);\n"
+      "  assert.strictEqual(m.build_url(\"https://x/\", \"a b c\", \".html\"), \"https://x/a_b_c.html\");\n"
+      "  assert.strictEqual(m.build_url(\"b\".repeat(2000), \"l l\".repeat(1000), \"t\".repeat(2000)),\n"
+      "                     \"b\".repeat(2000) + \"l_l\".repeat(1000) + \"t\".repeat(2000));\n"
+      "  assert.strictEqual(m.join4(\"a\".repeat(3000), \"\\u4e2d\".repeat(1000), \"\", \"d\".repeat(3000)),\n"
+      "                     \"a\".repeat(3000) + \"\\u4e2d\".repeat(1000) + \"d\".repeat(3000));\n"
+      "  const clean = (\"clean text, caf\\u00e9 and \\u4e2d\\u{1f680} \").repeat(2000);\n"
+      "  assert.strictEqual(m.escape_html(clean), clean);\n"
+      "  assert.strictEqual(m.escape_html(\"a<&>b\"), \"a&lt;&amp;&gt;b\");\n"
+      "  const big = \"<x> & \".repeat(5000);\n"
+      "  assert.strictEqual(m.escape_html(big),\n"
+      "                     big.replaceAll(\"&\", \"&amp;\").replaceAll(\"<\", \"&lt;\").replaceAll(\">\", \"&gt;\"));\n"
+      "  assert.deepStrictEqual(m.extremes(-(2n ** 63n)), [-(2n ** 63n), true]);\n"
+      "  assert.deepStrictEqual(m.extremes(2n ** 63n - 1n), [2n ** 63n - 1n, false]);\n"
+      "  assert.deepStrictEqual(m.extremes(5), [5, false]);\n"
+      "  assert.deepStrictEqual(m.list_or_error(1), []);\n"
+      "  const throws = (fn, kind, frag) => {\n"
+      "    try { fn(); } catch (e) {\n"
+      "      assert.ok(e instanceof kind, frag + \": \" + e);\n"
+      "      assert.ok(String(e.message).includes(frag), frag + \" in \" + e.message);\n"
+      "      return;\n"
+      "    }\n"
+      "    throw new Error(\"no throw for \" + frag);\n"
+      "  };\n"
+      "  throws(() => m.list_or_error(0), Error, \"-7\");\n"
+      "  throws(() => m.bad_list(), Error, \"malformed\");\n"
+      "  throws(() => m.bad_pair(), Error, \"malformed\");\n"
+      "  throws(() => m.normalize_lines(\"nope\"), TypeError, \"string[]\");\n"
+      "  throws(() => m.normalize_lines([\"a\", 3]), TypeError, \"string[]\");\n"
+      "  throws(() => m.normalize_lines([\"a\", null]), TypeError, \"lines\");\n"
+      "  // A lone surrogate is refused loudly, while a real U+FFFD crosses untouched.\n"
+      "  throws(() => m.escape_html(\"a\\uD800<\"), RangeError, \"lone UTF-16 surrogate\");\n"
+      "  throws(() => m.escape_html(\"a\\uDC00\"), RangeError, \"lone UTF-16 surrogate\");\n"
+      "  throws(() => m.normalize_lines([\"ok\", \"a\\uD800\"]), RangeError, \"lone UTF-16 surrogate\");\n"
+      "  throws(() => m.split_row(\"\\uDC00|x\"), RangeError, \"lone UTF-16 surrogate\");\n"
+      "  assert.strictEqual(m.escape_html(\"\\uFFFD<\"), \"\\uFFFD&lt;\");\n"
+      "  assert.deepStrictEqual(m.normalize_lines([\"\\uFFFD\", \"\\uD83D\\uDE80\"]), [\"\\uFFFD\", \"\\u{1f680}\"]);\n"
+      "}\n"
+      "console.log(\"ABI_JS_OK\");\n"))
+
+  ;; Pure-Python reference the differential fuzzer compares the slice against.
+  (def- py-ref () -> str
+    (cat
+      "def normalize_lines(lines):\n"
+      "    return [x.rstrip(\" \\t\\r\").replace(\"\\t\", \"    \") for x in lines]\n"
+      "def split_row(row):\n"
+      "    out, start = [], 0\n"
+      "    for i, c in enumerate(row):\n"
+      "        if c == \"|\":\n"
+      "            j = i\n"
+      "            while j > 0 and row[j-1] == \"\\\\\": j -= 1\n"
+      "            if (i - j) % 2 == 0:\n"
+      "                out.append(row[start:i]); start = i + 1\n"
+      "    out.append(row[start:])\n"
+      "    return out\n"
+      "def is_block_level(tag, tags):\n"
+      "    return tag in tags\n"
+      "def join_lines(lines, sep):\n"
+      "    return sep.join(lines)\n"
+      "def detab(text, length):\n"
+      "    length = int(length)\n"
+      "    if length < 0: raise ValueError(\"detab failed with error code -2\")\n"
+      "    new, lines = [], text.split(\"\\n\")\n"
+      "    for line in lines:\n"
+      "        if len(line) >= length and line.startswith(\" \" * length): new.append(line[length:])\n"
+      "        elif not line.strip(\" \\t\\r\"): new.append(\"\")\n"
+      "        else: break\n"
+      "    return \"\\n\".join(new), \"\\n\".join(lines[len(new):])\n"
+      "def skip_markers(line):\n"
+      "    a = 0\n"
+      "    while line[a:a+2] == \"> \": a += 2\n"
+      "    return line[a:], a\n"
+      "def find_code_span(src, start):\n"
+      "    bs = src.encode(\"utf-8\")\n"
+      "    a = bs.find(b\"`\", max(0, min(int(start), len(bs))))\n"
+      "    b = bs.find(b\"`\", a + 1) if a >= 0 else -1\n"
+      "    return a, b\n"
+      "def flagged(src):\n"
+      "    return (src[1:], True) if src.startswith(\"!\") else (src, False)\n"
+      "def build_url(base, label, tail):\n"
+      "    return base + label.replace(\" \", \"_\") + tail\n"
+      "def join4(a, b, c, d):\n"
+      "    return a + b + c + d\n"
+      "def escape_html(src):\n"
+      "    return src.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\")\n"
+      "def list_or_error(x):\n"
+      "    if x == 0: raise ValueError(\"list_or_error failed with error code -7\")\n"
+      "    return []\n"
+      "def bad_list():\n"
+      "    raise RuntimeError(\"malformed\")\n"
+      "def bad_pair():\n"
+      "    raise RuntimeError(\"malformed\")\n"
+      "def extremes(x):\n"
+      "    return int(x), int(x) < 0\n"))
+
+  ;; Plain-JavaScript reference for the Node and Wasm fuzz runs.
+  (def- js-ref () -> str
+    (cat
+      "\"use strict\";\n"
+      "function normalize_lines(lines) { return lines.map((x) => x.replace(/[ \\t\\r]+$/, \"\").replaceAll(\"\\t\", \"    \")); }\n"
+      "function split_row(row) {\n"
+      "  const out = []; let start = 0;\n"
+      "  for (let i = 0; i < row.length; i++) {\n"
+      "    if (row[i] !== \"|\") continue;\n"
+      "    let j = i; while (j > 0 && row[j - 1] === \"\\\\\") j--;\n"
+      "    if ((i - j) % 2 === 0) { out.push(row.slice(start, i)); start = i + 1; }\n"
+      "  }\n"
+      "  out.push(row.slice(start)); return out;\n"
+      "}\n"
+      "function is_block_level(tag, tags) { return tags.includes(tag); }\n"
+      "function join_lines(lines, sep) { return lines.join(sep); }\n"
+      "function detab(text, length0) {\n"
+      "  const length = Number(length0);\n"
+      "  if (length < 0) throw new Error(\"detab failed with error code -2\");\n"
+      "  const nw = [], lines = text.split(\"\\n\");\n"
+      "  for (const line of lines) {\n"
+      "    if (line.length >= length && line.startsWith(\" \".repeat(length))) nw.push(line.slice(length));\n"
+      "    else if (!/[^ \\t\\r]/.test(line)) nw.push(\"\");\n"
+      "    else break;\n"
+      "  }\n"
+      "  return [nw.join(\"\\n\"), lines.slice(nw.length).join(\"\\n\")];\n"
+      "}\n"
+      "function skip_markers(line) { let a = 0; while (line.slice(a, a + 2) === \"> \") a += 2; return [line.slice(a), a]; }\n"
+      "function find_code_span(src, start) {\n"
+      "  const bs = Buffer.from(src, \"utf8\");\n"
+      "  const from = Math.max(0, Math.min(Number(start), bs.length));\n"
+      "  const a = bs.indexOf(96, from), b = a >= 0 ? bs.indexOf(96, a + 1) : -1;\n"
+      "  return [a, b];\n"
+      "}\n"
+      "function flagged(src) { return src.startsWith(\"!\") ? [src.slice(1), true] : [src, false]; }\n"
+      "function build_url(base, label, tail) { return base + label.replaceAll(\" \", \"_\") + tail; }\n"
+      "function join4(a, b, c, d) { return a + b + c + d; }\n"
+      "function escape_html(src) { return src.replaceAll(\"&\", \"&amp;\").replaceAll(\"<\", \"&lt;\").replaceAll(\">\", \"&gt;\"); }\n"
+      "function list_or_error(x) { if (Number(x) === 0) throw new Error(\"list_or_error failed with error code -7\"); return []; }\n"
+      "function bad_list() { throw new Error(\"malformed\"); }\n"
+      "function bad_pair() { throw new Error(\"malformed\"); }\n"
+      "function extremes(x) {\n"
+      "  const v = BigInt(x);\n"
+      "  return [(v >= -9007199254740991n && v <= 9007199254740991n) ? Number(v) : v, v < 0n];\n"
+      "}\n"
+      "module.exports = { extremes, normalize_lines, split_row, is_block_level, join_lines, detab, skip_markers,\n"
+      "  find_code_span, flagged, build_url, join4, escape_html, list_or_error, bad_list, bad_pair };\n"))
+
+  ;; Manifest for one target, sharing every export across the three bridges.
+  (def- spec-text ((name str) (tgt str)) -> str
+    (cat "(migrate-slice\n"
+         "  (name \"" name "\")\n"
+         "  (target " tgt ")\n"
+         "  (mode alien-s)\n"
+         "  (source \"kernels.als\")\n"
+         "  (host-module \"" name "\")\n"
+         (if (equal tgt "wasm") "" "  (fallback-env \"ABI_FALLBACK\")\n")
+         "  (opt \"-O2\") (verify-ir t)\n"
+         "  (exports\n"
+         "    (fn \"normalize_lines\" (c-name \"normalize_lines\") (params (lines str-list)) (return str-list-out) (gil-release t))\n"
+         "    (fn \"split_row\" (c-name \"split_row\") (params (row str)) (return str-list-out))\n"
+         "    (fn \"is_block_level\" (c-name \"is_block_level\") (params (tag str) (tags str-list)) (return bool))\n"
+         "    (fn \"join_lines\" (c-name \"join_lines\") (params (lines str-list) (sep str)) (return str-out))\n"
+         "    (fn \"detab\" (c-name \"detab\") (params (text str) (length i64)) (return (pair str-out str-out)))\n"
+         "    (fn \"skip_markers\" (c-name \"skip_markers\") (params (line str)) (return (pair str-out i64)))\n"
+         "    (fn \"find_code_span\" (c-name \"find_code_span\") (params (src str) (start i64)) (return (pair i64 i64)))\n"
+         "    (fn \"flagged\" (c-name \"flagged\") (params (src str)) (return (pair str-out bool)))\n"
+         "    (fn \"build_url\" (c-name \"build_url\") (params (base str) (label str) (tail str)) (return str-out))\n"
+         "    (fn \"join4\" (c-name \"join4\") (params (a str) (b str) (c str) (d str)) (return str-out))\n"
+         "    (fn \"escape_html\" (c-name \"escape_html\") (params (src str)) (return str-out) (unchanged-from src))\n"
+         "    (fn \"list_or_error\" (c-name \"list_or_error\") (params (x i64)) (return str-list-out))\n"
+         "    (fn \"bad_list\" (c-name \"bad_list\") (params) (return str-list-out))\n"
+         "    (fn \"bad_pair\" (c-name \"bad_pair\") (params) (return (pair str-out i64)))\n"
+         "    (fn \"extremes\" (c-name \"extremes\") (params (x i64)) (return (pair i64 bool)))))\n"))
+
+  ;; Parser checks: the new forms parse, and everything past two returns fails by name.
+  (def- spec-checks () -> bool (!io !try)
+    (let* ((head "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") (exports ")
+           (good (sp/parse-slice-spec
+                   (cat head "(fn \"f\" (params (a str-list) (b str)) (return (pair str-out i64)))"
+                        " (fn \"g\" (params (s str)) (return str-out) (unchanged-from s))))")))
+           (three (sp/parse-slice-spec
+                    (cat head "(fn \"f\" (params) (return (pair str-out i64 bool)))))")))
+           (tuple3 (sp/parse-slice-spec
+                     (cat head "(fn \"f\" (params) (return (tuple str-out i64 bool)))))")))
+           (bare (sp/parse-slice-spec (cat head "(fn \"f\" (params) (return pair)))))")))
+           (float-pair (sp/parse-slice-spec
+                         (cat head "(fn \"f\" (params) (return (pair f64 i64)))))")))
+           (wrong-ret (sp/parse-slice-spec
+                        (cat head "(fn \"f\" (params (s str)) (return str-list-out) (unchanged-from s)))))")))
+           (wrong-param (sp/parse-slice-spec
+                          (cat head "(fn \"f\" (params (n i64)) (return str-out) (unchanged-from n)))))")))
+           (missing (sp/parse-slice-spec
+                      (cat head "(fn \"f\" (params (s str)) (return str-out) (unchanged-from t)))))")))
+           (mut-out (sp/parse-slice-spec
+                      (cat head "(fn \"f\" (params (b mut-bytes)) (return str-list-out)))))")))
+           (f0 (if (at good 0) (car (sp/slicespec-exports (at good 1))) nil))
+           (g0 (if (at good 0) (car (cdr (sp/slicespec-exports (at good 1)))) nil)))
+      (and (chk (and (at good 0) (equal (sp/fnspec-ret f0) "pair")
+                     (equal (sp/fnspec-ret-a f0) "str-out") (equal (sp/fnspec-ret-b f0) "i64")
+                     (equal (sp/fnspec-unchanged-from g0) "s"))
+                "abi spec: str-list, pair components, and unchanged-from parse")
+           (chk (and (not (at three 0)) (s/contains (at three 2) "three or more returns are unsupported"))
+                "abi spec: a third return value fails by name")
+           (chk (and (not (at tuple3 0)) (s/contains (at tuple3 2) "unsupported return form"))
+                "abi spec: tuple forms stay unsupported")
+           (chk (not (at bare 0)) "abi spec: a bare pair must name both components")
+           (chk (and (not (at float-pair 0)) (s/contains (at float-pair 2) "pair components are str-out, i64, or bool"))
+                "abi spec: float pair components stay unsupported")
+           (chk (and (not (at wrong-ret 0)) (not (at wrong-param 0)) (not (at missing 0)))
+                "abi spec: unchanged-from needs str-out and a real str parameter")
+           (chk (not (at mut-out 0))
+                "abi spec: mutable slices still cannot combine with an output buffer"))))
+
+  ;; Builds the shared kernels for all three targets, then runs the host checks,
+  ;; the differential fuzzer, stub checks, and AArch64 bridge cross-compiles.
+  (def test-v070-abi ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((d (sh/path-join tmp "v070_abi"))
+           (_mk (sh/mkdir-p d))
+           (_wk (sh/write-atomic (sh/path-join d "kernels.als")
+                  (cat (kernel-p1) (kernel-p2) (kernel-p3)) nil))
+           (_w1 (sh/write-atomic (sh/path-join d "abi_py.sexp") (spec-text "abi_py" "python") nil))
+           (_w2 (sh/write-atomic (sh/path-join d "abi_nd.sexp") (spec-text "abi_nd" "node") nil))
+           (_w3 (sh/write-atomic (sh/path-join d "abi_wm.sexp") (spec-text "abi_wm" "wasm") nil))
+           (_wr1 (sh/write-atomic (sh/path-join d "abi_ref.py") (py-ref) nil))
+           (_wr2 (sh/write-atomic (sh/path-join d "abi_ref.js") (js-ref) nil))
+           (_wc1 (sh/write-atomic (sh/path-join d "check.py") (py-checks) nil))
+           (_wc2 (sh/write-atomic (sh/path-join d "check.js") (js-checks) nil))
+           (py-out (sh/path-join d "out_py"))
+           (nd-out (sh/path-join d "out_nd"))
+           (wm-out (sh/path-join d "out_wm"))
+           (b-py (bld/build-slice-target (sh/path-join d "abi_py.sexp") py-out adir py nd))
+           (b-nd (bld/build-slice-target (sh/path-join d "abi_nd.sexp") nd-out adir py nd))
+           (b-wm (bld/build-slice-target (sh/path-join d "abi_wm.sexp") wm-out adir py nd))
+           (built (and (at b-py 0) (at b-nd 0) (at b-wm 0))))
+      (if (not (chk built "abi: one kernel source builds for python, node, and wasm (spilled output included)"))
+        (progn (print-err (cat "abi build: " (at b-py 1) " / " (at b-nd 1) " / " (at b-wm 1))) nil)
+        (let* ((r-py (sh/exec-cmd (list py (sh/path-join d "check.py") py-out) ""))
+               (r-js (sh/exec-cmd (list nd (sh/path-join d "check.js")
+                                        (sh/path-join nd-out "abi_nd.js")
+                                        (sh/path-join wm-out "abi_wm.cjs")) ""))
+               (sp-py (at (sp/parse-slice-spec (spec-text "abi_py" "python")) 1))
+               (sp-nd (at (sp/parse-slice-spec (spec-text "abi_nd" "node")) 1))
+               (sp-wm (at (sp/parse-slice-spec (spec-text "abi_wm" "wasm")) 1))
+               (v-py (vrf/run-diff-fuzz py sp-py py-out d "abi_ref" 60))
+               (v-nd (vrf/run-diff-fuzz nd sp-nd nd-out d "abi_ref" 60))
+               (v-wm (vrf/run-diff-fuzz nd sp-wm wm-out d "abi_ref" 60))
+               (pyi (sh/read-file-or (sh/path-join py-out "abi_py.pyi") ""))
+               (dts (sh/read-file-or (sh/path-join nd-out "abi_nd.d.ts") ""))
+               (wdts (sh/read-file-or (sh/path-join wm-out "abi_wm.d.ts") ""))
+               (abin (at (bld/resolve-alien-tools adir) 1))
+               (xa (sh/exec-cmd
+                     (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
+                           "--allow-extern-c" "--allow-static-mut"
+                           "--file" (sh/path-join py-out "abi_py_pybridge.als")
+                           "--out-obj" (sh/path-join d "py_a64.o")) ""))
+               (xb (sh/exec-cmd
+                     (list abin "--alien-s" "--target" "aarch64-apple-darwin" "-O2"
+                           "--allow-extern-c" "--allow-static-mut"
+                           "--file" (sh/path-join nd-out "abi_nd_nodebridge.als")
+                           "--out-obj" (sh/path-join d "nd_mac.o")) "")))
+          (and (spec-checks)
+               (chk (and (fx= (at r-py 0) 0) (s/contains (at r-py 1) "ABI_PY_OK"))
+                    "abi python: lists, pairs, unchanged identity, spilled args, surrogates, layout errors")
+               (chk (and (fx= (at r-js 0) 0) (s/contains (at r-js 1) "ABI_JS_OK"))
+                    "abi node+wasm: the same shapes, with lone surrogates refused and U+FFFD kept")
+               (chk (at v-py 0) "abi verify: python fuzzer draws lists and compares tuples element by element")
+               (chk (and (at v-nd 0) (at v-wm 0))
+                    "abi verify: node and wasm fuzzers cover string[] and pair arrays")
+               (chk (and (s/contains pyi "list[str]") (s/contains pyi "tuple[str, str]")
+                         (s/contains dts "string[]") (s/contains dts "[string, number | bigint]")
+                         (s/contains wdts "string[]") (s/contains wdts "[string, boolean]"))
+                    "abi stubs: pyi and d.ts spell lists and pairs exactly")
+               (chk (and (fx= (at xa 0) 0) (fx= (at xb 0) 0))
+                    "abi bridges: python and node bridges cross-compile to AArch64 Linux and Darwin"))))))
+)

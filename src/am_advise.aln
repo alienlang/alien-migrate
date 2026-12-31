@@ -313,8 +313,8 @@
         ((equal t0 "manifest")
          (cat "Manifest rules (migrate.sexp):\n"
               "- Top-level form: (migrate-slice (name \"...\") (target python|node|wasm) (mode alien-s|alien-lib) ...)\n"
-              "- Valid param types: i64, int, u64, i32, u32, f32, f64, bool, bytes, mut-bytes, str, f32-slice, mut-f32-slice, f64-slice, mut-f64-slice, i64-slice, mut-i64-slice.\n"
-              "- Valid return types: i64, int, u64, i32, u32, f32, f64, bool, void, err-i64, bytes-out, str-out.\n"
+              "- Valid param types: i64, int, u64, i32, u32, f32, f64, bool, bytes, mut-bytes, str, str-list, f32-slice, mut-f32-slice, f64-slice, mut-f64-slice, i64-slice, mut-i64-slice.\n"
+              "- Valid return types: i64, int, u64, i32, u32, f32, f64, bool, void, err-i64, bytes-out, str-out, str-list-out, (pair <str-out|i64|bool> <str-out|i64|bool>); see docs/abi.md for layouts, (unchanged-from <str-param>), and what stays unsupported.\n"
               "- Never put leading underscores in slice or fn names; avoid Python/JS/C/wrapper keywords (then, BACKEND, memory, etc.).\n"
               "- (gil-release t) is rejected on writable mut-* buffer parameters.\n"
               "- Include (fallback-env \"ALIEN_MIGRATE_FALLBACK\") on python/node (omitted on wasm) and (verify-ir t).\n"))
@@ -322,7 +322,7 @@
          (cat "Typed Alien-S (.als) optimization rules:\n"
               "- Zero GC, zero libc, zero TLS, zero C compiler (100% Pure Alien-S abi3/N-API/wasm32 bridges).\n"
               "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF, and Wasm32.\n"
-              "- Use (return bytes-out) or (return str-out) for generated variable-length byte/UTF-8 returns without hand-written custom-als bridges.\n"
+              "- Use bytes-out/str-out for variable-length returns, str-list/str-list-out for a flat list of strings, and (pair A B) for exactly two values (docs/abi.md); no custom-als bridge needed.\n"
               "- Pass caller-owned scratch slices instead of (local-buf ...) inside framed functions that call-leaf.\n"
               "- Use explicit iterative stacks for nested parsers to avoid worker-thread stack overflow.\n"))
         ((equal t0 "alien-lib")

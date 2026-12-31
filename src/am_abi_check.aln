@@ -135,7 +135,7 @@
   (def- ret-ty-ok-p ((mode str) (rty str) (hdr-rty str)) -> bool
     (cond
       ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")
-           (equal rty "bytes-out") (equal rty "str-out")) (equal hdr-rty "int64_t"))
+           (sp/ret-out-buf-p rty)) (equal hdr-rty "int64_t"))
       ((equal rty "u64") (equal hdr-rty "uint64_t"))
       ((equal rty "i32") (equal hdr-rty "int32_t"))
       ((equal rty "u32") (equal hdr-rty "uint32_t"))
@@ -152,7 +152,7 @@
   (def- expected-ret-desc ((mode str) (rty str)) -> str
     (cond
       ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")
-           (equal rty "bytes-out") (equal rty "str-out")) "int64_t")
+           (sp/ret-out-buf-p rty)) "int64_t")
       ((equal rty "u64") "uint64_t")
       ((equal rty "i32") "int32_t")
       ((equal rty "u32") "uint32_t")
@@ -177,6 +177,8 @@
                  ((equal ty "f64") (cons "double" acc))
                  ((equal ty "bool") (cons (if (equal mode "alien-lib") "bool" "int64_t") acc))
                  ((or (equal ty "bytes") (equal ty "str")) (cons "size_t|int64_t" (cons "const uint8_t *" acc)))
+                 ((equal ty "str-list")
+                  (cons "int64_t" (cons "const int64_t *" (cons "size_t|int64_t" (cons "const uint8_t *" acc)))))
                  ((equal ty "mut-bytes") (cons "size_t|int64_t" (cons "uint8_t *" acc)))
                  ((equal ty "f32-slice") (cons "size_t|int64_t" (cons "const float *" acc)))
                  ((equal ty "mut-f32-slice") (cons "size_t|int64_t" (cons "float *" acc)))
@@ -210,7 +212,9 @@
            (s/starts-with sym "napi_")
            (equal sym "malloc")
            (equal sym "calloc")
-           (equal sym "free")))
+           (equal sym "free")
+           (equal sym "memcpy")
+           (equal sym "memchr")))
       (t
        (or (equal sym (cat "PyInit_" ext-mod))
            (s/starts-with sym "PyInit_")
@@ -248,6 +252,15 @@
           (equal sym "PyExc_OverflowError")
           (equal sym "PyExc_RuntimeError")
           (equal sym "PyExc_IndexError")
+          (equal sym "PyList_Size")
+          (equal sym "PyList_GetItem")
+          (equal sym "PyList_New")
+          (equal sym "PyList_SetItem")
+          (equal sym "PyList_Type")
+          (equal sym "PyTuple_New")
+          (equal sym "PyTuple_SetItem")
+          (equal sym "Py_DecRef")
+          (equal sym "memcpy")
           (equal sym "PyBytes_Type")
           (equal sym "_Py_NoneStruct")))))
 
@@ -401,7 +414,7 @@
                  (hdr-ps (at d 1))
                  (rty (sp/fnspec-ret f))
                  (base-ps (expand-expected-params mode (sp/fnspec-params f) nil))
-                 (exp-ps (if (or (equal rty "bytes-out") (equal rty "str-out"))
+                 (exp-ps (if (sp/ret-out-buf-p rty)
                            (append base-ps (list "uint8_t *" "size_t|int64_t"))
                            base-ps)))
             (cond

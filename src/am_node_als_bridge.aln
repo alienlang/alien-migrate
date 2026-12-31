@@ -78,6 +78,7 @@
         ((equal ty "f32") (cat "(p" si " f32)"))
         ((equal ty "f64") (cat "(p" si " f64)"))
         ((equal ty "bool") (if (equal mode "alien-lib") (cat "(p" si " u8)") (cat "(p" si " i64)")))
+        ((equal ty "str-list") (cat "(p" si " i64) (l" si " i64) (o" si " i64) (q" si " i64)"))
         ((or (equal ty "str") (buf-param-p ty)) (cat "(p" si " i64) (l" si " i64)"))
         (t (cat "(p" si " i64)")))))
 
@@ -92,7 +93,7 @@
   (def- ret-extc-ty ((mode str) (ret str)) -> str
     (cond
       ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")
-           (equal ret "bytes-out") (equal ret "str-out")) "i64")
+           (sp/ret-out-buf-p ret)) "i64")
       ((equal ret "u64") "u64")
       ((equal ret "i32") "i32")
       ((equal ret "u32") "u32")
@@ -104,7 +105,31 @@
 
   ;; True when return type uses the generated output-buffer retry protocol.
   (def- out-buf-ret-p ((ret str)) -> bool
-    (or (equal ret "bytes-out") (equal ret "str-out")))
+    (sp/ret-out-buf-p ret))
+
+  ;; Numeric kind code the generated pair materializer expects for one pair component.
+  (def- pair-kind ((ty str)) -> str
+    (cond ((equal ty "str-out") "0") ((equal ty "bool") "2") (t "1")))
+
+  ;; Integer-register words the parameters in ps take before the output buffer (FP params take none).
+  ;; The compiler keeps stack objects out of spilled extern-c slots, so six or more words need a heap buffer.
+  (def- int-words ((ps (list sp/ParamSpec)) (acc i64)) -> i64
+    (if (null ps)
+      acc
+      (let ((ty (sp/paramspec-ty (car ps))))
+        (int-words (cdr ps)
+          (fx+ acc (cond
+                     ((or (equal ty "f32") (equal ty "f64")) 0)
+                     ((equal ty "str-list") 4)
+                     ((or (equal ty "str") (buf-param-p ty)) 2)
+                     (t 1)))))))
+
+  ;; Index of parameter nm in ps, counting from idx, or -1 when ps has no such parameter.
+  (def- param-index-of ((ps (list sp/ParamSpec)) (nm str) (idx i64)) -> i64
+    (cond
+      ((null ps) -1)
+      ((equal (sp/paramspec-name (car ps)) nm) idx)
+      (t (param-index-of (cdr ps) nm (fx+ idx 1)))))
 
   ;; Maps a validated err-exc short name to a Node-API throw kind (0=Error, 1=TypeError, 2=RangeError).
   (def- exc-throw-kind ((exc str)) -> str
@@ -164,7 +189,14 @@
       "(extern-c np_throw_range ((env i64) (code i64) (msg (ptr u8))) -> i32 \"napi_throw_range_error\")\n"
       "(extern-c np_malloc ((n i64)) -> (ptr void mut) \"malloc\")\n"
       "(extern-c np_calloc ((nelem i64) (elsize i64)) -> (ptr void mut) \"calloc\")\n"
-      "(extern-c np_free ((p (ptr void mut))) -> void \"free\")\n\n"))
+      "(extern-c np_get_utf16 ((env i64) (val i64) (buf c-ptr) (bsz i64) (out (ptr i64 mut))) -> i32 \"napi_get_value_string_utf16\")\n"
+      "(extern-c np_is_array ((env i64) (val i64) (out (ptr u8 mut))) -> i32 \"napi_is_array\")\n"
+      "(extern-c np_array_len ((env i64) (val i64) (out (ptr u32 mut))) -> i32 \"napi_get_array_length\")\n"
+      "(extern-c np_get_elem ((env i64) (val i64) (i u32) (out (ptr i64 mut))) -> i32 \"napi_get_element\")\n"
+      "(extern-c np_mk_array ((env i64) (n i64) (out (ptr i64 mut))) -> i32 \"napi_create_array_with_length\")\n"
+      "(extern-c np_set_elem ((env i64) (val i64) (i u32) (v i64)) -> i32 \"napi_set_element\")\n"
+      "(extern-c np_free ((p i64)) -> void \"free\")\n"
+      "(extern-c np_memchr ((p i64) (c i32) (n i64)) -> i64 \"memchr\")\n\n"))
 
   ;; Emits per-parameter error const-cstr constants for one export.
   (def- emit-param-errs ((si str) (ps (list sp/ParamSpec)) (j i64) (acc (list str))) -> (list str)
@@ -182,6 +214,7 @@
                     ((or (equal ty "f32") (equal ty "f64")) (cat "expected number for '" pnm "'"))
                     ((equal ty "bool") (cat "expected boolean for '" pnm "'"))
                     ((equal ty "str") (cat "expected string for '" pnm "'"))
+                    ((equal ty "str-list") (cat "expected string[] for '" pnm "'"))
                     ((or (equal ty "bytes") (equal ty "mut-bytes"))
                      (cat "expected Buffer or Uint8Array/Int8Array for '" pnm "'"))
                     ((or (equal ty "f32-slice") (equal ty "mut-f32-slice"))
@@ -395,6 +428,195 @@
       "                  (progn (ptr-put-i64! out2 0 d0) (ptr-put-i64! out2 1 l0) (return 1)))))))))\n"
       "    (return (call-leaf am-throw env 1 msg))))\n\n"))
 
+  ;; Emits string[] tape extraction plus the lone-surrogate refusal (docs/abi.md).
+  (def- emit-helpers-str-list () -> str
+    (cat
+      "(const-cstr am_e_str_list_cap \"str-list argument exceeds ABI cap (16777216 strings or 256 MiB of UTF-8)\")\n"
+      "(const-cstr am_e_out_layout \"kernel returned a malformed str-list-out/pair buffer\")\n"
+      "(const-cstr am_e_lone_surr \"lone UTF-16 surrogate in string argument: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\")\n"
+      "\n"
+      "(def- am-word ((p (ptr u8 mut) :borrowed) (off i64)) -> i64\n"
+      "  (let ((v i64 0) (i i64 0))\n"
+      "    (while (< i 8)\n"
+      "      (set! v (bit-or v (shl (ptr-load-u8 p (+ off i)) (* i 8))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return v)))\n"
+      "\n"
+      "(def- am-has-fffd ((addr i64) (n i64)) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< (+ i 2) n)\n"
+      "      (let ((h i64 (np_memchr (+ addr i) 239 (- n i))))\n"
+      "        (if (= h 0) (return 0))\n"
+      "        (set! i (- h addr))\n"
+      "        (let ((s (slice u8) (slice-from-addr addr n)))\n"
+      "          (if (and (< (+ i 2) n) (= (at s (+ i 1)) 191) (= (at s (+ i 2)) 189))\n"
+      "            (return 1)))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (return 0)))\n"
+      "\n"
+      "(def- am-js-lone-surr ((env i64) (val i64)) -> i64\n"
+      "  (alloca-fixed ulen (array i64 1) :align 8\n"
+      "    (if (!= (np_get_utf16 env val 0 0 ulen) 0) (return 1))\n"
+      "    (let ((n i64 (ptr-load-i64 ulen 0)))\n"
+      "      (if (< n 0) (return 1))\n"
+      "      (let ((ub (ptr u16 mut) (ptr-cast (np_malloc (* (+ n 1) 2)) (ptr u16 mut))))\n"
+      "        (if (ptr-null? ub) (return 1))\n"
+      "        (let ((bad i64 0))\n"
+      "          (if (!= (np_get_utf16 env val (ptr-cast ub c-ptr) (+ n 1) ulen) 0)\n"
+      "            (set! bad 1)\n"
+      "            (let ((i i64 0))\n"
+      "              (while (< i n)\n"
+      "                (let ((cu i64 (ptr-load-u16 ub i)))\n"
+      "                  (cond\n"
+      "                    ((and (>= cu 55296) (<= cu 56319))\n"
+      "                     (if (and (< (+ i 1) n) (>= (ptr-load-u16 ub (+ i 1)) 56320)\n"
+      "                              (<= (ptr-load-u16 ub (+ i 1)) 57343))\n"
+      "                       (set! i (+ i 2))\n"
+      "                       (progn (set! bad 1) (break))))\n"
+      "                    ((and (>= cu 56320) (<= cu 57343)) (progn (set! bad 1) (break)))\n"
+      "                    (t (set! i (+ i 1))))))))\n"
+      "          (np_free (ptr-addr ub))\n"
+      "          (return bad))))))\n"
+      "\n"
+      "(def- am-check-js-str ((env i64) (val i64) (addr i64) (n i64)) -> i64\n"
+      "  (if (= (call-leaf am-has-fffd addr n) 0) (return 1))\n"
+      "  (if (= (call-leaf am-js-lone-surr env val) 0) (return 1))\n"
+      "  (return (call-leaf am-throw env 2 am_e_lone_surr)))\n"
+      "\n"
+      "(def- am-get-str-list ((env i64) (obj i64) (out4 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
+      "  (alloca-fixed fl (array u8 1) :align 1\n"
+      "    (alloca-fixed ln (array u32 1) :align 4\n"
+      "      (alloca-fixed el (array i64 1) :align 8\n"
+      "        (alloca-fixed ty (array i32 1) :align 4\n"
+      "          (alloca-fixed sl (array i64 1) :align 8\n"
+      "            (if (or (!= (np_is_array env obj fl) 0) (= (ptr-load-u8 fl 0) 0))\n"
+      "              (return (call-leaf am-throw env 1 msg)))\n"
+      "            (if (!= (np_array_len env obj ln) 0) (return 0))\n"
+      "            (let ((cnt i64 (ptr-load-u32 ln 0)))\n"
+      "              (if (> cnt 16777216)\n"
+      "                (return (call-leaf am-throw env 2 am_e_str_list_cap)))\n"
+      "              (let ((offs (ptr i64 mut) (ptr-cast (np_calloc (+ cnt 1) 8) (ptr i64 mut))))\n"
+      "                (if (ptr-null? offs) (return (call-leaf am-throw env 0 am_e_oom)))\n"
+      "                (let ((vals (ptr i64 mut)\n"
+      "                        (ptr-cast (np_calloc (if (> cnt 0) cnt 1) 8) (ptr i64 mut))))\n"
+      "                  (if (ptr-null? vals)\n"
+      "                    (progn (np_free (ptr-addr offs))\n"
+      "                           (return (call-leaf am-throw env 0 am_e_oom))))\n"
+      "                  (let ((total i64 0) (i i64 0))\n"
+      "                    (while (< i cnt)\n"
+      "                      (if (!= (np_get_elem env obj i el) 0)\n"
+      "                        (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals)) (return 0)))\n"
+      "                      (if (or (!= (np_typeof env (ptr-load-i64 el 0) ty) 0)\n"
+      "                              (!= (ptr-load-i32 ty 0) 4)\n"
+      "                              (!= (np_get_str env (ptr-load-i64 el 0) (null-ptr (ptr u8 mut)) 0 sl) 0))\n"
+      "                        (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals))\n"
+      "                               (return (call-leaf am-throw env 1 msg))))\n"
+      "                      (let ((l i64 (ptr-load-i64 sl 0)))\n"
+      "                        (if (or (< l 0) (> l (- 268435456 total)))\n"
+      "                          (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals))\n"
+      "                                 (return (call-leaf am-throw env 2 am_e_str_list_cap))))\n"
+      "                        (ptr-put-i64! vals i (ptr-load-i64 el 0))\n"
+      "                        (set! total (+ total l))\n"
+      "                        (ptr-put-i64! offs (+ i 1) total)\n"
+      "                        (set! i (+ i 1))))\n"
+      "                    (let ((tape (ptr u8 mut) (ptr-cast (np_calloc 1 (+ total 1)) (ptr u8 mut))))\n"
+      "                      (if (ptr-null? tape)\n"
+      "                        (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals))\n"
+      "                               (return (call-leaf am-throw env 0 am_e_oom))))\n"
+      "                      (set! i 0)\n"
+      "                      (while (< i cnt)\n"
+      "                        (let ((want i64 (- (ptr-load-i64 offs (+ i 1)) (ptr-load-i64 offs i))))\n"
+      "                          (if (or (!= (np_get_str env (ptr-load-i64 vals i)\n"
+      "                                                 (ptr-add tape (ptr-load-i64 offs i))\n"
+      "                                                 (+ want 1) sl) 0)\n"
+      "                                  (!= (ptr-load-i64 sl 0) want))\n"
+      "                            (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals))\n"
+      "                                   (np_free (ptr-addr tape))\n"
+      "                                   (return (call-leaf am-throw env 0 am_e_out_layout))))\n"
+      "                          (if (= (call-leaf am-check-js-str env (ptr-load-i64 vals i)\n"
+      "                                            (+ (ptr-addr tape) (ptr-load-i64 offs i)) want) 0)\n"
+      "                            (progn (np_free (ptr-addr offs)) (np_free (ptr-addr vals))\n"
+      "                                   (np_free (ptr-addr tape)) (return 0)))\n"
+      "                          (set! i (+ i 1))))\n"
+      "                      (np_free (ptr-addr vals))\n"
+      "                      (ptr-put-i64! out4 0 (ptr-addr tape))\n"
+      "                      (ptr-put-i64! out4 1 total)\n"
+      "                      (ptr-put-i64! out4 2 (ptr-addr offs))\n"
+      "                      (ptr-put-i64! out4 3 (+ cnt 1))\n"
+      "                      (return 1))))))))))))\n"))
+
+  ;; Emits str-list-out and pair materializers, which validate the layout before building values.
+  (def- emit-helpers-out-layouts () -> str
+    (cat
+      "(def- am-mk-str-list ((env i64) (buf (ptr u8 mut) :borrowed) (n i64)\n"
+      "                      (outp (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (< n 16) (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "  (let* ((cnt i64 (call-leaf am-word buf 0))\n"
+      "         (hdr i64 (+ 16 (* cnt 8))))\n"
+      "    (if (or (< cnt 0) (> cnt 16777216) (> hdr n) (!= (call-leaf am-word buf 8) 0))\n"
+      "      (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "    (let ((i i64 0))\n"
+      "      (while (< i cnt)\n"
+      "        (let ((a i64 (call-leaf am-word buf (+ 8 (* i 8))))\n"
+      "              (b i64 (call-leaf am-word buf (+ 16 (* i 8)))))\n"
+      "          (if (or (< a 0) (< b a) (> b (- n hdr)))\n"
+      "            (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "          (set! i (+ i 1))))\n"
+      "      (if (!= (call-leaf am-word buf (+ 8 (* cnt 8))) (- n hdr))\n"
+      "        (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "      (alloca-fixed el (array i64 1) :align 8\n"
+      "        (if (!= (np_mk_array env cnt outp) 0)\n"
+      "          (progn (ptr-put-i64! outp 0 0) (return (call-leaf am-throw env 0 am_e_box))))\n"
+      "        (set! i 0)\n"
+      "        (while (< i cnt)\n"
+      "          (let ((a i64 (call-leaf am-word buf (+ 8 (* i 8))))\n"
+      "                (b i64 (call-leaf am-word buf (+ 16 (* i 8)))))\n"
+      "            (if (= (call-leaf am-utf8-valid (ptr-add buf (+ hdr a)) (- b a)) 0)\n"
+      "              (progn (ptr-put-i64! outp 0 0) (return (call-leaf am-throw env 1 am_e_utf8))))\n"
+      "            (if (or (!= (np_mk_str_utf8 env (ptr-add buf (+ hdr a)) (- b a) el) 0)\n"
+      "                    (!= (np_set_elem env (ptr-load-i64 outp 0) i (ptr-load-i64 el 0)) 0))\n"
+      "              (progn (ptr-put-i64! outp 0 0) (return (call-leaf am-throw env 0 am_e_box))))\n"
+      "            (set! i (+ i 1))))\n"
+      "        (return 1)))))\n"
+      "\n"
+      "(def- am-mk-pair-comp ((env i64) (buf (ptr u8 mut) :borrowed)\n"
+      "                       (outp (ptr i64 mut) :borrowed) (kind i64) (word i64)\n"
+      "                       (off i64) (slen i64)) -> i64\n"
+      "  (if (= kind 0)\n"
+      "    (progn\n"
+      "      (if (= (call-leaf am-utf8-valid (ptr-add buf off) slen) 0)\n"
+      "        (return (call-leaf am-throw env 1 am_e_utf8)))\n"
+      "      (if (!= (np_mk_str_utf8 env (ptr-add buf off) slen outp) 0)\n"
+      "        (return (call-leaf am-throw env 0 am_e_box)))\n"
+      "      (return 1)))\n"
+      "  (if (= kind 2)\n"
+      "    (progn\n"
+      "      (if (!= (np_mk_bool env (if (= word 0) 0 1) outp) 0)\n"
+      "        (return (call-leaf am-throw env 0 am_e_box)))\n"
+      "      (return 1)))\n"
+      "  (if (!= (call-leaf am-mk-i64 env word outp) 0)\n"
+      "    (return (call-leaf am-throw env 0 am_e_box)))\n"
+      "  (return 1))\n"
+      "\n"
+      "(def- am-mk-pair ((env i64) (buf (ptr u8 mut) :borrowed) (n i64) (ka i64) (kb i64)\n"
+      "                  (outp (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (< n 16) (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "  (let* ((wa i64 (call-leaf am-word buf 0))\n"
+      "         (wb i64 (call-leaf am-word buf 8))\n"
+      "         (la i64 (if (= ka 0) wa 0))\n"
+      "         (lb i64 (if (= kb 0) wb 0)))\n"
+      "    (if (or (< la 0) (< lb 0) (> la (- n 16)) (!= lb (- (- n 16) la)))\n"
+      "      (return (call-leaf am-throw env 0 am_e_out_layout)))\n"
+      "    (alloca-fixed va (array i64 1) :align 8\n"
+      "      (alloca-fixed vb (array i64 1) :align 8\n"
+      "        (if (= (call-leaf am-mk-pair-comp env buf va ka wa 16 la) 0) (return 0))\n"
+      "        (if (= (call-leaf am-mk-pair-comp env buf vb kb wb (+ 16 la) lb) 0) (return 0))\n"
+      "        (if (or (!= (np_mk_array env 2 outp) 0)\n"
+      "                (!= (np_set_elem env (ptr-load-i64 outp 0) 0 (ptr-load-i64 va 0)) 0)\n"
+      "                (!= (np_set_elem env (ptr-load-i64 outp 0) 1 (ptr-load-i64 vb 0)) 0))\n"
+      "          (progn (ptr-put-i64! outp 0 0) (return (call-leaf am-throw env 0 am_e_box))))\n"
+      "        (return 1)))))\n"))
+
   ;; Formats the Alien-S kernel call argument list for ps.
   (def- fmt-kcall-args ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
     (if (null ps)
@@ -402,31 +624,52 @@
       (let* ((ty (sp/paramspec-ty (car ps)))
              (si (str idx))
              (frag (cond
+                     ((equal ty "str-list") (cat "p_" si " l_" si " o_" si " q_" si))
                      ((or (equal ty "str") (buf-param-p ty)) (cat "p_" si " l_" si))
                      (t (cat "v_" si)))))
         (fmt-kcall-args (cdr ps) (fx+ idx 1) (cons frag acc)))))
 
-  ;; Emits Node-API boxing statement for bytes-out or str-out checking status fail-closed.
-  (def- emit-napi-outbuf-box ((ret str) (ptr-e str) (cptr-e str) (len-e str)) -> str
-    (if (equal ret "str-out")
-      (cat "(if (= (call-leaf am-utf8-valid " ptr-e " " len-e ") 0)\n"
-           "  (call-leaf am-throw env 1 am_e_utf8)\n"
-           "  (if (!= (np_mk_str_utf8 env " cptr-e " " len-e " am_outp) 0)\n"
-           "    (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box))))")
-      (cat "(if (!= (np_mk_buf_copy env " len-e " " cptr-e " 0 am_outp) 0)\n"
-           "  (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box)))")))
+  ;; Emits Node-API boxing for one output-buffer result, checking status and UTF-8 fail-closed.
+  (def- emit-napi-outbuf-box ((f sp/FnSpec) (ptr-e str) (len-e str)) -> str
+    (let ((ret (sp/fnspec-ret f)))
+      (cond
+        ((equal ret "str-list-out")
+         (cat "(call-leaf am-mk-str-list env " ptr-e " " len-e " am_outp)"))
+        ((equal ret "pair")
+         (cat "(call-leaf am-mk-pair env " ptr-e " " len-e " "
+              (pair-kind (sp/fnspec-ret-a f)) " " (pair-kind (sp/fnspec-ret-b f)) " am_outp)"))
+        ((equal ret "str-out")
+         (cat "(if (= (call-leaf am-utf8-valid " ptr-e " " len-e ") 0)\n"
+              "  (call-leaf am-throw env 1 am_e_utf8)\n"
+              "  (if (!= (np_mk_str_utf8 env " ptr-e " " len-e " am_outp) 0)\n"
+              "    (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box))))"))
+        (t
+         (cat "(if (!= (np_mk_buf_copy env " len-e " " ptr-e " 0 am_outp) 0)\n"
+              "  (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box)))")))))
 
-  ;; Emits output-buffer fast-path (2048 B stack) + single retry (malloc <= 256 MiB) for bytes-out/str-out.
+  ;; Wraps core result handling with the opt-in unchanged signal: -1 returns the original string value.
+  (def- wrap-unchanged ((unch-idx i64) (res str) (core str)) -> str
+    (if (fx< unch-idx 0)
+      core
+      (cat "(if (= " res " -1) (ptr-put-i64! am_outp 0 a_" (str unch-idx) ")\n  " core ")")))
+
+  ;; Emits the 2048 B first attempt plus a single heap retry (<= 256 MiB) for output-buffer returns.
+  ;; Six or more integer words before the buffer put it in a spilled slot, where the compiler refuses
+  ;; stack objects, so those signatures take their first buffer from the heap instead of failing to build.
   (def- emit-outbuf-call-body ((f sp/FnSpec) (si str) (mode str) (args str)) -> str
-    (let* ((ret (sp/fnspec-ret f))
-           (ek (exc-throw-kind (sp/fnspec-err-exc f)))
+    (let* ((ek (exc-throw-kind (sp/fnspec-err-exc f)))
+           (unch-idx (if (fx> (len (sp/fnspec-unchanged-from f)) 0)
+                       (param-index-of (sp/fnspec-params f) (sp/fnspec-unchanged-from f) 0)
+                       -1))
+           (spilled (fx>= (int-words (sp/fnspec-params f) 0) 6))
            (c1-args (if (fx> (len args) 0) (cat args " am_ob 2048") "am_ob 2048"))
            (c2-args (if (fx> (len args) 0) (cat args " am_hb am_need") "am_hb am_need"))
-           (box1 (emit-napi-outbuf-box ret "am_ob" "am_ob" "am_res"))
-           (box2 (emit-napi-outbuf-box ret "am_hb" "am_hb" "am_res2"))
-           (handle2 (cat "(if (< am_res2 0) (call-leaf am-throw-i64 env " ek " am_e_ret_" si " am_res2)\n"
-                         "  (if (> am_res2 am_need) (call-leaf am-throw env 0 am_e_out_retry)\n"
-                         "    " box2 "))"))
+           (box1 (emit-napi-outbuf-box f "am_ob" "am_res"))
+           (box2 (emit-napi-outbuf-box f "am_hb" "am_res2"))
+           (handle2 (wrap-unchanged unch-idx "am_res2"
+                      (cat "(if (< am_res2 0) (call-leaf am-throw-i64 env " ek " am_e_ret_" si " am_res2)\n"
+                           "  (if (> am_res2 am_need) (call-leaf am-throw env 0 am_e_out_retry)\n"
+                           "    " box2 "))")))
            (post2 (if (equal mode "alien-lib")
                     (cat "(let ((am_ep2 i64 (am_lib_last_err)))\n"
                          "  (if (!= (call-leaf am-cstr-nonempty am_ep2) 0)\n"
@@ -439,18 +682,23 @@
                   "  (let* ((am_need i64 am_res) (am_hb (ptr u8 mut) (ptr-cast (np_calloc 1 am_need) (ptr u8 mut))))\n"
                   "    (if (ptr-null? am_hb)\n"
                   "      (call-leaf am-throw env 0 am_e_oom)\n"
-                  "      (progn (let ((am_res2 i64 (am_kfn_" si " " c2-args "))) " post2 ") (np_free (ptr-cast am_hb (ptr void mut)))))))"))
-           (handle1 (cat "(if (< am_res 0) (call-leaf am-throw-i64 env " ek " am_e_ret_" si " am_res)\n"
-                         "  (if (<= am_res 2048) " box1 "\n"
-                         "    " retry-branch "))"))
+                  "      (progn (let ((am_res2 i64 (am_kfn_" si " " c2-args "))) " post2 ") (np_free (ptr-addr am_hb))))))"))
+           (handle1 (wrap-unchanged unch-idx "am_res"
+                      (cat "(if (< am_res 0) (call-leaf am-throw-i64 env " ek " am_e_ret_" si " am_res)\n"
+                           "  (if (<= am_res 2048) " box1 "\n"
+                           "    " retry-branch "))")))
            (post1 (if (equal mode "alien-lib")
                     (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
                          "  (if (!= (call-leaf am-cstr-nonempty am_ep) 0)\n"
                          "    (call-leaf am-throw-p env am_ep)\n"
                          "    " handle1 "))")
-                    handle1)))
-      (cat "(alloca-fixed am_ob (array u8 2048) :align 16\n"
-           "  (let ((am_res i64 (am_kfn_" si " " c1-args "))) " post1 "))")))
+                    handle1))
+           (inner (cat "(let ((am_res i64 (am_kfn_" si " " c1-args "))) " post1 ")")))
+      (if spilled
+        (cat "(let ((am_ob (ptr u8 mut) (ptr-cast (np_calloc 1 2048) (ptr u8 mut))))\n"
+             "  (if (ptr-null? am_ob) (call-leaf am-throw env 0 am_e_oom)\n"
+             "    (progn " inner " (np_free (ptr-addr am_ob)))))")
+        (cat "(alloca-fixed am_ob (array u8 2048) :align 16\n  " inner ")"))))
 
   ;; Emits the innermost kernel invocation, alien-lib error check, and Node-API return boxing.
   (def- emit-kernel-call-body ((f sp/FnSpec) (fidx i64) (mode str)) -> str
@@ -572,10 +820,21 @@
                 "          (if (ptr-null? hb_" si ")\n"
                 "            (call-leaf am-throw env 0 am_e_oom)\n"
                 "            (progn\n"
-                "              (if (= (np_get_str env a_" si " hb_" si " (+ l_" si " 1) sl_" si ") 0)\n"
+                "              (if (and (= (np_get_str env a_" si " hb_" si " (+ l_" si " 1) sl_" si ") 0) (!= (call-leaf am-check-js-str env a_" si " (ptr-addr hb_" si ") l_" si ") 0))\n"
                 "                (let ((p_" si " i64 (ptr-addr hb_" si ")))\n"
                 "                  " rest "))\n"
-                "              (np_free (ptr-cast hb_" si " (ptr void mut))))))))))"))
+                "              (np_free (ptr-addr hb_" si ")))))))))"))
+          ((equal ty "str-list")
+           (cat "(alloca-fixed lh_" si " (array i64 4) :align 8\n"
+                "  (if (!= (call-leaf am-get-str-list env a_" si " lh_" si " " emsg ") 0)\n"
+                "    (progn\n"
+                "      (let* ((p_" si " i64 (ptr-load-i64 lh_" si " 0))\n"
+                "             (l_" si " i64 (ptr-load-i64 lh_" si " 1))\n"
+                "             (o_" si " i64 (ptr-load-i64 lh_" si " 2))\n"
+                "             (q_" si " i64 (ptr-load-i64 lh_" si " 3)))\n"
+                "        " rest ")\n"
+                "      (np_free (ptr-load-i64 lh_" si " 0))\n"
+                "      (np_free (ptr-load-i64 lh_" si " 2)))))"))
           ((or (equal ty "bytes") (equal ty "mut-bytes"))
            (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
                 "  (if (!= (call-leaf am-get-bytes-arg env a_" si " bi_" si " " emsg ") 0)\n"
@@ -715,7 +974,9 @@
                           "  (c-struct AmCbs " cfields ")\n"
                           "  (" cinits ") :ro)\n\n"
                           (emit-helpers-core)
-                          (emit-helpers-bufs))
+                          (emit-helpers-bufs)
+                          (emit-helpers-str-list)
+                          (emit-helpers-out-layouts))
                      a3))
            (a5 (emit-all-napifns fs 0 mode a4))
            (a6 (cons (cat "(def am_napi_api_ver () -> i32\n"
