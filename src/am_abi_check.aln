@@ -134,7 +134,8 @@
   ;; Returns acceptable C header return types for manifest return type rty and compilation mode.
   (def- ret-ty-ok-p ((mode str) (rty str) (hdr-rty str)) -> bool
     (cond
-      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")) (equal hdr-rty "int64_t"))
+      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")
+           (equal rty "bytes-out") (equal rty "str-out")) (equal hdr-rty "int64_t"))
       ((equal rty "u64") (equal hdr-rty "uint64_t"))
       ((equal rty "i32") (equal hdr-rty "int32_t"))
       ((equal rty "u32") (equal hdr-rty "uint32_t"))
@@ -150,7 +151,8 @@
   ;; Human-readable expected C return type for error diagnostics.
   (def- expected-ret-desc ((mode str) (rty str)) -> str
     (cond
-      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")) "int64_t")
+      ((or (equal rty "i64") (equal rty "int") (equal rty "err-i64")
+           (equal rty "bytes-out") (equal rty "str-out")) "int64_t")
       ((equal rty "u64") "uint64_t")
       ((equal rty "i32") "int32_t")
       ((equal rty "u32") "uint32_t")
@@ -207,6 +209,7 @@
            (s/starts-with sym "am_g_")
            (s/starts-with sym "napi_")
            (equal sym "malloc")
+           (equal sym "calloc")
            (equal sym "free")))
       (t
        (or (equal sym (cat "PyInit_" ext-mod))
@@ -223,6 +226,11 @@
           (equal sym "PyFloat_FromDouble")
           (equal sym "PyObject_IsTrue")
           (equal sym "PyBool_FromLong")
+          (equal sym "PyBytes_FromStringAndSize")
+          (equal sym "PyUnicode_FromStringAndSize")
+          (equal sym "PyMem_Malloc")
+          (equal sym "PyMem_Calloc")
+          (equal sym "PyMem_Free")
           (equal sym "PyUnicode_AsUTF8AndSize")
           (equal sym "PyUnicode_Type")
           (equal sym "PyType_IsSubtype")
@@ -230,6 +238,7 @@
           (equal sym "PyBuffer_IsContiguous")
           (equal sym "PyBuffer_Release")
           (equal sym "PyErr_Occurred")
+          (equal sym "PyErr_NoMemory")
           (equal sym "PyErr_SetString")
           (equal sym "PyEval_SaveThread")
           (equal sym "PyEval_RestoreThread")
@@ -391,7 +400,10 @@
                  (hdr-ret (at d 0))
                  (hdr-ps (at d 1))
                  (rty (sp/fnspec-ret f))
-                 (exp-ps (expand-expected-params mode (sp/fnspec-params f) nil)))
+                 (base-ps (expand-expected-params mode (sp/fnspec-params f) nil))
+                 (exp-ps (if (or (equal rty "bytes-out") (equal rty "str-out"))
+                           (append base-ps (list "uint8_t *" "size_t|int64_t"))
+                           base-ps)))
             (cond
               ((not (ret-ty-ok-p mode rty hdr-ret))
                (vec nil (cat "ABI mismatch in '" pnm "' ('" cnm "') return type: manifest expects '"

@@ -15,6 +15,7 @@
 (import am_svg :as svg)
 (import am_advise :as adv)
 (import am_mutate :as mut)
+(import am_doctor :as doc)
 (import am_mcp :as mcp)
 
 ;; True when string x appears in allowed flag list xs.
@@ -54,7 +55,8 @@
              (vec nil m (cat "unknown flag: " tok)))
             ((has m tok)
              (vec nil m (cat "duplicate flag: " tok)))
-            ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix") (equal tok "--with-tests"))
+            ((and (or (equal tok "--force") (equal tok "--schemata") (equal tok "--matrix")
+                      (equal tok "--with-tests") (equal tok "--static"))
                   (or (null (cdr args)) (s/starts-with (car (cdr args)) "--")))
              (parse-flags-strict (cdr args) allowed (put m tok "true")))
             ((null (cdr args))
@@ -90,10 +92,10 @@
       (cat "alien-migrate -- Piecemeal codebase-to-Alien migration tool (100% zero-C)\n"
            "Implemented targets: python (default), node (aliases: js, ts), wasm (alias: wasm32)\n\n"
            "Commands:\n"
-           "  scan       --repo <dir> --workload <code> [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
+           "  scan       --repo <dir> [--static | --workload <code>] [--target python|node|wasm] [--pythonpath <p>] [--json <out>] [--python <py>] [--node <node>]\n"
            "  init       --out <dir> [--scan <scan.json>] [--name <slice>] [--target python|node|wasm] [--esm true|false] [--with-tests] [--force]\n"
            "  build      --spec <migrate.sexp> --out <dir> [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
-           "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
+           "  pack       --spec <migrate.sexp> [--out <build-dir> | --assemble-npm <d1,d2,...> | --assemble-py <w1,w2,...>] --dist <dist-dir> [--version <ver>] [--matrix] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  render     --file <src.aln|src.als> [--target python|node|wasm] [--orig <file>] [--out <file>] [--alien-dir <dir>] [--python <py>] [--node <node>]\n"
            "  verify     --spec <migrate.sexp> --out <dir> --ref <mod> [--ref-dir <dir>] [--fuzz-cases <N>] [--python <py>] [--node <node>]\n"
            "  bench      --setup <code> --baseline-stmt <expr> --alien-stmt <expr> [--target python|node|wasm] [--pythonpath <p>] [--rounds <N>] [--inner <N>] [--label <lbl>] [--json <out>] [--python <py>] [--node <node>]\n"
@@ -101,6 +103,7 @@
            "  advise     [--scan <scan.json>] [--bench <bench.json>] [--json <out>]\n"
            "  parity     --dir <work-dir> --fallback-env <ENV> --cmd <shell-cmd>\n"
            "  mutate     --target <file> --test-cmd <cmd> [--build-cmd <cmd>] [--kinds <csv>] [--fn <csv>] [--lines <csv>] [--jobs <N>] [--min-score <BPS>] [--max <N>] [--schemata] [--json <out>] [--sarif <out>] [--pit-bin <bin>]\n"
+           "  doctor     [--alien-dir <dir>] [--python <py>] [--node <node>] [--json <out>]\n"
            "  mcp\n"))
     0))
 
@@ -111,26 +114,38 @@
       (vec t "")
       (vec nil (cat "rendered Python failed compile(): " (s/trim (at r 2)))))))
 
-;; Executes the `scan` subcommand.
+;; Executes the `scan` subcommand (defaults to static leaf-first call-graph scan when --workload is omitted).
 (def- cmd-scan ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
-  (let ((tgt (flag-or m "--target" "python"))
-        (repo (flag-or m "--repo" ""))
-        (wl (flag-or m "--workload" ""))
-        (pp (flag-or m "--pythonpath" ""))
-        (jout (flag-or m "--json" ""))
-        (host-bin (if (node-target-p (flag-or m "--target" "python")) (resolve-node m) (resolve-python m))))
-    (if (or (fx= (len repo) 0) (fx= (len wl) 0))
-      (progn (print-err "scan requires --repo <dir> and --workload <code>") 1)
-      (let ((res (scn/run-scan tgt host-bin repo wl pp)))
-        (if (not (at res 0))
-          (progn (print-err (at res 1)) 1)
-          (let* ((data (at res 2))
-                 (wok (if (fx> (len jout) 0)
-                        (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
-                        t)))
-            (if (not wok)
-              (progn (print-err (cat "failed to write scan JSON: " jout)) 1)
-              (progn (write-stdout (scn/format-scan-report data)) 0))))))))
+  (let* ((tgt (flag-or m "--target" "python"))
+         (repo (flag-or m "--repo" ""))
+         (wl (flag-or m "--workload" ""))
+         (has-st (has m "--static"))
+         (st-r (parse-bool-flag (flag-or m "--static" "false")))
+         (pp (flag-or m "--pythonpath" ""))
+         (jout (flag-or m "--json" ""))
+         (host-bin (if (node-target-p tgt) (resolve-node m) (resolve-python m))))
+    (cond
+      ((fx= (len repo) 0)
+       (progn (print-err "scan requires --repo <dir>") 1))
+      ((not (at st-r 0))
+       (progn (print-err (cat "invalid --static value (expected true|false|yes|no|1|0): " (flag-or m "--static" ""))) 2))
+      ((and (at st-r 1) (fx> (len wl) 0))
+       (progn (print-err "--static cannot be combined with --workload") 2))
+      ((and has-st (not (at st-r 1)) (fx= (len wl) 0))
+       (progn (print-err "--static=false requires --workload <expr>") 2))
+      (t
+       (let ((res (if (or (at st-r 1) (fx= (len wl) 0))
+                    (scn/run-static-scan tgt host-bin repo)
+                    (scn/run-scan tgt host-bin repo wl pp))))
+         (if (not (at res 0))
+           (progn (print-err (at res 1)) 1)
+           (let* ((data (at res 2))
+                  (wok (if (fx> (len jout) 0)
+                         (sh/write-atomic jout (cat (j/encode-pretty data) "\n") nil)
+                         t)))
+             (if (not wok)
+               (progn (print-err (cat "failed to write scan JSON: " jout)) 1)
+               (progn (write-stdout (scn/format-scan-report data)) 0)))))))))
 
 ;; Executes the `build` subcommand.
 (def- cmd-build ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
@@ -370,7 +385,8 @@
 (def- cmd-pack ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((spec-p (flag-or m "--spec" ""))
         (out-d (flag-or m "--out" ""))
-        (asm-csv (flag-or m "--assemble-npm" ""))
+        (asm-npm (flag-or m "--assemble-npm" ""))
+        (asm-py (flag-or m "--assemble-py" ""))
         (dist-d (flag-or m "--dist" ""))
         (ver (flag-or m "--version" "0.1.0"))
         (mat-raw (flag-or m "--matrix" "false"))
@@ -379,11 +395,13 @@
         (nd (resolve-node m)))
     (cond
       ((or (fx= (len spec-p) 0) (fx= (len dist-d) 0)
-           (and (fx= (len out-d) 0) (fx= (len asm-csv) 0)))
-       (progn (print-err "pack requires --spec <manifest> --dist <dist-dir> and either --out <build-dir> or --assemble-npm <d1,d2,...>") 1))
-      ((and (fx> (len asm-csv) 0)
+           (and (fx= (len out-d) 0) (fx= (len asm-npm) 0) (fx= (len asm-py) 0)))
+       (progn (print-err "pack requires --spec <manifest> --dist <dist-dir> and one of --out, --assemble-npm, or --assemble-py") 1))
+      ((and (fx> (len asm-npm) 0) (fx> (len asm-py) 0))
+       (progn (print-err "--assemble-npm and --assemble-py cannot be combined") 2))
+      ((and (or (fx> (len asm-npm) 0) (fx> (len asm-py) 0))
             (or (fx> (len out-d) 0) (equal mat-raw "true") (equal mat-raw "1")))
-       (progn (print-err "--assemble-npm cannot be combined with --out or --matrix") 2))
+       (progn (print-err "--assemble-npm/--assemble-py cannot be combined with --out or --matrix") 2))
       ((not (or (equal mat-raw "true") (equal mat-raw "false") (equal mat-raw "1") (equal mat-raw "0")))
        (progn (print-err (cat "invalid boolean for --matrix: " mat-raw)) 2))
       ((not (sh/file-p spec-p))
@@ -393,8 +411,10 @@
          (if (not (at pr 0))
            (progn (print-err (cat "manifest error: " (at pr 2))) 1)
            (let ((res (cond
-                        ((fx> (len asm-csv) 0)
-                         (pck/pack-assemble-npm (at pr 1) spec-p asm-csv dist-d ver nd))
+                        ((fx> (len asm-npm) 0)
+                         (pck/pack-assemble-npm (at pr 1) spec-p asm-npm dist-d ver nd))
+                        ((fx> (len asm-py) 0)
+                         (pck/pack-assemble-py (at pr 1) spec-p asm-py dist-d ver py))
                         ((or (equal mat-raw "true") (equal mat-raw "1"))
                          (pck/pack-slice-matrix (at pr 1) spec-p out-d dist-d ver adir py nd))
                         (t
@@ -409,6 +429,26 @@
                      (print-err (cat "package published, but writing summary to stdout failed: " (s/trim (str (at wr 1)))
                                      " (published: " (at res 1) ")"))
                      1)))))))))))
+
+;; Executes the `doctor` zero-C toolchain preflight subcommand.
+(def- cmd-doctor ((m (map str str))) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (and (has m "--alien-dir") (fx= (len (get m "--alien-dir")) 0))
+    (progn (print-err "--alien-dir cannot be empty") 2)
+    (let* ((adir (resolve-alien-dir m))
+           (py (resolve-python m))
+           (nd (resolve-node m))
+           (jout (flag-or m "--json" ""))
+           (dr (doc/run-doctor adir py nd))
+           (ok (at dr 0))
+           (info (at dr 1))
+           (wok (if (fx> (len jout) 0)
+                  (sh/write-atomic jout (cat (j/encode-pretty info) "\n") nil)
+                  t)))
+      (if (not wok)
+        (progn (print-err (cat "failed to write doctor JSON: " jout)) 1)
+        (progn
+          (write-stdout (doc/format-doctor-report info))
+          (if ok 0 1))))))
 
 ;; Executes the `scorecard` subcommand (with optional mobile-friendly dark+light SVG output).
 (def- cmd-scorecard ((m (map str str))) -> i64 (!io !fs-ro !fs !try)
@@ -557,9 +597,9 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.5.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.6.0\n") 0))
           ((equal cmd "scan")
-           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--static" "--workload" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "init")
            (let ((pr (parse-flags-strict rest (list "--out" "--scan" "--name" "--target" "--esm" "--with-tests" "--force") (make-map))))
@@ -568,7 +608,7 @@
            (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-build (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "pack")
-           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--assemble-npm" "--dist" "--version" "--matrix" "--alien-dir" "--python" "--node") (make-map))))
+           (let ((pr (parse-flags-strict rest (list "--spec" "--out" "--assemble-npm" "--assemble-py" "--dist" "--version" "--matrix" "--alien-dir" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-pack (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "render")
            (let ((pr (parse-flags-strict rest (list "--file" "--target" "--orig" "--orig-py" "--out" "--alien-dir" "--python" "--node") (make-map))))
@@ -594,6 +634,9 @@
                              "--jobs" "--min-score" "--max" "--schemata" "--json" "--sarif" "--pit-bin")
                        (make-map))))
              (if (at pr 0) (cmd-mutate (at pr 1)) (flag-err (at pr 2)))))
+          ((equal cmd "doctor")
+           (let ((pr (parse-flags-strict rest (list "--alien-dir" "--python" "--node" "--json") (make-map))))
+             (if (at pr 0) (cmd-doctor (at pr 1)) (flag-err (at pr 2)))))
           ((equal cmd "mcp")
            (let ((pr (parse-flags-strict rest nil (make-map))))
              (if (at pr 0) (mcp/run-mcp-server) (flag-err (at pr 2)))))

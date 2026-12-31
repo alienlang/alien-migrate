@@ -101,51 +101,123 @@
           ((and (fx> (len nm) 0) (fx= (len fallback) 0)) (pick-candidate-loop (cdr xs) nm))
           (t (pick-candidate-loop (cdr xs) fallback))))))
 
-  ;; Extracts suggested (slice-name, host-fn-name, c-fn-name, target) from an optional scan JSON file.
+  ;; Extracts the function suffix after the last ':' in a scan member id (e.g. "pkg/a.py:foo" -> "foo").
+  (def- member-id->raw-fn ((mid str)) -> str
+    (let ((pos (s/last-index-of mid ":")))
+      (if (fx>= pos 0) (sub mid (fx+ pos 1) (len mid)) mid)))
+
+  ;; Deduplicates normalized host function names cleanly so every SCC member gets a distinct export.
+  (def- unique-ident ((base str) (seen (map str bool)) (n i64)) -> (vec any)
+    (let ((cand (if (fx= n 1) base (cat base "_" (str n)))))
+      (if (has seen cand) (unique-ident base seen (fx+ n 1)) (vec cand (fx+ n 1)))))
+
+  ;; Normalizes a list of raw function names into a non-empty list of unique (host-fn, c-fn) pairs.
+  (def- norm-fn-pairs-loop ((raws (list str)) (seen (map str bool)) (curs (map str i64)) (acc (list (vec str)))) -> (list (vec str))
+    (if (null raws)
+      (reverse acc)
+      (let* ((h0 (norm-ident (car raws) "hot_kernel"))
+             (hr (unique-ident h0 seen (if (has curs h0) (get curs h0) 1)))
+             (h (at hr 0))
+             (c0 (norm-c-ident h))
+             (cr (unique-ident c0 (put seen h t) (if (has curs c0) (get curs c0) 1)))
+             (c (at cr 0)))
+        (norm-fn-pairs-loop (cdr raws) (put (put seen h t) c t) (put (put curs h0 (at hr 1)) c0 (at cr 1)) (cons (vec h c) acc)))))
+
+  ;; Extracts all member raw function names from the first actionable unit (preserving multi-member SCC atomicity).
+  (def- pick-unit-members-loop ((ms (list any)) (acc (list str))) -> (list str)
+    (if (null ms)
+      (reverse acc)
+      (let ((m (car ms)))
+        (if (and (stringp m) (fx> (len m) 0))
+          (pick-unit-members-loop (cdr ms) (cons (member-id->raw-fn m) acc))
+          (pick-unit-members-loop (cdr ms) acc)))))
+
+  (def- pick-unit-fns ((units (list any))) -> (list str)
+    (if (null units)
+      nil
+      (let ((u (car units)))
+        (if (not (mapp u))
+          (pick-unit-fns (cdr units))
+          (let* ((ms (pick-unit-members-loop (json-array->list (get u "members")) nil))
+                 (pnm (let ((n1 (get u "primary_name")) (n2 (get u "name")))
+                        (cond ((stringp n1) n1) ((stringp n2) n2) (t "")))))
+            (cond
+              ((not (null ms)) ms)
+              ((fx> (len pnm) 0) (list pnm))
+              (t (pick-unit-fns (cdr units)))))))))
+
+  ;; Extracts suggested (ok, slice-name, fn-pairs, target, err) from an optional scan JSON file.
   (def- read-scan-hints ((scan-json str) (def-name str) (def-tgt str)) -> (vec any) (!fs-ro !try)
     (cond
       ((fx= (len scan-json) 0)
        (let* ((sl-nm (norm-slice-name def-name "my_slice"))
-              (fn-host (norm-ident (cat sl-nm "_kernel") "hot_kernel"))
-              (fn-c (norm-c-ident fn-host)))
-         (vec t sl-nm fn-host fn-c def-tgt "")))
+              (pairs (norm-fn-pairs-loop (list (cat sl-nm "_kernel")) (make-map) (make-map) nil)))
+         (vec t sl-nm pairs def-tgt "")))
       ((not (sh/file-p scan-json))
-       (vec nil "" "" "" "" (cat "scan JSON file not found: " scan-json)))
+       (vec nil "" nil "" (cat "scan JSON file not found: " scan-json)))
       (t
        (let ((pr (xa-try (lambda () (j/decode (read-file scan-json))))))
          (if (or (not (eq (at pr 0) 'ok))
                  (not (pairp (at pr 1)))
                  (not (car (at pr 1)))
                  (not (mapp (cdr (at pr 1)))))
-           (vec nil "" "" "" "" (cat "invalid scan JSON: " scan-json))
+           (vec nil "" nil "" (cat "invalid scan JSON: " scan-json))
            (let* ((doc (cdr (at pr 1)))
                   (stgt (if (stringp (get doc "target")) (get doc "target") def-tgt))
-                  (cands (json-array->list (get doc "candidates")))
-                  (raw-fn (pick-candidate-loop cands ""))
-                  (fn-host (norm-ident raw-fn "hot_kernel"))
-                  (fn-c (norm-c-ident fn-host))
-                  (sl-nm (if (fx> (len def-name) 0)
-                           (norm-slice-name def-name "my_slice")
-                           (norm-slice-name (cat (ascii-lower fn-host) "_slice") "my_slice"))))
-             (vec t sl-nm fn-host fn-c (if (fx> (len def-tgt) 0) def-tgt stgt) "")))))))
+                  (has-units (has doc "actionable_units"))
+                  (units (if has-units (json-array->list (get doc "actionable_units")) nil))
+                  (cands (json-array->list (get doc "candidates"))))
+             (if (and has-units (null units))
+               (vec nil "" nil "" "scan report has no actionable migration units (all units are boundary-grade or blocked by a Grade-D SCC)")
+               (let* ((raw-fns (if has-units
+                                 (pick-unit-fns units)
+                                 (list (pick-candidate-loop cands ""))))
+                      (pairs (norm-fn-pairs-loop (if (null raw-fns) (list "hot_kernel") raw-fns) (make-map) (make-map) nil))
+                      (first-host (at (car pairs) 0))
+                      (sl-nm (if (fx> (len def-name) 0)
+                               (norm-slice-name def-name "my_slice")
+                               (norm-slice-name (cat (ascii-lower first-host) "_slice") "my_slice"))))
+                 (vec t sl-nm pairs (if (fx> (len def-tgt) 0) def-tgt stgt) "")))))))))
 
-  ;; Emits a starter Typed Alien-S (.als) file with a portable v128-ready byte-slice kernel.
-  (def- emit-starter-als ((slice-nm str) (fn-c str) (tgt str)) -> str
+  ;; Emits one starter Typed Alien-S (.als) byte-slice kernel body per exported SCC member.
+  (def- emit-als-fns-loop ((pairs (list (vec str))) (acc (list str))) -> str
+    (if (null pairs)
+      (s/join-nonempty (reverse acc) "\n")
+      (let* ((fn-c (at (car pairs) 1))
+             (body (cat "(def " fn-c " ((buf (slice u8))) -> i64\n"
+                        "  (let* ((n i64 (len buf))\n"
+                        "         (i i64 0)\n"
+                        "         (acc i64 0))\n"
+                        "    (while (< i n)\n"
+                        "      (set! acc (+ acc (at buf i)))\n"
+                        "      (set! i (+ i 1)))\n"
+                        "    (return acc)))\n")))
+        (emit-als-fns-loop (cdr pairs) (cons body acc)))))
+
+  ;; Emits a starter Typed Alien-S (.als) file with a portable v128-ready byte-slice kernel per exported unit member.
+  (def- emit-starter-als ((slice-nm str) (pairs (list (vec str))) (tgt str)) -> str
     (cat
       ";;; " slice-nm ".als -- Zero-GC Typed Alien-S slice scaffolded by `alien-migrate init`.\n"
       ";;; Target: " tgt " | Compiles with --alien-s -O2 --verify-ir (100% zero-C).\n\n"
-      ";; Replace this starter loop with your coalesced hot slice over borrowed byte slices.\n"
-      "(def " fn-c " ((buf (slice u8))) -> i64\n"
-      "  (let* ((n i64 (len buf))\n"
-      "         (i i64 0)\n"
-      "         (acc i64 0))\n"
-      "    (while (< i n)\n"
-      "      (set! acc (+ acc (at buf i)))\n"
-      "      (set! i (+ i 1)))\n"
-      "    (return acc)))\n"))
+      ";; Replace these starter loops with your coalesced hot slice over borrowed byte slices.\n"
+      (emit-als-fns-loop pairs nil)))
+
+  ;; Emits `(fn ...)` export entries for every member of the scaffolded unit (preserving multi-member SCCs).
+  (def- emit-manifest-fns-loop ((pairs (list (vec str))) (slice-nm str) (tgt str) (acc (list str))) -> str
+    (if (null pairs)
+      (s/join-nonempty (reverse acc) "")
+      (let* ((fn-host (at (car pairs) 0))
+             (fn-c (at (car pairs) 1))
+             (entry (cat "    (fn \"" fn-host "\"\n"
+                         "      (c-name \"" fn-c "\")\n"
+                         "      (params (buf bytes))\n"
+                         "      (return i64)\n"
+                         (if (equal tgt "python") "      (gil-release t)\n" "")
+                         "      (doc \"Scaffolded hot slice; customize signature and kernel in " slice-nm ".als.\"))\n")))
+        (emit-manifest-fns-loop (cdr pairs) slice-nm tgt (cons entry acc)))))
 
   ;; Emits a starter migrate.sexp manifest for canonical target python|node|wasm.
-  (def- emit-starter-manifest ((slice-nm str) (fn-host str) (fn-c str) (tgt str) (esm bool)) -> str
+  (def- emit-starter-manifest ((slice-nm str) (pairs (list (vec str))) (tgt str) (esm bool)) -> str
     (cat
       "(migrate-slice\n"
       "  (name \"" slice-nm "\")\n"
@@ -158,12 +230,8 @@
       "  (verify-ir t)\n"
       (if esm "  (esm t)\n" "")
       "  (exports\n"
-      "    (fn \"" fn-host "\"\n"
-      "      (c-name \"" fn-c "\")\n"
-      "      (params (buf bytes))\n"
-      "      (return i64)\n"
-      (if (equal tgt "python") "      (gil-release t)\n" "")
-      "      (doc \"Scaffolded hot slice; customize signature and kernel in " slice-nm ".als.\"))))\n"))
+      (emit-manifest-fns-loop pairs slice-nm tgt nil)
+      "))\n"))
 
   ;; Returns the parity test filename for target and ESM flag.
   (def- starter-test-filename ((slice-nm str) (tgt str) (esm bool)) -> str
@@ -288,11 +356,11 @@
                           (esm bool) (force bool) (with-tests bool)) -> (vec any) (!fs-ro !fs !try)
     (let ((hr (read-scan-hints scan-json req-name req-tgt)))
       (if (not (at hr 0))
-        (vec nil "" (at hr 5))
+        (vec nil "" (at hr 4))
         (let* ((slice-nm (at hr 1))
-               (fn-host (at hr 2))
-               (fn-c (at hr 3))
-               (raw-tgt (let ((t0 (at hr 4))) (if (fx> (len t0) 0) t0 "python")))
+               (pairs (at hr 2))
+               (fn-host (at (car pairs) 0))
+               (raw-tgt (let ((t0 (at hr 3))) (if (fx> (len t0) 0) t0 "python")))
                (tgt (sp/canon-target raw-tgt))
                (man-path (sh/path-join out-dir "migrate.sexp"))
                (als-path (sh/path-join out-dir (cat slice-nm ".als")))
@@ -308,19 +376,19 @@
             ((or (sh/dir-p man-path) (sh/dir-p als-path) (and with-tests (sh/dir-p test-path)))
              (vec nil "" (cat "destination path is a directory in " out-dir)))
             (t
-             (let* ((man-txt (emit-starter-manifest slice-nm fn-host fn-c tgt esm))
+             (let* ((man-txt (emit-starter-manifest slice-nm pairs tgt esm))
                     (chk (sp/parse-slice-spec man-txt)))
                (if (not (at chk 0))
                  (vec nil "" (cat "init manifest validation failed: " (at chk 2)))
                  (let* ((_mk (sh/mkdir-p out-dir))
                         (w1 (sh/write-atomic man-path man-txt nil))
-                        (w2 (sh/write-atomic als-path (emit-starter-als slice-nm fn-c tgt) nil))
+                        (w2 (sh/write-atomic als-path (emit-starter-als slice-nm pairs tgt) nil))
                         (w3 (if with-tests
                               (sh/write-atomic test-path (emit-starter-test slice-nm fn-host tgt esm) nil)
                               t)))
                    (if (and w1 w2 w3)
                      (vec t
-                       (cat "[OK] Scaffolded zero-C migration slice '" slice-nm "' (target=" tgt ")\n"
+                       (cat "[OK] Scaffolded zero-C migration slice '" slice-nm "' (target=" tgt ", exports=" (str (len pairs)) ")\n"
                             "  manifest: " man-path "\n"
                             "  kernel:   " als-path "\n"
                             (if with-tests (cat "  tests:    " test-path "\n") "")

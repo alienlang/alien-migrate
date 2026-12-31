@@ -37,11 +37,10 @@ Core design goals:
 
 ## 2. Five-Stage Migration Pipeline
 
-- **Stage 1: Profile-Guided Seam Discovery (`src/am_scan.aln`):**
-  - Python target: walks the target repository's AST and profiles a workload via
-    `cProfile`, grading seams `[A]` through `[D]` and flagging chatty leaves.
-  - Node.js target: uses Node.js's built-in V8 `inspector.Session` CPU profiler
-    (zero npm dependencies) to rank hot JS functions by self CPU share.
+- **Stage 1: Static Leaf-First Call-Graph & Optional Profiled Seam Discovery (`src/am_scan.aln`):**
+  - Default mode (`--static`, or whenever `--workload` is omitted): runs isolated zero-execution static call-graph analysis (`python -I` AST for Python; linear-time JS/TS lexer for Node/Wasm), computes Tarjan SCCs, and outputs bottom-up topological migration waves starting at Wave-0 pure leaves (`actionable_units`) for gradual wholesale migration.
+  - Static limits: the scanner fails closed on calls it cannot confirm (unresolved calls keep a function out of Wave 0), but alias setups in build scripts that never mention a bundler by name can escape it, and property access and operator methods are not calls it tracks, so a property or operator can hide in-repo work behind an apparent leaf. Verify Wave-0 code for properties and operators before porting it.
+  - Optional profiled mode (`--workload`): profiles Python via `cProfile` or Node.js via built-in V8 `inspector.Session` CPU profiling, grading seams `[A]` through `[D]` and flagging chatty leaves.
 - **Stage 2: Declarative Slice Manifest (`src/am_spec.aln`):**
   - Each migrated slice is described by a `migrate.sexp` file naming `target`
     (`python`, `node`, or `wasm`), `mode` (`alien-s` zero-GC `.als` for all targets,

@@ -98,7 +98,8 @@
   ;; Maps a manifest return type to Alien-S extern-c return type.
   (def- ret-als-extc-ty ((mode str) (ret str)) -> str
     (cond
-      ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")) "i64")
+      ((or (equal ret "i64") (equal ret "int") (equal ret "err-i64")
+           (equal ret "bytes-out") (equal ret "str-out")) "i64")
       ((equal ret "u64") "u64")
       ((equal ret "i32") "i32")
       ((equal ret "u32") "u32")
@@ -107,6 +108,10 @@
       ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
       ((equal ret "void") "void")
       (t "i64")))
+
+  ;; True when return type uses the generated output-buffer retry protocol.
+  (def- out-buf-ret-p ((ret str)) -> bool
+    (or (equal ret "bytes-out") (equal ret "str-out")))
 
   ;; Maps a validated err-exc short name to our extern-data local binding name.
   (def- exc-local-name ((exc str)) -> str
@@ -126,9 +131,15 @@
              (si (str idx))
              (line (if (fx> (len cust) 0)
                      (cat "(extern-c am_cust_" si " ((self i64) (args (ptr u64)) (nargs i64)) -> i64 \"" cust "\")\n")
-                     (let ((cnm (sp/fnspec-c-name f))
-                           (ps (fmt-extc-params mode (sp/fnspec-params f) 0 nil))
-                           (rt (ret-als-extc-ty mode (sp/fnspec-ret f))))
+                     (let* ((cnm (sp/fnspec-c-name f))
+                            (ret (sp/fnspec-ret f))
+                            (ps0 (fmt-extc-params mode (sp/fnspec-params f) 0 nil))
+                            (ps (if (out-buf-ret-p ret)
+                                  (if (fx> (len ps0) 0)
+                                    (cat ps0 " (p_out (ptr u8 mut)) (l_out i64)")
+                                    "(p_out (ptr u8 mut)) (l_out i64)")
+                                  ps0))
+                            (rt (ret-als-extc-ty mode ret)))
                        (cat "(extern-c am_kfn_" si " (" ps ") -> " rt " \"" cnm "\")\n")))))
         (emit-kernel-externs mode (cdr fs) (fx+ idx 1) (cons line acc)))))
 
@@ -150,12 +161,17 @@
         "")
       "(extern-c py_obj_is_true ((obj i64)) -> i32 \"PyObject_IsTrue\")\n"
       "(extern-c py_bool_from_l ((v i64)) -> i64 \"PyBool_FromLong\")\n"
+      "(extern-c py_bytes_from_sn ((buf (ptr u8)) (n i64)) -> i64 \"PyBytes_FromStringAndSize\")\n"
+      "(extern-c py_utf8_from_sn ((buf (ptr u8)) (n i64)) -> i64 \"PyUnicode_FromStringAndSize\")\n"
+      "(extern-c py_mem_calloc ((nelem i64) (elsize i64)) -> (ptr void mut) \"PyMem_Calloc\")\n"
+      "(extern-c py_mem_free ((p (ptr void mut))) -> void \"PyMem_Free\")\n"
       "(extern-c py_utf8_size ((obj i64) (out (ptr i64 mut))) -> i64 \"PyUnicode_AsUTF8AndSize\")\n"
       "(extern-c py_type_sub ((a i64) (b i64)) -> i32 \"PyType_IsSubtype\")\n"
       "(extern-c py_get_buf ((obj i64) (view (ptr PyBuffer mut)) (flags i32)) -> i32 \"PyObject_GetBuffer\")\n"
       "(extern-c py_buf_contig ((view (ptr PyBuffer)) (ord i32)) -> i32 \"PyBuffer_IsContiguous\")\n"
       "(extern-c py_rel_buf ((view (ptr PyBuffer mut))) -> void \"PyBuffer_Release\")\n"
       "(extern-c py_err_occ () -> i64 \"PyErr_Occurred\")\n"
+      "(extern-c py_err_no_mem () -> i64 \"PyErr_NoMemory\")\n"
       "(extern-c py_err_set_s ((exc i64) (msg (ptr u8))) -> void \"PyErr_SetString\")\n"
       "(extern-c py_gil_save () -> i64 \"PyEval_SaveThread\")\n"
       "(extern-c py_gil_restore ((ts i64)) -> void \"PyEval_RestoreThread\")\n"
@@ -222,7 +238,7 @@
              (a3 (cons (cat "(const-cstr am_e_argc_" si " \"" dpnm
                             "() takes exactly " (str nargs) " argument(s), got \")\n")
                        a2))
-             (a4 (if (equal (sp/fnspec-ret f) "err-i64")
+             (a4 (if (or (equal (sp/fnspec-ret f) "err-i64") (out-buf-ret-p (sp/fnspec-ret f)))
                    (cons (cat "(const-cstr am_e_ret_" si " \"" dcnm
                               " failed with error code \")\n")
                          a3)
@@ -249,7 +265,9 @@
       "(const-cstr am_e_i32 \"i32 parameter out of signed 32-bit range\")\n"
       "(const-cstr am_e_u32 \"u32 parameter out of unsigned 32-bit range\")\n"
       "(const-cstr am_e_overlap \"mutable buffer parameters must not overlap\")\n"
-      "(const-cstr am_e_init \"alien_lib_init failed\")\n\n"
+      "(const-cstr am_e_init \"alien_lib_init failed\")\n"
+      "(const-cstr am_e_out_cap \"output buffer capacity exceeds 256 MiB safety cap\")\n"
+      "(const-cstr am_e_out_retry \"kernel returned inconsistent output length on retry\")\n\n"
       "(def- am-set-exc ((sym-addr i64) (msg (slice u8))) -> i64\n"
       "  (let ((es (slice u8) (slice-from-addr sym-addr 8)))\n"
       "    (py_err_set_s (load-u64 es 0) msg)\n"
@@ -391,6 +409,52 @@
                      (t (cat "v_" si)))))
         (fmt-kcall-args (cdr ps) (fx+ idx 1) (cons frag acc)))))
 
+  ;; Emits one kernel call with optional GIL save/restore around stmt.
+  (def- wrap-gil-stmt ((use-gil bool) (imm str) (stmt str)) -> str
+    (cond
+      ((not use-gil) stmt)
+      ((equal imm "t")
+       (cat "(let ((am_ts i64 (py_gil_save))) " stmt " (py_gil_restore am_ts))"))
+      (t
+       (cat "(if " imm " (let ((am_ts i64 (py_gil_save))) " stmt " (py_gil_restore am_ts)) " stmt ")"))))
+
+  ;; Emits output-buffer fast-path (2048 B stack) + single retry (PyMem_Malloc <= 256 MiB) for bytes-out/str-out.
+  (def- emit-outbuf-call-body ((f sp/FnSpec) (si str) (mode str) (args str) (use-gil bool) (imm str)) -> str
+    (let* ((ret (sp/fnspec-ret f))
+           (box-fn (if (equal ret "str-out") "py_utf8_from_sn" "py_bytes_from_sn"))
+           (exc-nm (exc-local-name (sp/fnspec-err-exc f)))
+           (c1-args (if (fx> (len args) 0) (cat args " am_ob 2048") "am_ob 2048"))
+           (c2-args (if (fx> (len args) 0) (cat args " am_hb am_need") "am_hb am_need"))
+           (run1 (wrap-gil-stmt use-gil imm (cat "(set! am_res (am_kfn_" si " " c1-args "))")))
+           (run2 (wrap-gil-stmt use-gil imm (cat "(set! am_res2 (am_kfn_" si " " c2-args "))")))
+           (handle2 (cat "(if (< am_res2 0) (call-leaf am-set-exc-i64 (extern-addr " exc-nm ") am_e_ret_" si " am_res2)\n"
+                         "  (if (> am_res2 am_need) (call-leaf am-set-exc (extern-addr am_exc_runtime) am_e_out_retry)\n"
+                         "    (set! am_out (" box-fn " am_hb am_res2))))"))
+           (post2 (if (equal mode "alien-lib")
+                    (cat "(let ((am_ep2 i64 (am_lib_last_err)))\n"
+                         "  (if (!= (call-leaf am-cstr-nonempty am_ep2) 0)\n"
+                         "    (call-leaf am-set-exc-p (extern-addr am_exc_runtime) am_ep2)\n"
+                         "    " handle2 "))")
+                    handle2))
+           (retry-branch
+             (cat "(if (> am_res 268435456)\n"
+                  "  (call-leaf am-set-exc (extern-addr am_exc_overflow) am_e_out_cap)\n"
+                  "  (let* ((am_need i64 am_res) (am_hb (ptr u8 mut) (ptr-cast (py_mem_calloc 1 am_need) (ptr u8 mut))))\n"
+                  "    (if (ptr-null? am_hb)\n"
+                  "      (set! am_out (py_err_no_mem))\n"
+                  "      (progn (let ((am_res2 i64 0)) " run2 " " post2 ") (py_mem_free (ptr-cast am_hb (ptr void mut)))))))"))
+           (handle1 (cat "(if (< am_res 0) (call-leaf am-set-exc-i64 (extern-addr " exc-nm ") am_e_ret_" si " am_res)\n"
+                         "  (if (<= am_res 2048) (set! am_out (" box-fn " am_ob am_res))\n"
+                         "    " retry-branch "))"))
+           (post1 (if (equal mode "alien-lib")
+                    (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
+                         "  (if (!= (call-leaf am-cstr-nonempty am_ep) 0)\n"
+                         "    (call-leaf am-set-exc-p (extern-addr am_exc_runtime) am_ep)\n"
+                         "    " handle1 "))")
+                    handle1)))
+      (cat "(alloca-fixed am_ob (array u8 2048) :align 16\n"
+           "  (let ((am_res i64 0)) " run1 " " post1 "))")))
+
   ;; Emits the innermost kernel invocation, optional safe GIL release, alien-lib error check, and boxing.
   (def- emit-kernel-call-body ((f sp/FnSpec) (fidx i64) (mode str)) -> str
     (let* ((si (str fidx))
@@ -398,62 +462,57 @@
            (ret (sp/fnspec-ret f))
            (gil (sp/fnspec-gil-release f))
            (args (fmt-kcall-args ps 0 nil))
-           (kcall (if (fx> (len args) 0)
-                    (cat "(am_kfn_" si " " args ")")
-                    (cat "(am_kfn_" si ")")))
            (imm (if gil (gil-imm-cond ps 0 nil) "nil"))
-           (use-gil (and gil (not (equal imm "nil"))))
-           (rty (cond
-                  ((equal ret "f64") "f64")
-                  ((equal ret "f32") "f32")
-                  ((equal ret "u64") "u64")
-                  ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
-                  (t "i64")))
-           (rinit (cond
-                    ((equal ret "f64") "0.0")
-                    ((equal ret "f32") "(f64->f32 0.0)")
-                    (t "0")))
-           (do-call (if (equal ret "void")
-                      kcall
-                      (cat "(set! am_res " kcall ")")))
-           (run-stmt (cond
-                       ((not use-gil) do-call)
-                       ((equal imm "t")
-                        (cat "(let ((am_ts i64 (py_gil_save))) " do-call " (py_gil_restore am_ts))"))
-                       (t
-                        (cat "(if " imm " (let ((am_ts i64 (py_gil_save))) " do-call " (py_gil_restore am_ts)) " do-call ")"))))
-           (box-stmt (cond
-                       ((or (equal ret "i64") (equal ret "int"))
-                        "(set! am_out (py_long_from_ll am_res))")
-                       ((equal ret "i32")
-                        "(set! am_out (py_long_from_ll (sar (shl am_res 32) 32)))")
-                       ((equal ret "u32")
-                        "(set! am_out (py_long_from_ll (bit-and am_res 4294967295)))")
-                       ((equal ret "u64")
-                        "(set! am_out (py_long_from_ull am_res))")
-                       ((equal ret "f32")
-                        "(set! am_out (py_float_from_d (f32->f64 am_res)))")
-                       ((equal ret "f64")
-                        "(set! am_out (py_float_from_d am_res))")
-                       ((equal ret "bool")
-                        (if (equal mode "alien-lib")
-                          "(set! am_out (py_bool_from_l (bit-and am_res 1)))"
-                          "(set! am_out (py_bool_from_l (if (= am_res 0) 0 1)))"))
-                       ((equal ret "err-i64")
-                        (cat "(if (< am_res 0) (call-leaf am-set-exc-i64 (extern-addr "
-                             (exc-local-name (sp/fnspec-err-exc f)) ") am_e_ret_" si
-                             " am_res) (set! am_out (py_long_from_ll am_res)))"))
-                       (t
-                        "(let ((am_np i64 (extern-addr am_py_none))) (py_inc_ref am_np) (set! am_out am_np))")))
-           (post-stmt (if (equal mode "alien-lib")
-                        (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
-                             "  (if (!= (call-leaf am-cstr-nonempty am_ep) 0)\n"
-                             "    (call-leaf am-set-exc-p (extern-addr am_exc_runtime) am_ep)\n"
-                             "    " box-stmt "))")
-                        box-stmt)))
-      (if (equal ret "void")
-        (cat "(progn " run-stmt " " post-stmt ")")
-        (cat "(let ((am_res " rty " " rinit ")) " run-stmt " " post-stmt ")"))))
+           (use-gil (and gil (not (equal imm "nil")))))
+      (if (out-buf-ret-p ret)
+        (emit-outbuf-call-body f si mode args use-gil imm)
+        (let* ((kcall (if (fx> (len args) 0)
+                        (cat "(am_kfn_" si " " args ")")
+                        (cat "(am_kfn_" si ")")))
+               (rty (cond
+                      ((equal ret "f64") "f64")
+                      ((equal ret "f32") "f32")
+                      ((equal ret "u64") "u64")
+                      ((equal ret "bool") (if (equal mode "alien-lib") "i32" "i64"))
+                      (t "i64")))
+               (rinit (cond
+                        ((equal ret "f64") "0.0")
+                        ((equal ret "f32") "(f64->f32 0.0)")
+                        (t "0")))
+               (do-call (if (equal ret "void") kcall (cat "(set! am_res " kcall ")")))
+               (run-stmt (wrap-gil-stmt use-gil imm do-call))
+               (box-stmt (cond
+                           ((or (equal ret "i64") (equal ret "int"))
+                            "(set! am_out (py_long_from_ll am_res))")
+                           ((equal ret "i32")
+                            "(set! am_out (py_long_from_ll (sar (shl am_res 32) 32)))")
+                           ((equal ret "u32")
+                            "(set! am_out (py_long_from_ll (bit-and am_res 4294967295)))")
+                           ((equal ret "u64")
+                            "(set! am_out (py_long_from_ull am_res))")
+                           ((equal ret "f32")
+                            "(set! am_out (py_float_from_d (f32->f64 am_res)))")
+                           ((equal ret "f64")
+                            "(set! am_out (py_float_from_d am_res))")
+                           ((equal ret "bool")
+                            (if (equal mode "alien-lib")
+                              "(set! am_out (py_bool_from_l (bit-and am_res 1)))"
+                              "(set! am_out (py_bool_from_l (if (= am_res 0) 0 1)))"))
+                           ((equal ret "err-i64")
+                            (cat "(if (< am_res 0) (call-leaf am-set-exc-i64 (extern-addr "
+                                 (exc-local-name (sp/fnspec-err-exc f)) ") am_e_ret_" si
+                                 " am_res) (set! am_out (py_long_from_ll am_res)))"))
+                           (t
+                            "(let ((am_np i64 (extern-addr am_py_none))) (py_inc_ref am_np) (set! am_out am_np))")))
+               (post-stmt (if (equal mode "alien-lib")
+                            (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
+                                 "  (if (!= (call-leaf am-cstr-nonempty am_ep) 0)\n"
+                                 "    (call-leaf am-set-exc-p (extern-addr am_exc_runtime) am_ep)\n"
+                                 "    " box-stmt "))")
+                            box-stmt)))
+          (if (equal ret "void")
+            (cat "(progn " run-stmt " " post-stmt ")")
+            (cat "(let ((am_res " rty " " rinit ")) " run-stmt " " post-stmt ")"))))))
 
   ;; Recursively nests parameter extraction and LIFO Py_buffer release around inner-body.
   (def- emit-nested-params ((fn-si str) (ps (list sp/ParamSpec)) (idx i64) (mode str) (inner-body str)) -> str

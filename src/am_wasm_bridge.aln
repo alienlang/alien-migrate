@@ -122,30 +122,57 @@
       ((equal ty "u32") "    return (__am_res >>> 0);\n")
       ((equal ty "bool") "    return __am_res !== 0n;\n")
       ((equal ty "u64") "    return BigInt.asUintN(64, __am_res);\n")
+      ((equal ty "bytes-out") "    return __am_out;\n")
+      ((equal ty "str-out") "    return __am_str;\n")
       (t "    return __am_fromI64(__am_res);\n")))
 
   ;; Emits one bound function inside __am_bind(instance) under internal __am_fn_<name> to prevent global shadowing.
-  ;; Checks err-i64 failure BEFORE mut-slice writeback and rejects overlapping or SharedArrayBuffer mutable views.
+  ;; Checks err-i64/bytes-out/str-out failure BEFORE mut-slice writeback and rejects overlapping or SharedArrayBuffer mutable views.
   (def- emit-bound-fn ((f sp/FnSpec)) -> str
     (let* ((nm (sp/fnspec-host-name f))
            (cnm (sp/fnspec-c-name f))
            (ps (sp/fnspec-params f))
            (ret (sp/fnspec-ret f))
+           (is-out (or (equal ret "bytes-out") (equal ret "str-out")))
            (np (len ps))
            (sc (count-slices ps 0 nil))
            (ov-line (if (at sc 1)
                       (cat "    __am_checkOverlap([" (emit-overlap-items ps 0 nil) "]);\n")
                       ""))
+           (cargs (wasm-call-args ps 0 nil))
            (a1 (cons (cat "  function __am_fn_" nm "(" (arg-names-loop np 0 nil) ") {\n"
                           "    if (arguments.length !== " (str np) ") throw new TypeError(\"" nm " expects " (str np) " argument(s), got \" + arguments.length);\n"
                           "    const __am_mark = __am_bump;\n"
                           "    try {\n") nil))
            (a2 (emit-params-marshal ps 0 a1))
            (a2b (if (fx> (len ov-line) 0) (cons ov-line a2) a2))
-           (a3 (cons (cat "    const __am_res = __am_exp." cnm "(" (wasm-call-args ps 0 nil) ");\n") a2b))
-           (a3b (if (equal ret "err-i64")
-                  (cons (cat "    if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n") a3)
-                  a3))
+           (a3b (if is-out
+                  (let ((c1 (if (fx> (len cargs) 0) (cat cargs ", __am_o0, 4096n") "__am_o0, 4096n"))
+                        (c2 (if (fx> (len cargs) 0) (cat cargs ", __am_o1, BigInt(__am_need)") "__am_o1, BigInt(__am_need)")))
+                    (cons (cat "    const __am_o0 = __am_alloc(4096, 16);\n"
+                               "    new Uint8Array(__am_mem.buffer, __am_o0, 4096).fill(0);\n"
+                               "    let __am_res = __am_exp." cnm "(" c1 ");\n"
+                               "    if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n"
+                               "    let __am_op = __am_o0;\n"
+                               "    if (__am_res > 4096n) {\n"
+                               "      if (__am_res > 268435456n) throw new RangeError(\"output buffer capacity exceeds 256 MiB safety cap\");\n"
+                               "      const __am_need = Number(__am_res);\n"
+                               "      const __am_o1 = __am_alloc(__am_need, 16);\n"
+                               "      new Uint8Array(__am_mem.buffer, __am_o1, __am_need).fill(0);\n"
+                               "      __am_res = __am_exp." cnm "(" c2 ");\n"
+                               "      if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n"
+                               "      if (__am_res > BigInt(__am_need)) throw new Error(\"kernel returned inconsistent output length on retry\");\n"
+                               "      __am_op = __am_o1;\n"
+                               "    }\n"
+                               "    const __am_on = Number(__am_res);\n"
+                               "    const __am_out = new Uint8Array(__am_on);\n"
+                               "    __am_out.set(new Uint8Array(__am_mem.buffer, __am_op, __am_on));\n"
+                               (if (equal ret "str-out") "    const __am_str = __am_dec.decode(__am_out);\n" ""))
+                          a2b))
+                  (let ((a3 (cons (cat "    const __am_res = __am_exp." cnm "(" cargs ");\n") a2b)))
+                    (if (equal ret "err-i64")
+                      (cons (cat "    if (__am_res < 0n) throw new Error(\"" nm " failed with error code \" + __am_res.toString());\n") a3)
+                      a3))))
            (a4 (emit-mut-writebacks ps 0 a3b))
            (a5 (cons (emit-ret-expr ret) a4)))
       (concat-rev (cons "    } finally { __am_bump = __am_mark; }\n  }\n" a5))))
@@ -159,108 +186,108 @@
       (let ((nm (sp/fnspec-host-name (car fs))))
         (fn-export-props (cdr fs) (cons (cat "\"" nm "\": __am_fn_" nm) acc)))))
 
-  ;; Shared linear-memory arena, aliasing guard, and cross-realm conversion runtime.
+  ;; Shared cross-realm integer/float/TypedArray coercion and overlap-guard helpers for Wasm wrappers.
+  (def- wasm-runtime-helpers () -> str
+    (cat
+      "const __am_enc = new TextEncoder();\n"
+      "const __am_dec = new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true });\n"
+      "const __am_toTag = Object.prototype.toString;\n"
+      "const __am_MIN_SAFE = -9007199254740991n;\n"
+      "const __am_MAX_SAFE = 9007199254740991n;\n"
+      "const __am_MIN_I64 = -(1n << 63n);\n"
+      "const __am_MAX_I64 = (1n << 63n) - 1n;\n"
+      "const __am_MAX_U64 = (1n << 64n) - 1n;\n"
+      "const __am_MAX_MEM = 4294967296;\n"
+      "function __am_toI64(v, name) {\n"
+      "  if (typeof v === \"bigint\") {\n"
+      "    if (v < __am_MIN_I64 || v > __am_MAX_I64) throw new RangeError(name + \" out of i64 range\");\n"
+      "    return v;\n"
+      "  }\n"
+      "  if (typeof v === \"number\") {\n"
+      "    if (!Number.isSafeInteger(v)) throw new RangeError(name + \" must be a safe integer or bigint\");\n"
+      "    return BigInt(v);\n"
+      "  }\n"
+      "  throw new TypeError(name + \" must be an integer or bigint\");\n"
+      "}\n"
+      "function __am_toU64(v, name) {\n"
+      "  if (typeof v === \"bigint\") {\n"
+      "    if (v < 0n || v > __am_MAX_U64) throw new RangeError(name + \" out of u64 range\");\n"
+      "    return BigInt.asIntN(64, v);\n"
+      "  }\n"
+      "  if (typeof v === \"number\") {\n"
+      "    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(name + \" must be a non-negative safe integer or bigint\");\n"
+      "    return BigInt.asIntN(64, BigInt(v));\n"
+      "  }\n"
+      "  throw new TypeError(name + \" must be a non-negative integer or bigint\");\n"
+      "}\n"
+      "function __am_toI32(v, name) {\n"
+      "  if (typeof v === \"bigint\") {\n"
+      "    if (v < -2147483648n || v > 2147483647n) throw new RangeError(name + \" out of i32 range\");\n"
+      "    return Number(v) | 0;\n"
+      "  }\n"
+      "  if (typeof v === \"number\") {\n"
+      "    if (!Number.isSafeInteger(v) || v < -2147483648 || v > 2147483647) throw new RangeError(name + \" out of i32 range\");\n"
+      "    return v | 0;\n"
+      "  }\n"
+      "  throw new TypeError(name + \" must be a signed 32-bit integer\");\n"
+      "}\n"
+      "function __am_toU32(v, name) {\n"
+      "  if (typeof v === \"bigint\") {\n"
+      "    if (v < 0n || v > 4294967295n) throw new RangeError(name + \" out of u32 range\");\n"
+      "    return Number(v) | 0;\n"
+      "  }\n"
+      "  if (typeof v === \"number\") {\n"
+      "    if (!Number.isSafeInteger(v) || v < 0 || v > 4294967295) throw new RangeError(name + \" out of u32 range\");\n"
+      "    return v | 0;\n"
+      "  }\n"
+      "  throw new TypeError(name + \" must be an unsigned 32-bit integer\");\n"
+      "}\n"
+      "function __am_toF32(v, name) {\n"
+      "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
+      "  return Math.fround(v);\n"
+      "}\n"
+      "function __am_toF64(v, name) {\n"
+      "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
+      "  return v;\n"
+      "}\n"
+      "function __am_fromI64(v) {\n"
+      "  return (v >= __am_MIN_SAFE && v <= __am_MAX_SAFE) ? Number(v) : v;\n"
+      "}\n"
+      "function __am_isByteView(v) {\n"
+      "  if (!ArrayBuffer.isView(v)) return false;\n"
+      "  const tag = __am_toTag.call(v);\n"
+      "  return tag === \"[object Uint8Array]\" || tag === \"[object Int8Array]\";\n"
+      "}\n"
+      "function __am_isF32View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float32Array]\"; }\n"
+      "function __am_isF64View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float64Array]\"; }\n"
+      "function __am_isI64View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object BigInt64Array]\"; }\n"
+      "function __am_checkOverlap(items) {\n"
+      "  for (let i = 0; i < items.length; i++) {\n"
+      "    const a = items[i][0], am = items[i][1];\n"
+      "    if (__am_toTag.call(a.buffer) === \"[object SharedArrayBuffer]\") {\n"
+      "      throw new RangeError(\"SharedArrayBuffer views are not permitted when calling a Wasm function with mutable slices\");\n"
+      "    }\n"
+      "    for (let j = i + 1; j < items.length; j++) {\n"
+      "      const b = items[j][0], bm = items[j][1];\n"
+      "      if ((am || bm) && a.buffer === b.buffer && a.byteLength > 0 && b.byteLength > 0) {\n"
+      "        const a0 = a.byteOffset, a1 = a0 + a.byteLength;\n"
+      "        const b0 = b.byteOffset, b1 = b0 + b.byteLength;\n"
+      "        if (a0 < b1 && b0 < a1) {\n"
+      "          throw new RangeError(\"overlapping TypedArray views are not supported across Wasm linear memory\");\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "}\n"))
+
+  ;; Shared linear-memory arena and export binder for Wasm wrappers.
   (def- wasm-runtime-core ((spec sp/SliceSpec)) -> str
     (let* ((nm (sp/slicespec-name spec))
            (fs (sp/slicespec-exports spec))
            (fn-body (concat-rev (emit-bound-fns fs nil)))
            (fn-props (fn-export-props fs nil)))
       (cat
-        "const __am_enc = new TextEncoder();\n"
-        "const __am_toTag = Object.prototype.toString;\n"
-        "const __am_MIN_SAFE = -9007199254740991n;\n"
-        "const __am_MAX_SAFE = 9007199254740991n;\n"
-        "const __am_MIN_I64 = -(1n << 63n);\n"
-        "const __am_MAX_I64 = (1n << 63n) - 1n;\n"
-        "const __am_MAX_U64 = (1n << 64n) - 1n;\n"
-        "const __am_MAX_MEM = 4294967296;\n"
-        "function __am_toI64(v, name) {\n"
-        "  if (typeof v === \"bigint\") {\n"
-        "    if (v < __am_MIN_I64 || v > __am_MAX_I64) throw new RangeError(name + \" out of i64 range\");\n"
-        "    return v;\n"
-        "  }\n"
-        "  if (typeof v === \"number\") {\n"
-        "    if (!Number.isSafeInteger(v)) throw new RangeError(name + \" must be a safe integer or bigint\");\n"
-        "    return BigInt(v);\n"
-        "  }\n"
-        "  throw new TypeError(name + \" must be an integer or bigint\");\n"
-        "}\n"
-        "function __am_toU64(v, name) {\n"
-        "  if (typeof v === \"bigint\") {\n"
-        "    if (v < 0n || v > __am_MAX_U64) throw new RangeError(name + \" out of u64 range\");\n"
-        "    return BigInt.asIntN(64, v);\n"
-        "  }\n"
-        "  if (typeof v === \"number\") {\n"
-        "    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(name + \" must be a non-negative safe integer or bigint\");\n"
-        "    return BigInt.asIntN(64, BigInt(v));\n"
-        "  }\n"
-        "  throw new TypeError(name + \" must be a non-negative integer or bigint\");\n"
-        "}\n"
-        "function __am_toI32(v, name) {\n"
-        "  if (typeof v === \"bigint\") {\n"
-        "    if (v < -2147483648n || v > 2147483647n) throw new RangeError(name + \" out of i32 range\");\n"
-        "    return Number(v) | 0;\n"
-        "  }\n"
-        "  if (typeof v === \"number\") {\n"
-        "    if (!Number.isSafeInteger(v) || v < -2147483648 || v > 2147483647) throw new RangeError(name + \" out of i32 range\");\n"
-        "    return v | 0;\n"
-        "  }\n"
-        "  throw new TypeError(name + \" must be a signed 32-bit integer\");\n"
-        "}\n"
-        "function __am_toU32(v, name) {\n"
-        "  if (typeof v === \"bigint\") {\n"
-        "    if (v < 0n || v > 4294967295n) throw new RangeError(name + \" out of u32 range\");\n"
-        "    return Number(v) | 0;\n"
-        "  }\n"
-        "  if (typeof v === \"number\") {\n"
-        "    if (!Number.isSafeInteger(v) || v < 0 || v > 4294967295) throw new RangeError(name + \" out of u32 range\");\n"
-        "    return v | 0;\n"
-        "  }\n"
-        "  throw new TypeError(name + \" must be an unsigned 32-bit integer\");\n"
-        "}\n"
-        "function __am_toF32(v, name) {\n"
-        "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
-        "  return Math.fround(v);\n"
-        "}\n"
-        "function __am_toF64(v, name) {\n"
-        "  if (typeof v !== \"number\") throw new TypeError(name + \" must be a number\");\n"
-        "  return v;\n"
-        "}\n"
-        "function __am_fromI64(v) {\n"
-        "  return (v >= __am_MIN_SAFE && v <= __am_MAX_SAFE) ? Number(v) : v;\n"
-        "}\n"
-        "function __am_isByteView(v) {\n"
-        "  if (!ArrayBuffer.isView(v)) return false;\n"
-        "  const tag = __am_toTag.call(v);\n"
-        "  return tag === \"[object Uint8Array]\" || tag === \"[object Int8Array]\";\n"
-        "}\n"
-        "function __am_isF32View(v) {\n"
-        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float32Array]\";\n"
-        "}\n"
-        "function __am_isF64View(v) {\n"
-        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float64Array]\";\n"
-        "}\n"
-        "function __am_isI64View(v) {\n"
-        "  return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object BigInt64Array]\";\n"
-        "}\n"
-        "function __am_checkOverlap(items) {\n"
-        "  for (let i = 0; i < items.length; i++) {\n"
-        "    const a = items[i][0], am = items[i][1];\n"
-        "    if (__am_toTag.call(a.buffer) === \"[object SharedArrayBuffer]\") {\n"
-        "      throw new RangeError(\"SharedArrayBuffer views are not permitted when calling a Wasm function with mutable slices\");\n"
-        "    }\n"
-        "    for (let j = i + 1; j < items.length; j++) {\n"
-        "      const b = items[j][0], bm = items[j][1];\n"
-        "      if ((am || bm) && a.buffer === b.buffer && a.byteLength > 0 && b.byteLength > 0) {\n"
-        "        const a0 = a.byteOffset, a1 = a0 + a.byteLength;\n"
-        "        const b0 = b.byteOffset, b1 = b0 + b.byteLength;\n"
-        "        if (a0 < b1 && b0 < a1) {\n"
-        "          throw new RangeError(\"overlapping TypedArray views are not supported across Wasm linear memory\");\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "  }\n"
-        "}\n"
+        (wasm-runtime-helpers)
         "function __am_bind(instance) {\n"
         "  const __am_exp = instance.exports;\n"
         "  const __am_mem = __am_exp.memory;\n"
@@ -429,6 +456,8 @@
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "u64") "bigint")
       ((equal ty "bool") "boolean")
+      ((equal ty "bytes-out") "Uint8Array")
+      ((equal ty "str-out") "string")
       ((equal ty "void") "void")
       (t "unknown")))
 

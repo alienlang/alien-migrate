@@ -13,19 +13,20 @@
   (import am_bench :as bnc)
   (import am_advise :as adv)
   (import am_mutate :as mut)
+  (import am_doctor :as doc)
   (import am_init :as ini)
   (import am_pack :as pck)
   (import am_svg :as svg)
 
   ;; Returns MCP server semantic version string.
-  (def- server-version () -> str "0.5.0")
+  (def- server-version () -> str "0.6.0")
 
   ;; Returns concise MCP server instructions guiding agents to convert and optimize.
   (def- server-instructions () -> str
-    (cat "alien-migrate converts hot codebase slices to Alien with closed-loop optimization (100% zero-C across Python, Node.js, and WebAssembly). "
-         "Workflow: migrate_scan -> migrate_advise -> migrate_init -> migrate_build (-O2, --verify-ir) -> "
+    (cat "alien-migrate converts codebase slices to Alien bottom-up from Wave-0 leaves for gradual wholesale migration (100% zero-C across Python, Node.js, and WebAssembly). "
+         "Workflow: migrate_doctor -> migrate_scan (static leaf-first default) -> migrate_advise -> migrate_init -> migrate_build (-O2, --verify-ir) -> "
          "migrate_verify (0 mismatches) -> migrate_suite_parity -> migrate_mutate (optional alien-pit gate) -> "
-         "migrate_bench (interleaved A/B + p95/CV%) -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render."))
+         "migrate_bench -> migrate_scorecard (--svg-dir) -> migrate_pack -> migrate_render."))
 
   ;; Resolves Python executable from tool args, PYTHON3 env, or python3.
   (def- arg-python ((args (map str any))) -> str (!fs-ro !exec)
@@ -85,19 +86,20 @@
                     "openWorldHint" (j/json-bool ow))))
       (put (put (put (put (make-map) "name" name) "description" desc) "inputSchema" schema2) "annotations" ann)))
 
-  ;; Builds the compact tools/list array covering all 12 convert-and-optimize MCP tools.
+  ;; Builds the compact tools/list array covering all 13 convert-and-optimize MCP tools.
   (def- build-tools-list () -> (vec any)
     (vec
       (tool-def "migrate_scan"
-        "Profile repo with cProfile/V8 + AST to rank coarse seams (executes workload locally)."
-        (put (put (put (put (put (put (make-map)
+        "Static bottom-up leaf-first call-graph scan (default, zero execution), or optional cProfile/V8 scan when workload is supplied."
+        (put (put (put (put (put (put (put (make-map)
           "repo" (prop "string" "Repository root directory to scan"))
-          "workload" (prop "string" "Host snippet exercising a real workload"))
+          "static" (prop "boolean" "Force static leaf-first call-graph analysis (default when workload is omitted)"))
+          "workload" (prop "string" "Optional host snippet for profiled scan (omit for static leaf-first scan)"))
           "target" (prop "string" "Host target: python (default), node, or wasm"))
           "pythonpath" (prop "string" "Optional extra PYTHONPATH or NODE_PATH"))
           "python" (prop "string" "Optional Python interpreter path"))
           "node" (prop "string" "Optional Node.js executable path"))
-        (vec "repo" "workload") nil t t)
+        (vec "repo") nil t t)
       (tool-def "migrate_advise"
         "Analyze scan/bench JSON receipts to pick strategy, levers, gates, and manifest template."
         (put (put (put (put (make-map)
@@ -127,11 +129,12 @@
           "node" (prop "string" "Optional Node.js executable path"))
         (vec "spec" "out") nil t t)
       (tool-def "migrate_pack"
-        "Package verified zero-C wheel (.whl), dual CJS+ESM Node package, Wasm npm package, or assembled npm bundle."
-        (put (put (put (put (put (put (put (make-map)
+        "Package verified zero-C wheel (.whl), dual CJS+ESM Node package, Wasm npm package, assembled npm bundle, or Python wheelhouse."
+        (put (put (put (put (put (put (put (put (make-map)
           "spec" (prop "string" "Path to migrate.sexp manifest"))
-          "out" (prop "string" "Build output directory (omit when assemble_npm is set)"))
+          "out" (prop "string" "Build output directory (omit when assemble_npm or assemble_py is set)"))
           "assemble_npm" (prop "string" "Optional comma-separated platform Node package dirs to assemble"))
+          "assemble_py" (prop "string" "Optional comma-separated Python wheel files or dirs to verify and assemble into a PEP 503 wheelhouse"))
           "dist" (prop "string" "Output distribution directory"))
           "version" (prop "string" "Package version (PEP 440 for Python, SemVer for npm)"))
           "python" (prop "string" "Optional Python interpreter path"))
@@ -207,7 +210,11 @@
           "json_out" (prop "string" "Optional path for alien-pit JSON"))
           "sarif_out" (prop "string" "Optional path for SARIF 2.1.0 output"))
           "pit_bin" (prop "string" "Optional alien-pit binary path"))
-        (vec "target" "test_cmd") nil t t)))
+        (vec "target" "test_cmd") nil t t)
+      (tool-def "migrate_doctor"
+        "Check server-configured Alien compiler, alien-ir-verify, alien-render, host linker, Python abi3, Node N-API, alien-pit, and zero-C readiness."
+        (make-map)
+        (vec) t nil nil)))
 
   ;; Helper building a prompt argument descriptor map.
   (def- prompt-arg ((name str) (desc str) (req bool)) -> (map str any)
@@ -356,14 +363,19 @@
        (let* ((tgt (j/jget-str args "target" "python"))
               (repo (j/jget-str args "repo" ""))
               (wl (j/jget-str args "workload" ""))
+              (st-p (j/jget-bool args "static" nil))
               (pp (j/jget-str args "pythonpath" "")))
-         (if (or (fx= (len repo) 0) (fx= (len wl) 0))
-           (tool-reply "repo and workload are required" t)
-           (let* ((hbin (if (node-target-p tgt) (arg-node args) (arg-python args)))
-                  (r (scn/run-scan tgt hbin repo wl pp)))
-             (if (at r 0)
-               (tool-reply (j/encode-pretty (at r 2)) nil)
-               (tool-reply (at r 1) t))))))
+         (cond
+           ((fx= (len repo) 0) (tool-reply "repo is required" t))
+           ((and st-p (fx> (len wl) 0)) (tool-reply "static cannot be combined with workload" t))
+           (t
+            (let* ((hbin (if (node-target-p tgt) (arg-node args) (arg-python args)))
+                   (r (if (or st-p (fx= (len wl) 0))
+                        (scn/run-static-scan tgt hbin repo)
+                        (scn/run-scan tgt hbin repo wl pp))))
+              (if (at r 0)
+                (tool-reply (j/encode-pretty (at r 2)) nil)
+                (tool-reply (at r 1) t)))))))
       ((equal name "migrate_advise")
        (let ((sr (load-opt-json-map (j/jget-str args "scan_json" "") (j/jget-str args "scan_path" "") "scan"))
              (br (load-opt-json-map (j/jget-str args "bench_json" "") (j/jget-str args "bench_path" "") "bench")))
@@ -395,24 +407,31 @@
       ((equal name "migrate_pack")
        (let* ((spec-p (j/jget-str args "spec" ""))
               (out-d (j/jget-str args "out" ""))
-              (asm-csv (j/jget-str args "assemble_npm" ""))
+              (asm-npm (j/jget-str args "assemble_npm" ""))
+              (asm-py (j/jget-str args "assemble_py" ""))
               (dist-d (j/jget-str args "dist" ""))
-              (ver (j/jget-str args "version" "0.5.0")))
+              (ver (j/jget-str args "version" "0.1.0")))
          (cond
            ((or (fx= (len spec-p) 0) (fx= (len dist-d) 0)
-                (and (fx= (len out-d) 0) (fx= (len asm-csv) 0)))
-            (tool-reply "spec, dist, and either out or assemble_npm are required" t))
-           ((and (fx> (len out-d) 0) (fx> (len asm-csv) 0))
-            (tool-reply "assemble_npm cannot be combined with out" t))
+                (and (fx= (len out-d) 0) (fx= (len asm-npm) 0) (fx= (len asm-py) 0)))
+            (tool-reply "spec, dist, and one of out, assemble_npm, or assemble_py are required" t))
+           ((and (fx> (len asm-npm) 0) (fx> (len asm-py) 0))
+            (tool-reply "assemble_npm and assemble_py cannot be combined" t))
+           ((and (fx> (len out-d) 0) (or (fx> (len asm-npm) 0) (fx> (len asm-py) 0)))
+            (tool-reply "assemble_npm/assemble_py cannot be combined with out" t))
            ((not (sh/file-p spec-p))
             (tool-reply (cat "manifest not found: " spec-p) t))
            (t
             (let ((pr (sp/parse-slice-spec (sh/read-file-or spec-p ""))))
               (if (not (at pr 0))
                 (tool-reply (cat "manifest error: " (at pr 2)) t)
-                (let ((r (if (fx> (len asm-csv) 0)
-                           (pck/pack-assemble-npm (at pr 1) spec-p asm-csv dist-d ver (arg-node args))
-                           (pck/pack-slice (at pr 1) spec-p out-d dist-d ver (arg-python args) (arg-node args)))))
+                (let ((r (cond
+                           ((fx> (len asm-npm) 0)
+                            (pck/pack-assemble-npm (at pr 1) spec-p asm-npm dist-d ver (arg-node args)))
+                           ((fx> (len asm-py) 0)
+                            (pck/pack-assemble-py (at pr 1) spec-p asm-py dist-d ver (arg-python args)))
+                           (t
+                            (pck/pack-slice (at pr 1) spec-p out-d dist-d ver (arg-python args) (arg-node args))))))
                   (if (at r 0) (tool-reply (at r 1) nil) (tool-reply (at r 2) t)))))))))
       ((equal name "migrate_verify")
        (let* ((spec-p (j/jget-str args "spec" ""))
@@ -515,6 +534,10 @@
        (tool-reply (adv/playbook-text (j/jget-str args "topic" "overview")) nil))
       ((equal name "migrate_mutate")
        (exec-tool-mutate args))
+      ((equal name "migrate_doctor")
+       (let* ((dr (doc/run-doctor (sh/getenv-or "ALIEN_DIR" "") (sh/getenv-or "PYTHON3" "python3") (sh/getenv-or "NODE" "node")))
+              (enriched (put (at dr 1) "summary_report" (doc/format-doctor-report (at dr 1)))))
+         (tool-reply (j/encode-pretty enriched) (not (at dr 0)))))
       (t (tool-reply (cat "unknown tool: " name) t))))
 
   ;; Dispatches a tools/call request safely inside xa-try so failures never kill the MCP loop.

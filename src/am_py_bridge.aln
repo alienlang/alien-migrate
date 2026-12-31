@@ -52,6 +52,8 @@
       ((or (equal ty "i64") (equal ty "int") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "err-i64")) "int")
       ((or (equal ty "f32") (equal ty "f64")) "float")
       ((equal ty "bool") "bool")
+      ((equal ty "bytes-out") "bytes")
+      ((equal ty "str-out") "str")
       ((equal ty "void") "None")
       (t "object")))
 

@@ -67,9 +67,8 @@ before making changes:
   (or an email explicitly allowlisted via `ALIEN_ALLOWED_AUTHOR_EMAILS`).
 - Bot-authored commits must include:
   `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`
-- Every push to `main` requires an independent review trailer on each
-  introduced commit in exact format:
-  `Reviewed-By: <model>[, ...] (0C/0H/0M[/NL])`
-  (for example `Reviewed-By: independent reviewer, independent reviewer, independent reviewer (0C/0H/0M)`).
+- Complete independent multi-family review (`0C/0H/0M`) before pushing to `main`,
+  and omit `Reviewed-By:` trailers and LLM model names from public commit
+  messages and documentation (enforced by `check_pre_push`).
 - Pin the exact upstream `alienlang/alien` commit SHA in `ALIEN_REV` so local
   development and CI build against the same verified toolchain revision.

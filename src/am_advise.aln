@@ -56,23 +56,49 @@
   (def- push-if ((vec0 (vec any)) (flag bool) (v str)) -> (vec any)
     (if flag (vec-push vec0 v) vec0))
 
-  ;; Chooses optimization strategy label from scan hints and optional benchmark receipt.
-  (def- choose-strategy ((has-seam bool) (seam-nm str) (seam-fl str) (chatty-cnt i64)
+  ;; Collects up to limit pure Wave-0 leaf function IDs from actionable_units (or candidates fallback).
+  (def- collect-wave0-leaves-u ((units (vec any)) (i i64) (n i64) (limit i64) (acc (vec any))) -> (vec any)
+    (if (or (fx>= i n) (fx>= (len acc) limit))
+      acc
+      (let ((u (at units i)))
+        (if (j/jget-bool u "is_leaf" nil)
+          (collect-wave0-leaves-u units (fx+ i 1) n limit (vec-push acc (j/jget-str u "primary_id" "")))
+          (collect-wave0-leaves-u units (fx+ i 1) n limit acc)))))
+
+  ;; Fallback collector for Wave-0 non-D pure leaves from legacy static candidate rows.
+  (def- collect-wave0-leaves ((cands (vec any)) (i i64) (n i64) (limit i64) (acc (vec any))) -> (vec any)
+    (if (or (fx>= i n) (fx>= (len acc) limit))
+      acc
+      (let ((c (at cands i)))
+        (if (and (fx= (j/jget-int c "wave" -1) 0)
+                 (not (j/jget-bool c "in_cycle" nil))
+                 (not (j/jget-bool c "self_recursive" nil))
+                 (not (equal (j/jget-str c "grade" "D") "D")))
+          (collect-wave0-leaves cands (fx+ i 1) n limit (vec-push acc (j/jget-str c "id" (j/jget-str c "name" ""))))
+          (collect-wave0-leaves cands (fx+ i 1) n limit acc)))))
+
+  ;; Chooses optimization strategy label from scan hints (static leaf-first or profiled) and optional bench receipt.
+  (def- choose-strategy ((is-static bool) (has-seam bool) (seam-nm str) (seam-fl str) (chatty-cnt i64)
                          (has-bench bool) (has-calls bool) (speedup f64) (call-red f64)) -> str
     (cond
       ((and has-bench (not (f64< speedup 3.0))
             (or (not has-calls) (not (f64< call-red 50.0)) (not (f64< speedup 10.0))))
        "keep-and-verify")
+      ((and is-static (not has-seam)) "host-boundary-only")
       ((not has-seam) "need-workload-scan")
+      (is-static "leaf-first-wholesale-wave")
       ((and (parser-hint-p seam-nm seam-fl) (fx>= chatty-cnt 1)) "coalesced-event-tape")
       ((numeric-hint-p seam-nm seam-fl) "simd-numeric-slice")
       (t "coalesced-coarse-loop")))
 
   ;; Builds concrete optimization lever tags based on seam type, target, chatty leaves, and bench receipt.
-  (def- build-levers ((tgt str) (strategy str) (chatty-cnt i64) (has-bench bool) (has-calls bool)
+  (def- build-levers ((tgt str) (strategy str) (is-static bool) (chatty-cnt i64) (has-bench bool) (has-calls bool)
                       (speedup f64) (call-red f64) (mem-red f64) (alien-cv f64)) -> (vec any)
     (let* ((l0 (vec "enable_verify_ir"))
-           (l1 (push-if l0 (or (fx> chatty-cnt 0) (and has-bench (f64< speedup 3.0)))
+           (l0b (push-if l0 is-static "migrate_wave_0_leaves_first"))
+           (l0c (push-if l0b is-static "promote_higher_waves_bottom_up_after_parity"))
+           (l0d (push-if l0c is-static "keep_fallback_env_per_wave_until_wholesale_cutover"))
+           (l1 (push-if l0d (and (not is-static) (or (fx> chatty-cnt 0) (and has-bench (f64< speedup 3.0))))
                         "coalesce_chatty_leaves_into_caller"))
            (l2 (push-if l1 (equal strategy "coalesced-event-tape")
                         "emit_flat_event_tape_single_ffi_call"))
@@ -87,7 +113,7 @@
            (l7 (push-if l6 (and has-bench (f64> alien-cv 10.0))
                         "increase_bench_rounds_high_cv"))
            (l8 (push-if l7 (equal strategy "need-workload-scan")
-                        "run_migrate_scan_on_representative_workload")))
+                        "run_migrate_scan_on_target_repo")))
       l8))
 
   ;; Emits a validated migrate.sexp template for the recommended slice name, target, and mode.
@@ -130,47 +156,75 @@
              "      (params (src bytes))\n"
              "      (return i64)" gil-ln ")))\n"))))
 
-  ;; Builds deterministic advice map from optional scan-map and bench-map JSON maps.
+  ;; Builds deterministic advice map from optional scan-map (static leaf-first or profiled) and bench-map JSON maps.
   (def advise-from-receipts ((scan-map any) (bench-map any)) -> (map str any) !try
     (let* ((has-scan (mapp scan-map))
            (has-bench (mapp bench-map))
+           (is-static (and has-scan (equal (j/jget-str scan-map "mode" "") "static-leaf-first")))
            (raw-tgt (cond
                       ((and has-scan (has scan-map "target")) (j/jget-str scan-map "target" "python"))
                       ((and has-bench (has bench-map "target")) (j/jget-str bench-map "target" "python"))
                       (t "python")))
            (tgt (norm-target raw-tgt))
            (cands (if has-scan (j/jget-vec scan-map "candidates" (vec)) (vec)))
+           (has-units (and is-static (has scan-map "actionable_units")))
+           (units (if has-units (j/jget-vec scan-map "actionable_units" (vec)) (vec)))
            (coals (if has-scan (j/jget-vec scan-map "coalesce_seams" (vec)) (vec)))
-           (chatty-cnt (count-chatty cands 0 (len cands) 0))
+           (chatty-cnt (if is-static 0 (count-chatty cands 0 (len cands) 0)))
+           (top-unit (if (and has-units (fx> (len units) 0)) (at units 0) nil))
            (top-seam (cond
-                       ((fx> (len coals) 0) (at coals 0))
+                       ((mapp top-unit) top-unit)
+                       (has-units nil)
+                       ((and (not is-static) (fx> (len coals) 0)) (at coals 0))
                        ((fx> (len cands) 0) (first-non-d cands 0 (len cands)))
                        (t nil)))
            (has-seam (mapp top-seam))
-           (seam-nm (if has-seam (j/jget-str top-seam "name" "") ""))
-           (seam-fl (if has-seam (j/jget-str top-seam "file" "") ""))
+           (seam-nm (if has-seam
+                      (if (mapp top-unit) (j/jget-str top-unit "primary_name" "") (j/jget-str top-seam "name" ""))
+                      ""))
+           (seam-fl (if has-seam
+                      (if (mapp top-unit) (j/jget-str top-unit "primary_file" "") (j/jget-str top-seam "file" ""))
+                      ""))
+           (seam-wv (if has-seam (j/jget-int top-seam "wave" 0) 0))
+           (seam-scc (if has-seam (j/jget-int top-seam "scc_size" 1) 1))
+           (seam-leaf (if (mapp top-unit) (j/jget-bool top-unit "is_leaf" nil) (and (fx= seam-wv 0) (fx= seam-scc 1))))
+           (seam-members (if (mapp top-unit) (j/jget-vec top-unit "members" (vec)) (vec)))
            (speedup (if has-bench (j/jget-f64 bench-map "speedup_x" 0.0) 0.0))
            (has-calls (and has-bench (equal tgt "python") (has bench-map "call_reduction_pct")))
            (call-red (if has-calls (j/jget-f64 bench-map "call_reduction_pct" 0.0) 0.0))
            (mem-red (if has-bench (j/jget-f64 bench-map "mem_reduction_pct" 0.0) 0.0))
            (alien-cv (if has-bench (j/jget-f64 bench-map "alien_cv_pct" 0.0) 0.0))
-           (strategy (choose-strategy has-seam seam-nm seam-fl chatty-cnt has-bench has-calls speedup call-red))
+           (strategy (choose-strategy is-static has-seam seam-nm seam-fl chatty-cnt has-bench has-calls speedup call-red))
            (mode "alien-s")
-           (levers (build-levers tgt strategy chatty-cnt has-bench has-calls speedup call-red mem-red alien-cv))
+           (levers (build-levers tgt strategy is-static chatty-cnt has-bench has-calls speedup call-red mem-red alien-cv))
            (gates (put (put (put (put (make-map)
                         "verify_mismatches" 0)
                         "suite_parity_required" (j/json-true))
                         "min_coarse_speedup_x" 3.0)
                         "max_cv_pct" 10.0))
            (slice-nm (sanitize-slice-name seam-nm))
-           (use-simd (equal strategy "simd-numeric-slice"))
+           (use-simd (or (equal strategy "simd-numeric-slice") (numeric-hint-p seam-nm seam-fl)))
            (tmpl (emit-manifest-template slice-nm tgt mode seam-nm use-simd))
            (seam-out (if has-seam
-                       (put (put (put (make-map)
+                       (put (put (put (put (put (put (put (make-map)
                              "name" seam-nm)
                              "file" seam-fl)
+                             "wave" seam-wv)
+                             "scc_size" seam-scc)
+                             "is_leaf" (j/json-bool seam-leaf))
+                             "members" seam-members)
                              "cum_ms" (j/jget-f64 top-seam "cum_ms" 0.0))
                        (j/json-null)))
+           (w0-leaves (if has-units
+                        (collect-wave0-leaves-u units 0 (len units) 8 (vec))
+                        (collect-wave0-leaves cands 0 (len cands) 8 (vec))))
+           (wave-plan (if is-static
+                        (put (put (put (put (make-map)
+                              "wave_count" (j/jget-int scan-map "wave_count" 0))
+                              "leaf_count" (j/jget-int scan-map "leaf_count" 0))
+                              "next_unit_members" seam-members)
+                              "next_wave_0_leaves" w0-leaves)
+                        (j/json-null)))
            (reason (cond
                      ((equal strategy "keep-and-verify")
                       (cond
@@ -180,19 +234,24 @@
                          "Measured speedup meets coarse target (host call-count telemetry is unavailable for this target); keep slice and verify parity.")
                         (t
                          "Measured speedup is at least 10x coarse target (call-reduction gate waived); keep slice and verify parity.")))
+                     ((equal strategy "host-boundary-only")
+                      "Static call-graph scan completed, but all discovered functions are host boundaries (Grade D) or blocked by a Grade-D cycle; extract pure compute helpers first.")
+                     ((equal strategy "leaf-first-wholesale-wave")
+                      "Static call-graph analysis ready for gradual wholesale migration; port Wave-0 pure leaves (or complete sink SCC groups) first, verify parity, then promote callers bottom-up wave by wave.")
                      ((equal strategy "coalesced-event-tape")
                       "Parser/scanner seam with chatty leaves detected; coalesce into one GIL-free event-tape call.")
                      ((equal strategy "simd-numeric-slice")
                       "Numeric loop seam detected; compile zero-GC Typed Alien-S with --allow-fp-simd over zero-copy buffers.")
                      ((equal strategy "coalesced-coarse-loop")
                       "Coarse non-dynamic seam detected; move the enclosing loop into Alien-S to minimize FFI crossings.")
-                     (t "Provide a representative scan JSON receipt to rank coarse seams before porting."))))
-      (put (put (put (put (put (put (put (put (make-map)
+                     (t "Provide a static or profiled scan JSON receipt to rank migration waves before porting."))))
+      (put (put (put (put (put (put (put (put (put (make-map)
         "recommended_seam" seam-out)
         "recommended_mode" mode)
         "strategy" strategy)
         "reason" reason)
         "chatty_leaf_count" chatty-cnt)
+        "migration_waves" wave-plan)
         "levers" levers)
         "acceptance_gates" gates)
         "manifest_template" tmpl)))
@@ -206,16 +265,37 @@
   ;; Formats an advice map into a concise 7-bit ASCII bullet report.
   (def format-advice-report ((adv (map str any))) -> str
     (let* ((seam (get adv "recommended_seam"))
-           (seam-s (if (mapp seam)
-                     (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", "
-                          (s/fmt-f64-2 (j/jget-f64 seam "cum_ms" 0.0)) " ms inclusive)")
-                     "none yet (run scan first)"))
+           (waves (get adv "migration_waves"))
+           (is-static (mapp waves))
+           (seam-s
+             (cond
+               ((mapp seam)
+                (if is-static
+                  (let ((wv (j/jget-int seam "wave" 0))
+                        (sc (j/jget-int seam "scc_size" 1))
+                        (lf (j/jget-bool seam "is_leaf" nil)))
+                    (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", Wave " (str wv)
+                         (cond
+                           ((fx> sc 1) (cat " SCC (" (str sc) " functions)"))
+                           (lf " leaf")
+                           ((fx= wv 0) " recursive leaf")
+                           (t " caller"))
+                         ")"))
+                  (cat (j/jget-str seam "name" "") " (" (j/jget-str seam "file" "") ", "
+                       (s/fmt-f64-2 (j/jget-f64 seam "cum_ms" 0.0)) " ms inclusive)")))
+               (is-static
+                "none (all scanned functions are Grade D host boundaries or blocked by a Grade-D cycle)")
+               (t "none yet (run scan first)")))
+           (wave-line (if is-static
+                        (cat "- Static wave plan: " (str (j/jget-int waves "leaf_count" 0))
+                             " Wave-0 leaves across " (str (j/jget-int waves "wave_count" 0)) " wave(s)\n")
+                        (cat "- Chatty leaves flagged: " (str (j/jget-int adv "chatty_leaf_count" 0)) "\n")))
            (levs (j/jget-vec adv "levers" (vec)))
            (head (list (cat "=== alien-migrate Convert + Optimize Advice ===\n"
                             "- Recommended seam: " seam-s "\n"
                             "- Recommended mode: " (j/jget-str adv "recommended_mode" "alien-s") "\n"
                             "- Strategy: " (j/jget-str adv "strategy" "") "\n"
-                            "- Chatty leaves flagged: " (str (j/jget-int adv "chatty_leaf_count" 0)) "\n"
+                            wave-line
                             "- Rationale: " (j/jget-str adv "reason" "") "\n"
                             "- Optimization levers:\n")))
            (with-levs (fmt-lever-lines levs 0 (len levs) head))
@@ -234,7 +314,7 @@
          (cat "Manifest rules (migrate.sexp):\n"
               "- Top-level form: (migrate-slice (name \"...\") (target python|node|wasm) (mode alien-s|alien-lib) ...)\n"
               "- Valid param types: i64, int, u64, i32, u32, f32, f64, bool, bytes, mut-bytes, str, f32-slice, mut-f32-slice, f64-slice, mut-f64-slice, i64-slice, mut-i64-slice.\n"
-              "- Valid return types: i64, int, u64, i32, u32, f32, f64, bool, void, err-i64.\n"
+              "- Valid return types: i64, int, u64, i32, u32, f32, f64, bool, void, err-i64, bytes-out, str-out.\n"
               "- Never put leading underscores in slice or fn names; avoid Python/JS/C/wrapper keywords (then, BACKEND, memory, etc.).\n"
               "- (gil-release t) is rejected on writable mut-* buffer parameters.\n"
               "- Include (fallback-env \"ALIEN_MIGRATE_FALLBACK\") on python/node (omitted on wasm) and (verify-ir t).\n"))
@@ -242,6 +322,7 @@
          (cat "Typed Alien-S (.als) optimization rules:\n"
               "- Zero GC, zero libc, zero TLS, zero C compiler (100% Pure Alien-S abi3/N-API/wasm32 bridges).\n"
               "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF, and Wasm32.\n"
+              "- Use (return bytes-out) or (return str-out) for generated variable-length byte/UTF-8 returns without hand-written custom-als bridges.\n"
               "- Pass caller-owned scratch slices instead of (local-buf ...) inside framed functions that call-leaf.\n"
               "- Use explicit iterative stacks for nested parsers to avoid worker-thread stack overflow.\n"))
         ((equal t0 "alien-lib")
@@ -257,18 +338,18 @@
               "- Materialize host dict/list/str objects in a single zero-C Typed Alien-S loop via (als-extra \"...\") and (custom-als \"...\").\n"
               "- Fall back cleanly to the reference implementation on syntax errors, lone surrogates, or custom callbacks.\n"))
         ((equal t0 "optimize-loop")
-         (cat "Iterative Convert + Optimize loop:\n"
-              "- Step 1: migrate_scan -> find Grade [A] coarse seams and Grade [C] chatty leaves.\n"
-              "- Step 2: migrate_advise -> pick strategy (coalesced-event-tape, simd-numeric-slice, coalesced-coarse-loop).\n"
+         (cat "Iterative Gradual Wholesale Migration loop:\n"
+              "- Step 1: migrate_scan (static leaf-first default) -> compute bottom-up call-graph waves (Wave-0 leaves first).\n"
+              "- Step 2: migrate_advise -> pick Wave-0 leaf starter manifest or coalescing strategy.\n"
               "- Step 3: migrate_build with -O2 and --verify-ir (100% zero-C).\n"
               "- Step 4: migrate_verify (0 mismatches) + migrate_suite_parity (fallback=1 vs 0 both pass).\n"
               "- Step 4.5: migrate_mutate (alien-pit gate) -> kill survived_mutants by hardening tests or simplifying dead branches.\n"
-              "- Step 5: migrate_bench -> if speedup < 3.0x or call_reduction < 50%, coalesce caller loop and repeat.\n"
-              "- Step 6: if alien_cv_pct > 10%, increase --rounds/--inner before trusting medians.\n"
+              "- Step 5: promote Wave-1 callers once Wave-0 leaves pass parity, coalescing call boundaries as waves merge.\n"
+              "- Step 6: migrate_bench -> verify interleaved A/B medians and CV <= 10%.\n"
               "- Step 7: migrate_scorecard + migrate_render for final review.\n"))
         (t
          (cat "alien-migrate Convert + Optimize Overview:\n"
               "- Topics: overview, manifest, alien-s, alien-lib, event-tape, optimize-loop.\n"
-              "- Core rule: profile first, coalesce chatty leaves, verify semantic cliffs, prove speedup with interleaved A/B medians.\n"
+              "- Core rule: start from static Wave-0 leaves for gradual wholesale migration, verify semantic cliffs, and promote callers bottom-up.\n"
               "- Always keep ALIEN_MIGRATE_FALLBACK=1 rollback working.\n"
-              "- Typical targets: >= 3.0x coarse speedup, >= 50% call reduction, 0 verify mismatches, CV <= 10%.\n"))))))
+              "- Typical targets: 0 verify mismatches, full suite parity, CV <= 10%.\n"))))))

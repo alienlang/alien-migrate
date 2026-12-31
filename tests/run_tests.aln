@@ -12,6 +12,8 @@
 (import am_scan :as scn)
 (import am_verify :as vrf)
 (import am_bench :as bnc)
+(import v060_regressions :as vr)
+(import v060_regressions2 :as vr2)
 
 ;; Asserts cond is truthy, printing [FAIL] and returning nil on failure.
 (def- chk ((ok bool) (label str)) -> bool !io
@@ -2251,6 +2253,546 @@
               (fx= (at ri-ut 0) 0) (at bi-ut 0) (fx= (at ti-ut 0) 0) (fx= (at ti-ut-fb 0) 0))
          "v0.5.0 R3/R4: mandatory addon_sha256, nested npm precedence, builtin fallback, raw .d.ts compare, ALIEN_SLICE, and stdlib/coloc Python init tests")))
 
+;; Tests v0.6.0 static leaf-first scan + advise (Python + Node/TS, CWD isolation, package/scope/regex/BOM/FIFO/SCC) and doctor preflight.
+(def- test-v060-static-and-doctor ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_sd"))
+         (_md (sh/mkdir-p d))
+         (cli-bin "build/alien-migrate")
+         (srepo-py (sh/path-join d "srepo_py"))
+         (_msp (sh/mkdir-p (sh/path-join srepo-py "pkg")))
+         (_wp0 (sh/write-atomic (sh/path-join srepo-py "json.py") "raise SystemExit('CWD hijack must never execute')\n" nil))
+         (_wp1 (sh/write-atomic (sh/path-join srepo-py "leaves.py")
+                 (cat "raise RuntimeError('static scan must never execute target code')\n"
+                      "def pure_leaf(x: int) -> int:\n    s = 0\n    for i in range(x):\n        s += i\n    return s\n\n"
+                      "def cyc_a(n):\n    return cyc_b(n - 1) if n > 0 else 0\n\n"
+                      "def cyc_b(n):\n    return cyc_a(n - 1) if n > 0 else 1\n") nil))
+         (_wp2 (sh/write-atomic (sh/path-join srepo-py "mid.py")
+                 (cat "from leaves import pure_leaf\n"
+                      "def mid_caller(n):\n    return pure_leaf(n) + 1\n\n"
+                      "def top_entry(n):\n    return mid_caller(n) * 2\n\n"
+                      "def outer_with_nested_gen(x):\n    def inner():\n        yield x\n    return open('x')\n\n"
+                      "def shadow_param(pure_leaf):\n    return pure_leaf(1)\n\n"
+                      "async def async_edge(x):\n    return eval(x)\n") nil))
+         (_wp3 (sh/write-atomic (sh/path-join srepo-py "pkg/__init__.py")
+                 "from .a import pkg_leaf\ndef pkg_init_caller(x):\n    return pkg_leaf(x)\n" nil))
+         (_wp4 (sh/write-atomic (sh/path-join srepo-py "pkg/a.py")
+                 "class Base:\n    def inh(self):\n        return 1\nclass Child(Base):\n    def call_inh(self):\n        return self.inh()\n    def open(self):\n        return 2\ndef pkg_leaf(x):\n    return x + 1\n" nil))
+         (sp-j (sh/path-join d "static_py.json"))
+         (sp-r (sh/exec-cmd (list py "-I" "-c"
+                  (cat "import os, subprocess, sys\n"
+                       "cli, repo, outj, pyb, adir = sys.argv[1:6]\n"
+                       "os.mkfifo(os.path.join(repo, 'hang.py'))\n"
+                       "r1 = subprocess.run([os.path.abspath(cli), 'scan', '--repo', '.', '--target', 'python', '--json', outj, '--python', pyb], cwd=repo, capture_output=True, text=True)\n"
+                       "assert r1.returncode == 0, r1.stderr\n"
+                       "r2 = subprocess.run([os.path.abspath(cli), 'doctor', '--alien-dir', adir, '--python', pyb], cwd=repo, capture_output=True, text=True)\n"
+                       "assert r2.returncode == 0, r2.stderr\n"
+                       "print('ISOLATED_OK')\n") cli-bin srepo-py sp-j py adir) ""))
+         (adv-j (sh/path-join d "static_adv.json"))
+         (adv-r (sh/exec-cmd (list cli-bin "advise" "--scan" sp-j "--json" adv-j) ""))
+         (sp-conf (sh/exec-cmd (list cli-bin "scan" "--repo" srepo-py "--static" "--workload" "1+1") ""))
+         (sp-fals (sh/exec-cmd (list cli-bin "scan" "--repo" srepo-py "--static=false") ""))
+         (srepo-nd (sh/path-join d "srepo_nd"))
+         (_msn (sh/mkdir-p srepo-nd))
+         (_wn1 (sh/write-atomic (sh/path-join srepo-nd "app.ts")
+                 (cat "/**\n * doc\n * doc\n */\n"
+                      "export function leafLoop(n: number): number { let acc = 0; for (let i = 0; i < n; i++) acc += i; return acc; }\n"
+                      "export function rxAndTmpl(s: string): string { const r = /\"/g; const b = /}/; return `${leafLoop(3)}` + r.source + b.source; }\n"
+                      "const arrowExpr = (x: number): number => leafLoop(x) + 1;\n"
+                      "function parse(x: string): any { return JSON.parse(x); }\n"
+                      "class C { method(x: number): number { return leafLoop(x); } }\n") nil))
+         (sn-j (sh/path-join d "static_nd.json"))
+         (sn-r (sh/exec-cmd (list cli-bin "scan" "--repo" srepo-nd "--target" "node" "--json" sn-j "--node" nd) ""))
+         (s-chk (sh/exec-cmd (list py "-I" "-c"
+                  (cat "import json, sys\n"
+                       "sp, av, sn = [json.load(open(p)) for p in sys.argv[1:4]]\n"
+                       "assert sp['mode'] == 'static-leaf-first' and sp['cycle_count'] == 1 and sp['skipped_files'] >= 1\n"
+                       "by_n = {c['name']: c for c in sp['candidates']}\n"
+                       "assert by_n['pure_leaf']['wave'] == 0 and by_n['mid_caller']['wave'] == 1 and by_n['top_entry']['wave'] == 2\n"
+                       "assert by_n['pkg_init_caller']['wave'] == 1 and by_n['Child.call_inh']['wave'] == 1\n"
+                       "assert not by_n['outer_with_nested_gen']['has_yield'] and by_n['outer_with_nested_gen']['callee_count'] == 0\n"
+                       "assert by_n['shadow_param']['callee_count'] == 0\n"
+                       "assert av['strategy'] == 'leaf-first-wholesale-wave' and av['migration_waves']['leaf_count'] >= 1\n"
+                       "nb = {c['name']: c for c in sn['candidates']}\n"
+                       "assert nb['leafLoop']['wave'] == 0 and nb['leafLoop']['loc'] == 1\n"
+                       "assert nb['rxAndTmpl']['wave'] == 1 and nb['arrowExpr']['wave'] == 1 and nb['C.method']['wave'] == 1\n"
+                       "assert not nb['parse']['in_cycle'] and nb['parse']['callee_count'] == 0\n"
+                       "print('STATIC_R2_OK')\n") sp-j adv-j sn-j) ""))
+         (doc-j (sh/path-join d "doctor.json"))
+         (doc-ej (sh/path-join d "doctor_empty.json"))
+         (doc-ok (sh/exec-cmd (list cli-bin "doctor" "--alien-dir" adir "--python" py "--node" nd "--json" doc-j) ""))
+         (doc-bad (sh/exec-cmd (list cli-bin "doctor" "--alien-dir" "/nonexistent/alien_dir_v060" "--python" py "--node" nd) ""))
+         (doc-emp (sh/exec-cmd (list cli-bin "doctor" "--alien-dir" "" "--json" doc-ej) ""))
+         (doc-chk (sh/exec-cmd (list py "-I" "-c"
+                    "import json, sys; m = json.load(open(sys.argv[1])); r = m['ready_targets']; assert m['overall_ok'] and r['python'] and r['node'] and r['wasm'] and m['zero_c']['ok']; print('DOC_OK')"
+                    doc-j) "")))
+    (and
+      (chk (and (fx= (at sp-r 0) 0) (s/contains (at sp-r 1) "ISOLATED_OK")
+                (fx= (at adv-r 0) 0) (fx= (at sp-conf 0) 2) (fx= (at sp-fals 0) 2)
+                (fx= (at sn-r 0) 0) (fx= (at s-chk 0) 0) (s/contains (at s-chk 1) "STATIC_R2_OK"))
+           "v0.6.0 static leaf-first scan + advise (Python+TS, -I CWD isolation, FIFO, pkg/__init__, regex/template, SCC)")
+      (chk (and (fx= (at doc-ok 0) 0) (fx= (at doc-bad 0) 1) (fx= (at doc-emp 0) 2) (not (sh/file-p doc-ej))
+                (fx= (at doc-chk 0) 0) (s/contains (at doc-chk 1) "DOC_OK"))
+           "v0.6.0 doctor CLI preflight (per-target ready_targets + early --alien-dir '' check before JSON write)"))))
+
+;; Tests v0.6.0 generated zero-C bytes-out/str-out ABI across Python, Node, and Wasm (codec pilot + BOM/zeroing/UTF-8/mut rejection).
+(def- test-v060-outbuf-abi ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_ob"))
+         (_md (sh/mkdir-p d))
+         (cli-bin "build/alien-migrate")
+         (c-py (sh/path-join d "codec_py"))
+         (c-nd (sh/path-join d "codec_nd"))
+         (c-wm (sh/path-join d "codec_wm"))
+         (bc-py (bld/build-slice-target "examples/codec_simd_pilot/migrate_py.sexp" c-py adir py nd))
+         (bc-nd (bld/build-slice-target "examples/codec_simd_pilot/migrate_node.sexp" c-nd adir py nd))
+         (bc-wm (bld/build-slice-target "examples/codec_simd_pilot/migrate_wasm.sexp" c-wm adir py nd))
+         (ref-d (sh/path-join d "codec_refs"))
+         (_mrf (sh/mkdir-p ref-d))
+         (_wpyref (sh/write-atomic (sh/path-join ref-d "codec_ref.py")
+                    (cat "import base64, urllib.parse\n"
+                         "def b64_encode(b): return base64.b64encode(b).decode('ascii')\n"
+                         "def b64_decode(s):\n"
+                         "    if len(s) % 4 != 0: raise ValueError('bad len')\n"
+                         "    try: return base64.b64decode(s.encode('ascii'), validate=True)\n"
+                         "    except Exception as e: raise ValueError(str(e))\n"
+                         "def url_percent_encode(b): return urllib.parse.quote_from_bytes(b, safe=b'-._~')\n") nil))
+         (vr-py (sh/exec-cmd (list cli-bin "verify" "--spec" "examples/codec_simd_pilot/migrate_py.sexp" "--out" c-py "--ref" "codec_ref" "--ref-dir" ref-d "--fuzz-cases" "40" "--python" py) ""))
+         (bo-chk (sh/exec-cmd (list py "-I" "-c"
+                   (cat "import base64, sys, urllib.parse; sys.path.insert(0, sys.argv[1]); import codec_simd_py as c\n"
+                        "for raw in [b'', b'a', b'ab', b'abc', bytes(range(256)), bytes(range(256)) * 20]:\n"
+                        "    e = c.b64_encode(raw); assert e == base64.b64encode(raw).decode('ascii')\n"
+                        "    assert c.b64_decode(e) == raw\n"
+                        "    assert c.url_percent_encode(raw) == urllib.parse.quote_from_bytes(raw, safe=b'-._~')\n"
+                        "print('CODEC_PY_OK')\n") c-py) ""))
+         (bo-nd-chk (sh/exec-cmd (list nd "-e"
+                      (cat "const cn = require(process.argv[1] + '/codec_simd_node.js');\n"
+                           "const cw = require(process.argv[2] + '/codec_simd_wasm.cjs');\n"
+                           "const big = Buffer.alloc(6000); for (let i = 0; i < 6000; i++) big[i] = i & 255;\n"
+                           "for (const m of [cn, cw]) {\n"
+                           "  for (const raw of [Buffer.alloc(0), Buffer.from('hello'), big]) {\n"
+                           "    const e = m.b64_encode(raw); if (e !== raw.toString('base64')) throw new Error('b64');\n"
+                           "    const d = Buffer.from(m.b64_decode(e)); if (Buffer.compare(d, raw) !== 0) throw new Error('dec');\n"
+                           "  }\n"
+                           "  if (m.url_percent_encode(Buffer.from('a b/c-_.~')) !== 'a%20b%2Fc-_.~') throw new Error('url');\n"
+                           "}\n"
+                           "console.log('CODEC_JS_OK');\n") c-nd c-wm) ""))
+         ;; R2: BOM preservation, zeroed short-write, malformed UTF-8 cliffs, and mut-bytes + *-out spec rejection
+         (ed-d (sh/path-join d "edge_out"))
+         (_med (sh/mkdir-p ed-d))
+         (_wed (sh/write-atomic (sh/path-join ed-d "edge.als")
+                 (cat "(def echo_s ((src (slice u8)) (out (slice u8 mut))) -> i64\n"
+                      "  (let ((n i64 (len src)) (i i64 0))\n"
+                      "    (if (> n (len out)) (return n))\n"
+                      "    (while (< i n) (put! out i (at src i)) (set! i (+ i 1)))\n"
+                      "    (return n)))\n"
+                      "(def short_w ((n i64) (out (slice u8 mut))) -> i64\n"
+                      "  (if (> n (len out)) (return n))\n"
+                      "  (if (> n 0) (put! out 0 65))\n"
+                      "  (return n))\n") nil))
+         (_wep (sh/write-atomic (sh/path-join ed-d "p.sexp") "(migrate-slice (name \"ed_py\") (target python) (mode alien-s) (source \"edge.als\") (verify-ir t) (exports (fn \"echo_s\" (c-name \"echo_s\") (params (src bytes)) (return str-out)) (fn \"short_w\" (c-name \"short_w\") (params (n i64)) (return bytes-out))))\n" nil))
+         (_wen (sh/write-atomic (sh/path-join ed-d "n.sexp") "(migrate-slice (name \"ed_nd\") (target node) (mode alien-s) (source \"edge.als\") (verify-ir t) (exports (fn \"echo_s\" (c-name \"echo_s\") (params (src bytes)) (return str-out)) (fn \"short_w\" (c-name \"short_w\") (params (n i64)) (return bytes-out))))\n" nil))
+         (_wew (sh/write-atomic (sh/path-join ed-d "w.sexp") "(migrate-slice (name \"ed_wm\") (target wasm) (mode alien-s) (source \"edge.als\") (verify-ir t) (exports (fn \"echo_s\" (c-name \"echo_s\") (params (src bytes)) (return str-out)) (fn \"short_w\" (c-name \"short_w\") (params (n i64)) (return bytes-out))))\n" nil))
+         (bep (bld/build-slice-target (sh/path-join ed-d "p.sexp") (sh/path-join ed-d "bp") adir py nd))
+         (ben (bld/build-slice-target (sh/path-join ed-d "n.sexp") (sh/path-join ed-d "bn") adir py nd))
+         (bew (bld/build-slice-target (sh/path-join ed-d "w.sexp") (sh/path-join ed-d "bw") adir py nd))
+         (ed-py (sh/exec-cmd (list py "-I" "-c"
+                  (cat "import sys; sys.path.insert(0, sys.argv[1]); import ed_py as m\n"
+                       "assert m.echo_s(b'\\xef\\xbb\\xbfA') == '\\ufeffA'\n"
+                       "assert m.short_w(16) == b'A' + b'\\x00' * 15 and m.short_w(3000) == b'A' + b'\\x00' * 2999\n"
+                       "for bad in [b'\\xff\\xfe', b'\\xc0\\xaf', b'\\xed\\xa0\\x80', b'\\xf4\\x90\\x80\\x80', b'\\xe2\\x82']:\n"
+                       "    try: m.echo_s(bad); raise AssertionError('accepted')\n"
+                       "    except UnicodeDecodeError: pass\n"
+                       "print('EDGE_PY_OK')\n") (sh/path-join ed-d "bp")) ""))
+         (ed-js (sh/exec-cmd (list nd "-e"
+                  (cat "const mn = require(process.argv[1] + '/ed_nd.js'), mw = require(process.argv[2] + '/ed_wm.cjs');\n"
+                       "for (const m of [mn, mw]) {\n"
+                       "  const s = m.echo_s(Buffer.from([0xef, 0xbb, 0xbf, 0x41]));\n"
+                       "  if (s.length !== 2 || s.charCodeAt(0) !== 0xfeff || s[1] !== 'A') throw new Error('BOM mismatch');\n"
+                       "  const z = Buffer.from(m.short_w(5000));\n"
+                       "  if (z[0] !== 65 || z.subarray(1).some(b => b !== 0)) throw new Error('unzeroed short_w');\n"
+                       "  for (const b of [[0xff,0xfe],[0xc0,0xaf],[0xed,0xa0,0x80],[0xf4,0x90,0x80,0x80],[0xe2,0x82]]) {\n"
+                       "    let ok = false; try { m.echo_s(Buffer.from(b)); } catch { ok = true; }\n"
+                       "    if (!ok) throw new Error('accepted invalid utf8');\n"
+                       "  }\n"
+                       "}\n"
+                       "console.log('EDGE_JS_OK');\n") (sh/path-join ed-d "bn") (sh/path-join ed-d "bw")) ""))
+         (mut-rej (sp/parse-slice-spec "(migrate-slice (name \"m\") (target python) (mode alien-s) (source \"m.als\") (exports (fn \"f\" (c-name \"f\") (params (a mut-bytes)) (return bytes-out))))"))
+         (abi-bad-out (abi/verify-kernel-header-abi
+                        (at (sp/parse-slice-spec "(migrate-slice (name \"a\") (target python) (mode alien-s) (source \"a.als\") (exports (fn \"f\" (c-name \"f\") (params (x i64)) (return bytes-out))))") 1)
+                        "int64_t f(int64_t x);\n")))
+    (and
+      (chk (and (at bc-py 0) (at bc-nd 0) (at bc-wm 0) (fx= (at vr-py 0) 0)
+                (fx= (at bo-chk 0) 0) (s/contains (at bo-chk 1) "CODEC_PY_OK")
+                (fx= (at bo-nd-chk 0) 0) (s/contains (at bo-nd-chk 1) "CODEC_JS_OK"))
+           "v0.6.0 generated zero-C bytes-out/str-out ABI across Python, Node, and Wasm (fast path + retry + diff verify)")
+      (chk (and (at bep 0) (at ben 0) (at bew 0) (not (at mut-rej 0)) (not (at abi-bad-out 0))
+                (fx= (at ed-py 0) 0) (s/contains (at ed-py 1) "EDGE_PY_OK")
+                (fx= (at ed-js 0) 0) (s/contains (at ed-js 1) "EDGE_JS_OK"))
+           "v0.6.0 R2 bytes-out/str-out safety: U+FEFF BOM parity, zeroed short-write, 5 UTF-8 cliffs, mut-slice rejection"))))
+
+;; Tests v0.6.0 pack --assemble-py wheelhouse security guards (allowlist, METADATA, wrapper bind, PEP 503) and Win64 COFF extern-c.
+(def- test-v060-wheelhouse-and-w64 ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_wh"))
+         (_md (sh/mkdir-p d))
+         (cli-bin "build/alien-migrate")
+         (c-py (sh/path-join d "codec_py"))
+         (bc-py (bld/build-slice-target "examples/codec_simd_pilot/migrate_py.sexp" c-py adir py nd))
+         (wp-d (sh/path-join d "whl_part"))
+         (wa-d (sh/path-join d "whl_asm"))
+         (pw-r (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/codec_simd_pilot/migrate_py.sexp" "--out" c-py "--dist" wp-d "--version" "0.6.0" "--python" py) ""))
+         (aw-r (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/codec_simd_pilot/migrate_py.sexp" "--assemble-py" wp-d "--dist" wa-d "--version" "0.6.0" "--python" py) ""))
+         (aw-conf (sh/exec-cmd (list cli-bin "pack" "--spec" "examples/codec_simd_pilot/migrate_py.sexp" "--out" c-py "--assemble-py" wp-d "--dist" (sh/path-join d "wc") "--version" "0.6.0") ""))
+         (aw-chk (sh/exec-cmd (list py "-I" "-c"
+                   (cat "import base64, hashlib, json, os, subprocess, sys, zipfile\n"
+                        "cli, wp_d, wa_d, tmp_d = sys.argv[1:5]\n"
+                        "spec = 'examples/codec_simd_pilot/migrate_py.sexp'\n"
+                        "wh_d = os.path.join(wa_d, 'codec_simd_py-0.6.0-wheelhouse')\n"
+                        "rc = json.load(open(os.path.join(wh_d, 'wheelhouse_receipt.json')))\n"
+                        "assert rc['format'] == 'alien-python-wheelhouse' and rc['zero_c'] is True and len(rc['wheels']) == 1\n"
+                        "idx = open(os.path.join(wh_d, 'codec-simd-py', 'index.html')).read()\n"
+                        "assert '#sha256=' + rc['wheels'][0]['sha256'] in idx\n"
+                        "orig_whl = os.path.join(wp_d, rc['wheels'][0]['filename'])\n"
+                        "def rebuild(tag, mut_fn):\n"
+                        "    od = os.path.join(tmp_d, 'm_' + tag); os.makedirs(od, exist_ok=True)\n"
+                        "    ow = os.path.join(od, os.path.basename(orig_whl))\n"
+                        "    with zipfile.ZipFile(orig_whl, 'r') as zi:\n"
+                        "        ent = {i.filename: zi.read(i.filename) for i in zi.infolist()}\n"
+                        "    mut_fn(ent)\n"
+                        "    rk = [k for k in ent if k.endswith('/RECORD')][0]\n"
+                        "    rl = [f'{k},sha256=' + base64.urlsafe_b64encode(hashlib.sha256(v).digest()).rstrip(b'=').decode() + f',{len(v)}' for k, v in ent.items() if k != rk]\n"
+                        "    rl.append(f'{rk},,'); ent[rk] = ('\\n'.join(rl) + '\\n').encode()\n"
+                        "    with zipfile.ZipFile(ow, 'w') as zo:\n"
+                        "        for k, v in ent.items(): zo.writestr(k, v)\n"
+                        "    return ow\n"
+                        "def expect_fail(inp, tag, want):\n"
+                        "    r = subprocess.run([cli, 'pack', '--spec', spec, '--assemble-py', inp, '--dist', os.path.join(tmp_d, 'o_' + tag), '--version', '0.6.0', '--python', sys.executable], capture_output=True, text=True)\n"
+                        "    assert r.returncode != 0 and want in r.stderr, f'{tag}: rc={r.returncode} err={r.stderr}'\n"
+                        "expect_fail(orig_whl + ',' + orig_whl, 'dup', 'duplicate wheel platform tag')\n"
+                        "expect_fail(rebuild('pth', lambda e: e.__setitem__('evil.pth', b'import os\\n')), 'pth', 'unexpected extra wheel members')\n"
+                        "expect_fail(rebuild('bs', lambda e: e.__setitem__('a\\\\b.py', b'x=1')), 'bs', 'unsafe ZIP path')\n"
+                        "expect_fail(rebuild('meta', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: other\\nVersion: 0.6.0\\n')), 'meta', 'METADATA Name/Version mismatch')\n"
+                        "expect_fail(rebuild('dupm', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: codec_simd_py\\nName: evil\\nVersion: 0.6.0\\n')), 'dupm', 'METADATA Name/Version mismatch')\n"
+                        "expect_fail(rebuild('pure', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/WHEEL', b'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: cp311-abi3-' + rc['wheels'][0]['platform_tag'].encode() + b'\\n')), 'pure', 'WHEEL schema mismatch')\n"
+                        "expect_fail(rebuild('nopi', lambda e: e.pop('codec_simd_py.pyi')), 'nopi', 'missing required wheel members')\n"
+                        "expect_fail(rebuild('wrap', lambda e: e.__setitem__('codec_simd_py.py', b'BACKEND = \"alien\"\\n')), 'wrap', 'does not match manifest-generated wrapper')\n"
+                        "expect_fail(rebuild('elf', lambda e: e.__setitem__('_codec_simd_py_alien.abi3.so', b'\\x7fELF\\x02\\x01' + b'\\x00'*10 + b'\\x03\\x00\\x3e\\x00' + b'\\x00'*108)), 'elf', 'ELF header/arch mismatch')\n"
+                        "expect_fail(rebuild('mver', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 9.9\\nName: codec_simd_py\\nVersion: 0.6.0\\n')), 'mver', 'invalid Metadata-Version')\n"
+                        "expect_fail(rebuild('reqp', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: codec_simd_py\\nVersion: 0.6.0\\nRequires-Python: ==2.7\\n')), 'reqp', 'Requires-Python mismatch')\n"
+                        "gap_d = os.path.join(tmp_d, 'm_gap'); os.makedirs(gap_d, exist_ok=True)\n"
+                        "gap_whl = os.path.join(gap_d, os.path.basename(orig_whl))\n"
+                        "raw_w = open(orig_whl, 'rb').read()\n"
+                        "ep = raw_w.rfind(b'PK\\x05\\x06')\n"
+                        "open(gap_whl, 'wb').write(raw_w[:ep] + b'\\x00'*16 + raw_w[ep:])\n"
+                        "expect_fail(gap_whl, 'gap', 'non-canonical ZIP central directory')\n"
+                        "print('WHL_R2_OK')\n") cli-bin wp-d wa-d d) ""))
+         ;; Win64 COFF extern-c + --export-dll static verification (upstream 4060d65450)
+         (w64-als (sh/path-join d "w64_extc.als"))
+         (w64-obj (sh/path-join d "w64_extc.obj"))
+         (_ww64 (sh/write-atomic w64-als
+                  (cat "(extern-c host_add ((a i64) (b i64)) -> i64 \"am_host_add\")\n"
+                       "(def win_entry ((x i64)) -> i64\n"
+                       "  (return (host_add x 7)))\n") nil))
+         (tools (bld/resolve-alien-tools adir))
+         (w64-r (sh/exec-cmd (list (at tools 1) "--alien-s" "--target" "x86-64-pc-windows-msvc"
+                                   "--allow-extern-c" "--export-dll" "win_entry" "--verify-ir" "-O2"
+                                   "--file" w64-als "--out-obj" w64-obj) ""))
+         (w64-chk (sh/exec-cmd (list py "-I" "-c"
+                    "import struct, sys; b = open(sys.argv[1], 'rb').read(); assert struct.unpack_from('<H', b, 0)[0] == 0x8664 and b'am_host_add' in b and b'.drectve' in b and b'win_entry' in b; print('W64_EXTC_OK')"
+                    w64-obj) "")))
+    (and
+      (chk (and (at bc-py 0) (fx= (at pw-r 0) 0) (fx= (at aw-r 0) 0) (fx= (at aw-conf 0) 2)
+                (fx= (at aw-chk 0) 0) (s/contains (at aw-chk 1) "WHL_R2_OK"))
+           "v0.6.0 R2 pack --assemble-py fortress (member allowlist, METADATA, wrapper binding, fake ELF, ZIP safety)")
+      (chk (and (fx= (at w64-r 0) 0) (fx= (at w64-chk 0) 0) (s/contains (at w64-chk 1) "W64_EXTC_OK"))
+           "v0.6.0 Win64 COFF extern-c + --export-dll static verification (pinned 4060d65450)"))))
+
+;; Tests v0.6.0 R3 regressions: Python src/ layout, __init__ re-exports, local imports/shadowing, closures/lambdas,
+;; C3 MRO diamond, super/ctor, JS/TS default+mixed+side-effect+CJS imports, obj return types, generics, JSX, doctor stdlib/pit.
+(def- test-v060-r3-regressions ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_r3"))
+         (_md (sh/mkdir-p d))
+         (cli-bin "build/alien-migrate")
+         (chk-r (sh/exec-cmd (list py "-I" "-c"
+                  (cat "import json, os, stat, subprocess, sys\n"
+                       "cli, d, pyb, ndb, adir = sys.argv[1:6]\n"
+                       "cli = os.path.abspath(cli)\n"
+                       "pr = os.path.join(d, 'py_r3')\n"
+                       "os.makedirs(os.path.join(pr, 'src', 'lib'), exist_ok=True)\n"
+                       "open(os.path.join(pr, 'src', 'lib', '__init__.py'), 'w').write('from .core import leaf\\n')\n"
+                       "open(os.path.join(pr, 'src', 'lib', 'core.py'), 'w').write('def leaf(x): return x + 1\\nclass Box:\\n    def __init__(self, v): self.v = leaf(v)\\n')\n"
+                       "open(os.path.join(pr, 'src', 'lib', 'api.py'), 'w').write(\n"
+                       "    'from lib.core import leaf, Box\\nfrom lib import leaf as re_leaf\\nimport lib.core as cmod\\n'\n"
+                       "    'def via_src(x): return leaf(x)\\n'\n"
+                       "    'def via_reexp(x): return re_leaf(x)\\n'\n"
+                       "    'def via_local_imp(x):\\n    from lib.core import leaf as lf\\n    return lf(x)\\n'\n"
+                       "    'def via_closure(x):\\n    f = lambda z: leaf(z)\\n    return f(x)\\n'\n"
+                       "    'def via_ctor(x): return Box(x)\\n'\n"
+                       "    'def shadow_mod(cmod): return cmod.leaf(1)\\n'\n"
+                       "    'class A:\\n    def m(self): return 1\\n'\n"
+                       "    'class B(A): pass\\n'\n"
+                       "    'class C(A):\\n    def m(self): return 2\\n'\n"
+                       "    'class D(B, C):\\n    def call_m(self): return self.m()\\n    def call_sup(self): return super().m()\\n'\n"
+                       ")\n"
+                       "pj = os.path.join(d, 'py_r3.json')\n"
+                       "assert subprocess.run([cli, 'scan', '--repo', pr, '--target', 'python', '--json', pj, '--python', pyb], check=False).returncode == 0\n"
+                       "sp = {c['name']: c for c in json.load(open(pj))['candidates']}\n"
+                       "for fn in ('via_src', 'via_reexp', 'via_local_imp', 'via_closure', 'via_ctor'):\n"
+                       "    assert sp[fn]['wave'] >= 1, f'{fn} false Wave 0: {sp[fn]}'\n"
+                       "assert sp['shadow_mod']['callee_count'] == 0, sp['shadow_mod']\n"
+                       "assert sp['D.call_m']['callees'] == ['src/lib/api.py:C.m'], sp['D.call_m']\n"
+                       "assert sp['D.call_sup']['callees'] == ['src/lib/api.py:C.m'], sp['D.call_sup']\n"
+                       "mx = os.path.join(d, 'mix_scc'); os.makedirs(mx)\n"
+                       "open(os.path.join(mx, 'm.py'), 'w').write('def c_fn(x): return d_fn(x)\\nasync def d_fn(x): return c_fn(x)\\n')\n"
+                       "mj, aj = os.path.join(d, 'm.json'), os.path.join(d, 'a.json')\n"
+                       "assert subprocess.run([cli, 'scan', '--repo', mx, '--target', 'python', '--json', mj, '--python', pyb]).returncode == 0\n"
+                       "assert subprocess.run([cli, 'advise', '--scan', mj, '--json', aj]).returncode == 0\n"
+                       "assert json.load(open(aj))['strategy'] == 'host-boundary-only'\n"
+                       "jr = os.path.join(d, 'js_r3'); os.makedirs(jr)\n"
+                       "open(os.path.join(jr, 'helper.js'), 'w').write('export default function helper(x) { return x; }\\nexport function named(x) { return x; }\\n')\n"
+                       "open(os.path.join(jr, 'chelp.js'), 'w').write('function chelp(x) { return x; }\\nmodule.exports = chelp;\\n')\n"
+                       "open(os.path.join(jr, 'side.js'), 'w').write('export function s0() { return 1; }\\n')\n"
+                       "open(os.path.join(jr, 'app.ts'), 'w').write(\n"
+                       "    'import \"./side\"\\nimport helper, { named } from \"./helper\";\\nconst ch = require(\"./chelp\");\\n'\n"
+                       "    'export function leaf(a: number): number { return a + 1; }\\n'\n"
+                       "    'export function objRet(a: number): { v: number } { return { v: leaf(a) }; }\\n'\n"
+                       "    'export function genCall(a: number): number { return leaf<number>(a); }\\n'\n"
+                       "    'export function viaDef(a: number): number { return helper(a); }\\n'\n"
+                       "    'export function viaMix(a: number): number { return named(a); }\\n'\n"
+                       "    'export function viaCjs(a: number): number { return ch(a); }\\n'\n"
+                       "    'export function reAfterIf(s: string): boolean { if (s) /leaf\\(/.test(s); return true; }\\n'\n"
+                       "    'class K { get(k: number) { return leaf(k); } arr = (x: number) => leaf(x); }\\n'\n"
+                       "    'const obj = { om(x: number) { return leaf(x); } };\\n'\n"
+                       ")\n"
+                       "open(os.path.join(jr, 'ui.tsx'), 'w').write('import { leaf } from \"./app\";\\nexport function Comp() { return <div>Don\\'t stop {leaf(1)}</div>; }\\nexport function afterJsx(x: number) { return leaf(x); }\\n')\n"
+                       "jj = os.path.join(d, 'js_r3.json')\n"
+                       "assert subprocess.run([cli, 'scan', '--repo', jr, '--target', 'node', '--json', jj, '--node', ndb]).returncode == 0\n"
+                       "sj = {c['name']: c for c in json.load(open(jj))['candidates']}\n"
+                       "for fn in ('objRet', 'genCall', 'viaDef', 'viaMix', 'viaCjs', 'K.get', 'K.arr', 'obj.om', 'afterJsx'):\n"
+                       "    assert fn in sj and sj[fn]['wave'] >= 1, f'{fn}: {sj.get(fn)}'\n"
+                       "assert sj['reAfterIf']['callee_count'] == 0, sj['reAfterIf']\n"
+                       "fake_a = os.path.join(d, 'fake_alien'); os.makedirs(os.path.join(fake_a, 'build'))\n"
+                       "for b in ('alien', 'alien-render', 'alien-ir-verify'):\n"
+                       "    p = os.path.join(fake_a, 'build', b); open(p, 'w').write('#!/bin/sh\\nexit 0\\n'); os.chmod(p, 0o755)\n"
+                       "dj = os.path.join(d, 'doc_fake.json')\n"
+                       "dr = subprocess.run([cli, 'doctor', '--alien-dir', fake_a, '--python', pyb, '--node', ndb, '--json', dj])\n"
+                       "assert dr.returncode == 1 and json.load(open(dj))['overall_ok'] is False\n"
+                       "dj2 = os.path.join(d, 'doc_pit.json')\n"
+                       "env2 = dict(os.environ); env2['ALIEN_PIT_BIN'] = '/nonexistent/pit_bin'\n"
+                       "assert subprocess.run([cli, 'doctor', '--alien-dir', adir, '--python', pyb, '--node', ndb, '--json', dj2], env=env2).returncode == 0\n"
+                       "assert json.load(open(dj2))['alien_pit']['available'] is False\n"
+                       "print('R3_REGRESSIONS_OK')\n") cli-bin d py nd adir) "")))
+    (chk (and (fx= (at chk-r 0) 0) (s/contains (at chk-r 1) "R3_REGRESSIONS_OK"))
+         "v0.6.0 R3 regressions: Py src/+reexport+C3 MRO+super/ctor+closure, JS/TS/JSX+objRet+generics+regex, mixed SCC, doctor stdlib/pit")))
+
+;; Verifies v0.6.0 R4 regressions: conservative default on Py+JS/TS/JSX, guarded/star/nested-pkg/dotted-base/ClassName.m/Tool().run/local-import shadowing/O(N) MRO, JSX props+components+TSX generics+constructors+optional calls+parenthesized non-fn, init --scan mixed SCC, canonical ZIP+METADATA+ELF/Mach-O, and profiled scan PYTHONPATH.
+(def- test-v060-r4-regressions ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_r4"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin "./build/alien-migrate")
+         (chk-r (sh/exec-cmd
+                  (list py "-I" "-c"
+                        (cat
+                          "import json, os, struct, subprocess, sys, time, zipfile\n"
+                          "cli, d, pyb, ndb, adir = sys.argv[1:6]\n"
+                          "pr = os.path.join(d, 'py_r4'); os.makedirs(os.path.join(pr, 'packages/foo/foo'))\n"
+                          "open(os.path.join(pr, 'packages/foo/foo/__init__.py'), 'w').write('')\n"
+                          "open(os.path.join(pr, 'packages/foo/foo/base.py'), 'w').write('def star_leaf(x): return x + 1\\nclass Base:\\n    def run(self): return star_leaf(1)\\n')\n"
+                          "open(os.path.join(pr, 'app.py'), 'w').write(\n"
+                          "    'if True:\\n    from foo import base as bmod\\n    from foo.base import *\\n'\n"
+                          "    'def u(x): return x\\n'\n"
+                          "    'class Tool:\\n    def run(self): return star_leaf(1)\\n'\n"
+                          "    '    @staticmethod\\n    def sm(x): return star_leaf(x)\\n'\n"
+                          "    'class Sub(bmod.Base):\\n    def go(self): return super().run()\\n    def go2(self): return self.run()\\n'\n"
+                          "    'def local_shadow(x):\\n    from foo.base import star_leaf as u\\n    return u(x)\\n'\n"
+                          "    'def use_tool(): return Tool().run()\\n'\n"
+                          "    'def use_sm(x): return Tool.sm(x)\\n'\n"
+                          "    'def use_nested_cls():\\n    class Inner:\\n        def m(self): return star_leaf(1)\\n    return Inner()\\n'\n"
+                          "    'def use_cb(cb, x): return cb(x)\\n'\n"
+                          "    'def pure_math(n):\\n    xs = []\\n    xs.append(n)\\n    return len(xs)\\n'\n"
+                          ")\n"
+                          "pj = os.path.join(d, 'py_r4.json')\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', pr, '--target', 'python', '--json', pj, '--python', pyb]).returncode == 0\n"
+                          "sp = {c['name']: c for c in json.load(open(pj))['candidates']}\n"
+                          "assert sp['star_leaf']['wave'] == 0 and sp['pure_math']['wave'] == 0, (sp['star_leaf'], sp['pure_math'])\n"
+                          "assert 'packages/foo/foo/base.py:star_leaf' in sp['local_shadow']['callees'], sp['local_shadow']\n"
+                          "for fn in ('Sub.go', 'Sub.go2', 'use_tool', 'use_sm', 'use_nested_cls', 'use_cb', 'local_shadow'):\n"
+                          "    assert sp[fn]['wave'] >= 1, f'{fn}: {sp[fn]}'\n"
+                          "ao = os.path.join(d, 'py_async'); os.makedirs(ao)\n"
+                          "open(os.path.join(ao, 'a.py'), 'w').write('async def b(): return 1\\n')\n"
+                          "aj = os.path.join(d, 'py_async.json')\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', ao, '--target', 'python', '--json', aj, '--python', pyb]).returncode == 0\n"
+                          "assert json.load(open(aj))['leaf_count'] == 0\n"
+                          "cr = os.path.join(d, 'py_chain'); os.makedirs(cr)\n"
+                          "open(os.path.join(cr, 'c.py'), 'w').write('class C0:\\n    def f(self): return 1\\n' + ''.join(f'class C{i}(C{i-1}): pass\\n' for i in range(1, 900)) + 'class Top(C899):\\n    def g(self): return self.f()\\n')\n"
+                          "t0 = time.monotonic()\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', cr, '--target', 'python', '--json', os.path.join(d, 'ch.json'), '--python', pyb]).returncode == 0\n"
+                          "assert time.monotonic() - t0 < 3.0\n"
+                          "jr = os.path.join(d, 'js_r4'); os.makedirs(jr)\n"
+                          "open(os.path.join(jr, 'dep.ts'), 'w').write('export function tiny(x: number): number { return x + 1; }\\nexport class Base { run() { return tiny(1); } }\\nexport class Tool { constructor(x: number) { tiny(x); } }\\nexport function Child() { return tiny(1); }\\n')\n"
+                          "open(os.path.join(jr, 'ui.tsx'), 'w').write(\n"
+                          "    'import { tiny, Base, Tool, Child } from \"./dep\";\\n'\n"
+                          "    'const val = (tiny(1));\\n'\n"
+                          "    'export function genDef<T = unknown>(x: T): T { return x; }\\n'\n"
+                          "    'export function fnRet(): () => void { return () => tiny(1); }\\n'\n"
+                          "    'export class Sub extends Base { go() { return this.run(); } go2() { return super.run(); } }\\n'\n"
+                          "    'export function mk() { return new Tool(1); }\\n'\n"
+                          "    'export function optCall(x: number) { return tiny?.(x); }\\n'\n"
+                          "    'export function locReq(x: number) { const d = require(\"./dep\"); return d.tiny(x); }\\n'\n"
+                          "    'export function locShadow() { function tiny() { return 1; } return tiny(); }\\n'\n"
+                          "    'export function PropView() { return <div v={tiny(1)}><Child />{[1].map(x => <li>Don\\'t</li>)}</div>; }\\n'\n"
+                          "    'export const genArrow = <T,>(a: T) => tiny(1);\\n'\n"
+                          "    'export function afterTsx(x: number) { return tiny(x); }\\n'\n"
+                          ")\n"
+                          "jj = os.path.join(d, 'js_r4.json')\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', jr, '--target', 'node', '--json', jj, '--node', ndb]).returncode == 0\n"
+                          "sj = {c['name']: c for c in json.load(open(jj))['candidates']}\n"
+                          "assert 'val' not in sj, sj.keys()\n"
+                          "assert 'genDef' in sj and 'fnRet' in sj and 'afterTsx' in sj, sj.keys()\n"
+                          "for fn in ('fnRet', 'Sub.go', 'Sub.go2', 'mk', 'optCall', 'locReq', 'PropView', 'genArrow', 'afterTsx'):\n"
+                          "    assert sj[fn]['wave'] >= 1, f'{fn}: {sj[fn]}'\n"
+                          "assert sj['locShadow']['callee_count'] == 0 and sj['locShadow']['wave'] == 0, sj['locShadow']\n"
+                          "mx = os.path.join(d, 'mixed_scc'); os.makedirs(mx)\n"
+                          "open(os.path.join(mx, 'm.py'), 'w').write('def a(x): return b(x)\\nasync def b(x): return a(x)\\n')\n"
+                          "mxj = os.path.join(d, 'mx.json')\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', mx, '--target', 'python', '--json', mxj, '--python', pyb]).returncode == 0\n"
+                          "ir = subprocess.run([cli, 'init', '--scan', mxj, '--out', os.path.join(d, 'init_mx')], capture_output=True, text=True)\n"
+                          "assert ir.returncode != 0 and 'no actionable' in (ir.stderr + ir.stdout).lower()\n"
+                          "epp = os.path.join(d, 'ext_pp'); os.makedirs(epp)\n"
+                          "open(os.path.join(epp, 'exthelper.py'), 'w').write('def bump(x): return x + 2\\n')\n"
+                          "ps = os.path.join(d, 'py_prof'); os.makedirs(ps)\n"
+                          "open(os.path.join(ps, 'work.py'), 'w').write('import exthelper\\ndef run(n):\\n    s = 0\\n    for i in range(n): s += exthelper.bump(i)\\n    return s\\n')\n"
+                          "envp = dict(os.environ); envp['PYTHONPATH'] = epp\n"
+                          "assert subprocess.run([cli, 'scan', '--repo', ps, '--workload', 'import work; work.run(50)', '--target', 'python', '--json', os.path.join(d, 'prof.json'), '--python', pyb], env=envp).returncode == 0\n"
+                          "print('R4_REGRESSIONS_OK')\n") cli-bin d py nd adir) "")))
+    (chk (and (fx= (at chk-r 0) 0) (s/contains (at chk-r 1) "R4_REGRESSIONS_OK"))
+         "v0.6.0 R4 regressions: conservative Py+JS/TS/JSX scan, O(N) MRO, JSX props/components, init mixed SCC, profiled PYTHONPATH")))
+
+;; Tests v0.6.0 R5 regressions: guarded imports, confirmed externals, proven receivers, defaults/args, aliases, generic JSX, SCC init, wheel PyInit.
+(def- test-v060-r5-regressions ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((d (sh/path-join tmp "v060_r5"))
+         (_mk (sh/mkdir-p d))
+         (cli-bin "./build/alien-migrate")
+         (chk-r (sh/exec-cmd
+                  (list py "-I" "-c"
+                        (cat
+                          "import base64, hashlib, json, os, platform, subprocess, sys, time, zipfile\n"
+                          "cli, d, pyb, ndb, adir = sys.argv[1:6]\n"
+                          "def repo(tag, files):\n"
+                          "    r = os.path.join(d, tag)\n"
+                          "    for rel, txt in files.items():\n"
+                          "        fp = os.path.join(r, rel); os.makedirs(os.path.dirname(fp), exist_ok=True)\n"
+                          "        open(fp, 'w').write(txt)\n"
+                          "    return r\n"
+                          "def scan_doc(tag, files, target='python'):\n"
+                          "    r = repo(tag, files); o = os.path.join(d, tag + '.json')\n"
+                          "    args = [cli, 'scan', '--repo', r, '--target', target, '--json', o, '--python', pyb, '--node', ndb]\n"
+                          "    q = subprocess.run(args, capture_output=True, text=True)\n"
+                          "    assert q.returncode == 0, f'{tag}: {q.stderr}'\n"
+                          "    return json.load(open(o))\n"
+                          "def by(doc): return {c['name']: c for c in doc['candidates']}\n"
+                          "# Guarded import branches must both count, including a Grade-D cycle.\n"
+                          "g = scan_doc('guarded', {'pkg/__init__.py': '', 'pkg/fast.py': 'def step(x):\\n    return x + 1\\n',\n"
+                          "    'pkg/slow.py': 'async def step(x):\\n    from .main import run\\n    return run(x)\\n',\n"
+                          "    'pkg/main.py': 'try:\\n    from .slow import step\\nexcept ImportError:\\n    from .fast import step\\ndef run(x):\\n    return step(x)\\ndef plain(x):\\n    return x\\n'})\n"
+                          "run_c = [c for c in g['candidates'] if c['name'] == 'run'][0]\n"
+                          "assert set(run_c['callees']) == {'pkg/fast.py:step', 'pkg/slow.py:step'}, run_c\n"
+                          "assert all('pkg/main.py:run' not in u['members'] for u in g['actionable_units']), g['actionable_units']\n"
+                          "# Confirmed external versus sibling, no-init, skipped, guarded external fallback.\n"
+                          "sp = by(scan_doc('sibling', {'tools/helper.py': 'def conv(x):\\n    return x\\n', 'tools/run.py': 'import helper\\ndef go(x):\\n    return helper.conv(x)\\n'}))\n"
+                          "assert sp['go']['callees'] == ['tools/helper.py:conv'], sp['go']\n"
+                          "sp = by(scan_doc('noinit', {'a/b.py': 'def conv(x):\\n    return x\\n', 'c.py': 'from a.b import conv\\ndef go(x):\\n    return conv(x)\\n'}))\n"
+                          "assert sp['go']['wave'] >= 1\n"
+                          "sp = by(scan_doc('skipped', {'helper.py': 'def conv(:\\n', 'main.py': 'from helper import conv\\ndef go(x):\\n    return conv(x)\\n'}))\n"
+                          "assert sp['go']['unresolved_calls'] and sp['go']['wave'] >= 1\n"
+                          "sp = by(scan_doc('extern', {'pkg/__init__.py': '', 'pkg/n.py': 'def conv(x):\\n    return x + 1\\n',\n"
+                          "    'pkg/m.py': 'import json\\ntry:\\n    from .n import conv\\nexcept ImportError:\\n    from extlib import conv\\ndef go(x):\\n    return conv(x)\\ndef ext_only(x):\\n    return json.dumps(x)\\n'}))\n"
+                          "assert sp['go']['callees'] == ['pkg/n.py:conv'] and sp['ext_only']['wave'] == 0, sp\n"
+                          "# Proven receivers, unknown common methods, defaults, decorators, first-class args.\n"
+                          "sp = by(scan_doc('methods', {'a.py':\n"
+                          "    'def leaf():\\n    return 1\\n'\n"
+                          "    'class Cache:\\n    def get(self, k):\\n        return leaf()\\n'\n"
+                          "    'def local_d():\\n    d = {}\\n    return d.get(1)\\n'\n"
+                          "    'def param_d(obj):\\n    return obj.get(1)\\n'\n"
+                          "    'def use_cache():\\n    c = Cache()\\n    return c.get(1)\\n'\n"
+                          "    'def top_default(x=leaf()):\\n    return x\\n'\n"
+                          "    'def outer():\\n    def inner(y=leaf()):\\n        return y\\n    return inner\\n'\n"
+                          "    'def deco_user():\\n    @leaf\\n    def inner():\\n        return 1\\n    return inner\\n'\n"
+                          "    'def map_it(xs):\\n    return list(map(leaf, xs))\\n'\n"
+                          "    'def sort_it(xs):\\n    return sorted(xs, key=leaf)\\n'}))\n"
+                          "assert sp['local_d']['wave'] == 0 and sp['param_d']['unresolved_calls'], sp\n"
+                          "for fn in ('use_cache', 'top_default', 'outer', 'map_it', 'sort_it'):\n"
+                          "    assert sp[fn]['wave'] >= 1, f'{fn}: {sp[fn]}'\n"
+                          "assert sp['map_it']['callees'] == ['a.py:leaf'] and sp['sort_it']['callees'] == ['a.py:leaf']\n"
+                          "# mod.Class.method through from . import mod (safe unresolved before, linked now).\n"
+                          "sp = by(scan_doc('modcls', {'pkg/__init__.py': '', 'pkg/mod.py': 'class Tool:\\n    @staticmethod\\n    def sm(x):\\n        return x + 1\\n',\n"
+                          "    'pkg/main.py': 'from . import mod\\ndef go(x):\\n    return mod.Tool.sm(x)\\n'}))\n"
+                          "assert sp['go']['callees'] == ['pkg/mod.py:Tool.sm'], sp['go']\n"
+                          "# Shared scopes and memoized inheritance stay linear.\n"
+                          "t0 = time.monotonic()\n"
+                          "scan_doc('bigfn', {'big.py': 'def big(f):\\n' + ''.join(f'    x{i} = len(str({i}))\\n' for i in range(10000))})\n"
+                          "assert time.monotonic() - t0 < 5.0, time.monotonic() - t0\n"
+                          "chain = 'class C0:\\n    def inh(self):\\n        return 1\\n' + ''.join(f'class C{i}(C{i-1}):\\n    def m{i}(self):\\n        return self.inh()\\n' for i in range(1, 2400))\n"
+                          "t0 = time.monotonic(); scan_doc('deepmro', {'m.py': chain})\n"
+                          "assert time.monotonic() - t0 < 3.0, time.monotonic() - t0\n"
+                          "# JS aliases, workspace, defaults, first-class args, proven methods, generic JSX.\n"
+                          "sj = by(scan_doc('jsalias', {'tsconfig.json': '{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@shared/*\":[\"src/shared/*\"]}}}',\n"
+                          "    'src/lib/util.js': 'export function conv(x){ return x; }\\n', 'src/shared/u.js': 'export function u(x){ return x; }\\n',\n"
+                          "    'package.json': '{\"dependencies\":{\"react\":\"18\"}}', 'packages/ui/package.json': '{\"name\":\"@acme/ui\"}', 'packages/ui/index.js': 'export function ui(x){ return x; }\\n',\n"
+                          "    'src/app.js': \"import { conv } from 'src/lib/util';\\nimport { u } from '@shared/u';\\nimport { ui } from '@acme/ui';\\nimport { z } from '#int/util';\\nimport { w } from '@/lib/util';\\nimport ext from 'react';\\nexport function go(x){ return conv(x)+u(x)+ui(x)+z(x)+w(x); }\\nexport function extOnly(x){ return ext(x); }\\n\"}, 'node'))\n"
+                          "assert sj['go']['unresolved_calls'] and sj['go']['wave'] >= 1 and sj['extOnly']['wave'] == 0, sj\n"
+                          "sj = by(scan_doc('jsmisc', {'App.tsx':\n"
+                          "    'function leaf(){ return 1; }\\n'\n"
+                          "    'class Cache { get(k){ return leaf(); } }\\n'\n"
+                          "    'function localD(){ const m = new Map(); return m.get(1); }\\n'\n"
+                          "    'function paramD(obj){ return obj.get(1); }\\n'\n"
+                          "    'function withDef(callback = leaf()) { return callback; }\\n'\n"
+                          "    'function mapsLocal(){ const items = [1, 2]; return items.map(leaf); }\\n'\n"
+                          "    'function Child(p){ return null; }\\n'\n"
+                          "    'function App(){ return <Child<number> v={1} />; }\\n'\n"
+                          "    'function after(){ return 2; }\\n'}, 'node'))\n"
+                          "assert sj['localD']['wave'] == 0 and sj['paramD']['unresolved_calls'], sj\n"
+                          "assert sj['withDef']['callees'] == ['App.tsx:leaf'] and sj['mapsLocal']['callees'] == ['App.tsx:leaf'], sj\n"
+                          "assert 'after' in sj and sj['App']['callees'] == ['App.tsx:Child'], sj\n"
+                          "# init scaffolds every multi-member SCC member.\n"
+                          "mx = scan_doc('scc', {'m.py': 'def alpha(x):\\n    return beta(x)\\ndef beta(x):\\n    return alpha(x)\\n'})\n"
+                          "assert len(mx['actionable_units'][0]['members']) == 2\n"
+                          "out_d = os.path.join(d, 'init_scc')\n"
+                          "q = subprocess.run([cli, 'init', '--scan', os.path.join(d, 'scc.json'), '--out', out_d], capture_output=True, text=True)\n"
+                          "assert q.returncode == 0, q.stderr\n"
+                          "man = open(os.path.join(out_d, 'migrate.sexp')).read()\n"
+                          "assert man.count('(fn \"') == 2 and '\"alpha\"' in man and '\"beta\"' in man, man\n"
+                          "als = [open(os.path.join(out_d, f)).read() for f in os.listdir(out_d) if f.endswith('.als')][0]\n"
+                          "assert als.count('(def am_k_') == 2, als\n"
+                          "# advise wording for a mixed Grade-D cycle.\n"
+                          "scan_doc('mixed', {'m.py': 'def a(x):\\n    return b(x)\\nasync def b(x):\\n    return a(x)\\n'})\n"
+                          "q = subprocess.run([cli, 'advise', '--scan', os.path.join(d, 'mixed.json')], capture_output=True, text=True)\n"
+                          "assert 'Grade-D cycle' in q.stdout, q.stdout\n"
+                          "# Wheelhouse: missing Requires-Python, missing PyInit, Linux PIE.\n"
+                          "spec = 'examples/codec_simd_pilot/migrate_py.sexp'\n"
+                          "bdir, pdir = os.path.join(d, 'wp_build'), os.path.join(d, 'wp_part')\n"
+                          "assert subprocess.run([cli, 'build', '--spec', spec, '--out', bdir, '--alien-dir', adir, '--python', pyb]).returncode == 0\n"
+                          "assert subprocess.run([cli, 'pack', '--spec', spec, '--out', bdir, '--dist', pdir, '--version', '0.6.0', '--python', pyb]).returncode == 0\n"
+                          "orig = os.path.join(pdir, [f for f in os.listdir(pdir) if f.endswith('.whl')][0])\n"
+                          "def rebuild(tag, fn):\n"
+                          "    od = os.path.join(d, 'x_' + tag); os.makedirs(od, exist_ok=True); ow = os.path.join(od, os.path.basename(orig))\n"
+                          "    with zipfile.ZipFile(orig) as zi: ent = {i.filename: zi.read(i.filename) for i in zi.infolist()}\n"
+                          "    fn(ent)\n"
+                          "    rk = [k for k in ent if k.endswith('/RECORD')][0]\n"
+                          "    rl = [f'{k},sha256=' + base64.urlsafe_b64encode(hashlib.sha256(v).digest()).rstrip(b'=').decode() + f',{len(v)}' for k, v in ent.items() if k != rk]\n"
+                          "    rl.append(f'{rk},,'); ent[rk] = ('\\n'.join(rl) + '\\n').encode()\n"
+                          "    with zipfile.ZipFile(ow, 'w') as zo:\n"
+                          "        for k, v in ent.items(): zo.writestr(k, v)\n"
+                          "    return ow\n"
+                          "def expect_fail(inp, tag, want):\n"
+                          "    q = subprocess.run([cli, 'pack', '--spec', spec, '--assemble-py', inp, '--dist', os.path.join(d, 'o_' + tag), '--version', '0.6.0', '--python', pyb], capture_output=True, text=True)\n"
+                          "    assert q.returncode != 0 and want in q.stderr, f'{tag}: rc={q.returncode} err={q.stderr}'\n"
+                          "so_k = '_codec_simd_py_alien.abi3.so'\n"
+                          "expect_fail(rebuild('norp', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: codec_simd_py\\nVersion: 0.6.0\\n')), 'norp', 'Requires-Python mismatch')\n"
+                          "expect_fail(rebuild('noinit', lambda e: e.__setitem__(so_k, e[so_k].replace(b'PyInit__codec', b'PyInit__xodec'))), 'noinit', 'loader hash cannot find')\n"
+                          "if platform.system() == 'Linux' and os.path.exists('/usr/bin/true'):\n"
+                          "    expect_fail(rebuild('pie', lambda e: e.__setitem__(so_k, open('/usr/bin/true', 'rb').read())), 'pie', 'PIE executable')\n"
+                          "print('R5_REGRESSIONS_OK')\n") cli-bin d py nd adir) "")))
+    (chk (and (fx= (at chk-r 0) 0) (s/contains (at chk-r 1) "R5_REGRESSIONS_OK"))
+         "v0.6.0 R5 regressions: multi-branch imports, aliases, proven methods, defaults/args, linear scopes/MRO, SCC init, wheel PyInit")))
 ;; Runs all alien-migrate test suites and returns 0 on full pass, 1 on any failure.
 (def main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((adir (sh/getenv-or "ALIEN_DIR" "../alien"))
@@ -2286,8 +2828,39 @@
          (ok24 (test-v040-r2-hardening adir py nd tmp))
          (ok25 (test-v040-r3-hardening adir py nd tmp))
          (ok26 (test-v050-tracks adir py nd tmp))
+         (ok27 (test-v060-static-and-doctor adir py nd tmp))
+         (ok28 (test-v060-outbuf-abi adir py nd tmp))
+         (ok29 (test-v060-wheelhouse-and-w64 adir py nd tmp))
+         (ok30 (test-v060-r3-regressions adir py nd tmp))
+         (ok31 (test-v060-r4-regressions adir py nd tmp))
+         (ok32 (test-v060-r5-regressions adir py nd tmp))
+         (ok33 (vr/test-v060-r6-regressions adir py nd tmp))
+         (ok34 (vr/test-v060-r7-regressions adir py nd tmp))
+         (ok35 (vr/test-v060-r8-regressions adir py nd tmp))
+         (ok36 (vr/test-v060-r9-regressions adir py nd tmp))
+         (ok37 (vr/test-v060-r10-regressions adir py nd tmp))
+         (ok38 (vr/test-v060-r11-regressions adir py nd tmp))
+         (ok39 (vr/test-v060-r12-regressions adir py nd tmp))
+         (ok40 (vr/test-v060-r13-regressions adir py nd tmp))
+         (ok41 (vr/test-v060-r14-regressions adir py nd tmp))
+         (ok42 (vr/test-v060-r15-regressions adir py nd tmp))
+         (ok43 (vr/test-v060-r16-regressions adir py nd tmp))
+         (ok44 (vr/test-v060-r17-regressions adir py nd tmp))
+         (ok45 (vr/test-v060-r18-regressions adir py nd tmp))
+         (ok46 (vr/test-v060-r19-regressions adir py nd tmp))
+         (ok47 (vr2/test-v060-r20-regressions adir py nd tmp))
+         (ok48 (vr2/test-v060-r21-regressions adir py nd tmp))
+         (ok49 (vr2/test-v060-r22-regressions adir py nd tmp))
+         (ok50 (vr2/test-v060-r23-regressions adir py nd tmp))
+         (ok51 (vr2/test-v060-r24-regressions adir py nd tmp))
+         (ok52 (vr2/test-v060-r25-regressions adir py nd tmp))
+         (ok53 (vr2/test-v060-r26-regressions adir py nd tmp))
+         (ok54 (vr2/test-v060-r27-regressions adir py nd tmp))
+         (ok55 (vr2/test-v060-r28-regressions adir py nd tmp))
+         (ok56 (vr2/test-v060-r29-regressions adir py nd tmp))
+         (ok57 (vr2/test-v060-r30-regressions adir py nd tmp))
          (_rm (sh/rm-rf tmp)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26 ok27 ok28 ok29 ok30 ok31 ok32 ok33 ok34 ok35 ok36 ok37 ok38 ok39 ok40 ok41 ok42 ok43 ok44 ok45 ok46 ok47 ok48 ok49 ok50 ok51 ok52 ok53 ok54 ok55 ok56 ok57)
       (progn (write-stdout "\n[OK] ALL alien-migrate tests passed.\n") 0)
       (progn (print-err "\n[FAIL] One or more alien-migrate tests failed.") 1))))
 

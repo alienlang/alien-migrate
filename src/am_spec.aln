@@ -290,7 +290,8 @@
   (def valid-ret-type-p ((s0 str)) -> bool
     (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
         (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64")
-        (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")))
+        (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")
+        (equal s0 "bytes-out") (equal s0 "str-out")))
 
   ;; True when s0 is a supported optimization flag (-O0, -O1, -O2, -Os).
   (def- valid-opt-p ((s0 str)) -> bool
@@ -358,6 +359,9 @@
          ((not (valid-exc-p exc)) (vec nil nil (cat "unsupported err-exc: " exc)))
          ((and gil (has-mut-param-p ps))
           (vec nil nil (cat "gil-release cannot be enabled with mutable buffer params in " h-nm)))
+         ((and (or (equal ret "bytes-out") (equal ret "str-out")) (has-mut-param-p ps))
+          (vec nil nil (cat "bytes-out/str-out cannot be combined with mutable input slice params in " h-nm
+                            " (retry invokes kernel twice on buffer growth)")))
          ((not (safe-line-p psig 0 (len psig)))
           (vec nil nil (cat "py-sig must be single-line printable ASCII in " h-nm)))
          (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig) ""))))
@@ -424,9 +428,11 @@
                   (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "")))
              (cond
                ((not (at fr 0)) fr)
-               ((get seen hnm)
+               ((get seen (cat "h:" hnm))
                 (vec nil nil (cat "duplicate exported fn name: " hnm)))
-               (t (parse-exports-loop (cdr xs) (put seen hnm t) (cons (at fr 1) acc))))))))))
+               ((and (fx= (len (fnspec-custom-als (at fr 1))) 0) (get seen (cat "c:" (fnspec-c-name (at fr 1)))))
+                (vec nil nil (cat "duplicate exported c-name: " (fnspec-c-name (at fr 1)))))
+               (t (parse-exports-loop (cdr xs) (if (fx= (len (fnspec-custom-als (at fr 1))) 0) (put (put seen (cat "h:" hnm) t) (cat "c:" (fnspec-c-name (at fr 1))) t) (put seen (cat "h:" hnm) t)) (cons (at fr 1) acc))))))))))
 
   ;; True when any export in fs declares a custom-als entrypoint.
   (def- exports-have-custom-als-p ((fs (list FnSpec))) -> bool

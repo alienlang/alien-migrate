@@ -1,0 +1,189 @@
+;;; src/am_doctor.aln -- Environment and zero-C toolchain preflight checker (`alien-migrate doctor`).
+;;; Verifies pinned Alien compiler, alien-ir-verify, alien-render, host linker, Python abi3, Node N-API, and alien-pit.
+(module am_doctor
+  (export run-doctor format-doctor-report)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import am_build_link :as bl)
+
+  ;; Finds sibling executable name strictly next to alien-bin (matches am_build's alien-ir-verify resolver).
+  (def- find-strict-sibling ((alien-bin str) (tool-name str)) -> str (!fs-ro !exec !try)
+    (let* ((nm (bl/exe-name tool-name (bl/windows-host-p)))
+           (sib (if (fx> (len alien-bin) 0) (sh/path-join (sh/dirname alien-bin) nm) "")))
+      (if (and (fx> (len sib) 0) (bl/safe-exec-p sib)) sib "")))
+
+  ;; Appends hint string to vec if flag is true.
+  (def- hint-if ((xs (vec any)) (flag bool) (msg str)) -> (vec any)
+    (if flag (vec-push xs msg) xs))
+
+  ;; Resolves optional alien-pit binary matching am_mutate precedence (fails closed when ALIEN_PIT_BIN is invalid).
+  ;; Returns #(ok bin err).
+  (def- find-pit-bin () -> (vec any) (!fs-ro !exec !try)
+    (let* ((pit-env (sh/getenv-or "ALIEN_PIT_BIN" ""))
+           (home (sh/getenv-or "HOME" ""))
+           (hbin (if (fx> (len home) 0)
+                   (sh/path-join (sh/path-join (sh/path-join home ".local") "bin")
+                                 (bl/exe-name "alien-pit" (bl/windows-host-p)))
+                   "")))
+      (cond
+        ((fx> (len pit-env) 0)
+         (if (bl/safe-exec-p pit-env)
+           (vec t pit-env "")
+           (vec nil pit-env (cat "ALIEN_PIT_BIN is set but not executable: " pit-env))))
+        ((and (fx> (len hbin) 0) (bl/safe-exec-p hbin)) (vec t hbin ""))
+        (t
+         (let ((p (bl/find-in-path "alien-pit")))
+           (if (fx> (len p) 0) (vec t p "") (vec nil "" "")))))))
+
+  ;; Runs read-only environment preflight and returns #(overall-ok summary-map).
+  (def run-doctor ((alien-dir str) (py-raw str) (node-raw str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((tools (bl/resolve-alien-tools alien-dir))
+           (alien-bin (at tools 1))
+           (render-bin (at tools 2))
+           (render-ok (and (fx> (len render-bin) 0) (bl/safe-exec-p render-bin)))
+           (alien-lib (at tools 3))
+           (stdlib-ok (and (fx> (len alien-lib) 0)
+                           (or (sh/file-p (sh/path-join alien-lib "core.aln"))
+                               (sh/file-p (sh/path-join alien-lib "sh.aln")))))
+           (alien-ok (and (at tools 0) stdlib-ok))
+           (alien-err (cond
+                        ((not (at tools 0)) (at tools 4))
+                        ((not stdlib-ok) (cat "Alien stdlib directory missing or incomplete (expected core.aln/sh.aln): " alien-lib))
+                        (t "")))
+           (irv-bin (find-strict-sibling alien-bin "alien-ir-verify"))
+           (irv-ok (and (fx> (len irv-bin) 0) (bl/safe-exec-p irv-bin)))
+           (htgt (bl/detect-host-target))
+           (htgt-ok (at htgt 0))
+           (ld-bin (if htgt-ok (at htgt 2) ""))
+           (ld-ok (and htgt-ok (fx> (len ld-bin) 0) (bl/safe-exec-p ld-bin)))
+           (py-bin (bl/resolve-host-bin py-raw))
+           (pycfg (bl/detect-python-config py-bin))
+           (py-ok (and (at pycfg 0) (fx> (len (at pycfg 4)) 0)))
+           (nd-bin (bl/resolve-host-bin node-raw))
+           (ndcfg (bl/detect-node-config nd-bin))
+           (nd-ok (at ndcfg 0))
+           (pit-r (find-pit-bin))
+           (pit-ok (at pit-r 0))
+           (pit-bin (at pit-r 1))
+           (pit-err (at pit-r 2))
+           (cc-val (sh/getenv-or "CC" ""))
+           (rdy-py (and alien-ok ld-ok py-ok (not (bl/windows-host-p))))
+           (rdy-node (and alien-ok ld-ok nd-ok (not (bl/windows-host-p))))
+           (rdy-wasm (and alien-ok nd-ok))
+           (overall-ok (or rdy-py rdy-node rdy-wasm))
+           (h0 (vec))
+           (h1 (hint-if h0 (not alien-ok) (cat "Install alien or pass --alien-dir / ALIEN_DIR (" alien-err ")")))
+           (h2 (hint-if h1 (and alien-ok (not irv-ok)) "Build alien-ir-verify alongside alien to enable (verify-ir t) builds"))
+           (h3 (hint-if h2 (and alien-ok (not render-ok)) "Build alien-render alongside alien to enable alien-lib (.aln) rendering"))
+           (h4 (hint-if h3 (not ld-ok) "Ensure system linker `ld` is executable (or set LD=<path>) for native Python/Node targets"))
+           (h5 (hint-if h4 (not py-ok)
+                 (cat "Python target requires GIL-enabled 64-bit CPython 3.11+ with abi3 support"
+                      (if (at pycfg 0) (cat " (" (at pycfg 5) ")") (cat " (" (at pycfg 6) ")")))))
+           (h6 (hint-if h5 (not nd-ok) (cat "Node/Wasm target requires Node.js 18+ with N-API v8+ (" (at ndcfg 3) ")")))
+           (h7 (hint-if h6 (not pit-ok)
+                 (if (fx> (len pit-err) 0)
+                   pit-err
+                   "Optional: install alien-pit on PATH (or set ALIEN_PIT_BIN) to enable `alien-migrate mutate`")))
+           (m-alien (put (put (put (put (put (put (put (make-map)
+                      "ok" (j/json-bool alien-ok))
+                      "discovered_only" (j/json-true))
+                      "alien_bin" alien-bin)
+                      "alien_render_bin" render-bin)
+                      "alien_ir_verify_bin" irv-bin)
+                      "alien_stdlib_dir" alien-lib)
+                      "error" alien-err))
+           (m-host (put (put (put (put (put (make-map)
+                     "ok" (j/json-bool ld-ok))
+                     "target" (if htgt-ok (at htgt 1) ""))
+                     "ld_bin" ld-bin)
+                     "ld_executable" (j/json-bool ld-ok))
+                     "error" (if htgt-ok (if ld-ok "" "linker not executable") (at htgt 4))))
+           (m-py
+             (put
+               (put (put (put (put (make-map)
+            "ok" (j/json-bool py-ok))
+            "bin" py-bin)
+            "version" (at pycfg 3))
+            "abi3_suffix" (at pycfg 4))
+               "error"
+               (cond
+                 (py-ok "")
+                 ((at pycfg 0) (at pycfg 5))
+                 (t (at pycfg 6)))))
+           (m-nd (put (put (put (put (put (make-map)
+                   "ok" (j/json-bool nd-ok))
+                   "bin" nd-bin)
+                   "version" (at ndcfg 1))
+                   "napi_version" (at ndcfg 2))
+                   "error" (at ndcfg 3)))
+           (m-pit (put (put (make-map)
+                    "available" (j/json-bool pit-ok))
+                    "bin" pit-bin))
+           (m-zc (put (put (make-map)
+                   "ok" (j/json-true))
+                   "cc_env" cc-val))
+           (m-rdy (put (put (put (put (put (make-map)
+                    "python" (j/json-bool rdy-py))
+                    "node" (j/json-bool rdy-node))
+                    "wasm" (j/json-bool rdy-wasm))
+                    "verify_ir" (j/json-bool irv-ok))
+                    "render" (j/json-bool render-ok)))
+           (out (put (put (put (put (put (put (put (put (put (make-map)
+                  "overall_ok" (j/json-bool overall-ok))
+                  "ready_targets" m-rdy)
+                  "alien" m-alien)
+                  "host" m-host)
+                  "python" m-py)
+                  "node" m-nd)
+                  "alien_pit" m-pit)
+                  "zero_c" m-zc)
+                  "hints" h7)))
+      (vec overall-ok out)))
+
+  ;; Formats vector of hint strings as bullet lines.
+  (def- fmt-hints ((xs (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (fmt-hints xs (fx+ i 1) n (cons (cat "  - " (str (at xs i)) "\n") acc))))
+
+  ;; Formats doctor summary map into a concise 7-bit ASCII report.
+  (def format-doctor-report ((m (map str any))) -> str
+    (let* ((ok (j/jget-bool m "overall_ok" nil))
+           (rdy (j/jget-map m "ready_targets" (make-map)))
+           (al (j/jget-map m "alien" (make-map)))
+           (hs (j/jget-map m "host" (make-map)))
+           (py (j/jget-map m "python" (make-map)))
+           (nd (j/jget-map m "node" (make-map)))
+           (pt (j/jget-map m "alien_pit" (make-map)))
+           (hints (j/jget-vec m "hints" (vec)))
+           (st (lambda (b) (if b "[OK]" "[FAIL]")))
+           (head (cat "=== alien-migrate Environment Doctor ===\n"
+                      "- Overall: " (if ok "READY (zero-C builds enabled)" "ACTION REQUIRED")
+                      " (targets: python=" (if (j/jget-bool rdy "python" nil) "yes" "no")
+                      ", node=" (if (j/jget-bool rdy "node" nil) "yes" "no")
+                      ", wasm=" (if (j/jget-bool rdy "wasm" nil) "yes" "no")
+                      ", verify-ir=" (if (j/jget-bool rdy "verify_ir" nil) "yes" "no")
+                      ", render=" (if (j/jget-bool rdy "render" nil) "yes" "no") ")\n"
+                      "- " (st (j/jget-bool al "ok" nil)) " Alien compiler (discovered): "
+                      (if (j/jget-bool al "ok" nil) (j/jget-str al "alien_bin" "") (j/jget-str al "error" "not found")) "\n"
+                      "- " (if (fx> (len (j/jget-str al "alien_ir_verify_bin" "")) 0) "[OK]" "[WARN]") " alien-ir-verify: "
+                      (if (fx> (len (j/jget-str al "alien_ir_verify_bin" "")) 0) (j/jget-str al "alien_ir_verify_bin" "") "not found") "\n"
+                      "- " (if (fx> (len (j/jget-str al "alien_render_bin" "")) 0) "[OK]" "[WARN]") " alien-render: "
+                      (if (fx> (len (j/jget-str al "alien_render_bin" "")) 0) (j/jget-str al "alien_render_bin" "") "not found") "\n"
+                      "- " (st (j/jget-bool hs "ok" nil)) " Host target & linker: "
+                      (j/jget-str hs "target" "unknown") " via " (j/jget-str hs "ld_bin" "none") "\n"
+                      "- " (st (j/jget-bool py "ok" nil)) " Python abi3: "
+                      (if (j/jget-bool py "ok" nil)
+                        (cat "CPython " (j/jget-str py "version" "") " (" (j/jget-str py "abi3_suffix" "") ")")
+                        (j/jget-str py "error" "unavailable")) "\n"
+                      "- " (st (j/jget-bool nd "ok" nil)) " Node.js N-API: "
+                      (if (j/jget-bool nd "ok" nil)
+                        (cat (j/jget-str nd "version" "") " (N-API v" (str (j/jget-int nd "napi_version" 0)) ")")
+                        (j/jget-str nd "error" "unavailable")) "\n"
+                      "- " (if (j/jget-bool pt "available" nil) "[OK]" "[INFO]") " alien-pit (optional): "
+                      (if (j/jget-bool pt "available" nil) (j/jget-str pt "bin" "") "not installed") "\n"
+                      "- [OK] Zero-C rule: C compiler not required (works with CC=/nonexistent/cc)\n")))
+      (if (fx= (len hints) 0)
+        head
+        (cat head "\nHints:\n" (s/join-nonempty (reverse (fmt-hints hints 0 (len hints) nil)) ""))))))

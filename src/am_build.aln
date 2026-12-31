@@ -15,252 +15,28 @@
   (import am_wasm_link :as wlnk)
   (import am_wasm_bridge :as wbr)
   (import am_render :as rnd)
+  (import am_build_link :as bl)
 
-  ;; Exception-safe sh/dir-p returning nil on ELOOP/EACCES.
-  (def- safe-dir-p ((p str)) -> bool (!fs-ro !try)
-    (let ((r (xa-try (lambda () (sh/dir-p p)))))
-      (if (eq (at r 0) 'ok) (at r 1) nil)))
-
-  ;; Exception-safe sh/file-p returning nil on ELOOP/EACCES.
-  (def- safe-file-p ((p str)) -> bool (!fs-ro !try)
-    (let ((r (xa-try (lambda () (sh/file-p p)))))
-      (if (eq (at r 0) 'ok) (at r 1) nil)))
-
-  ;; True when running on a native Windows host (Windows_NT / COMSPEC without POSIX uname override).
-  (def windows-host-p () -> bool (!fs-ro !exec !try)
-    (let ((os-v (sh/getenv-or "OS" "")))
-      (or (equal os-v "Windows_NT") (s/contains os-v "Windows"))))
-
-  ;; True when byte b is an ASCII letter A-Z or a-z.
-  (def- ascii-alpha-p ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
-
-  ;; True when p is an absolute POSIX path (/...) or Windows drive/UNC path (C:\..., C:/..., \\...).
-  (def abs-path-p ((p str)) -> bool
-    (let ((n (len p)))
-      (or (and (fx> n 0) (fx= (at p 0) 47))
-          (and (fx>= n 3) (ascii-alpha-p (at p 0)) (fx= (at p 1) 58)
-               (or (fx= (at p 2) 92) (fx= (at p 2) 47)))
-          (and (fx>= n 2) (fx= (at p 0) 92) (fx= (at p 1) 92)))))
-
-  ;; True when p contains a POSIX or Windows path separator.
-  (def- path-has-sep-p ((p str)) -> bool
-    (or (s/contains p "/") (s/contains p "\\")))
-
-  ;; Splits PATH using ';' on Windows or ':' on POSIX.
-  (def split-path-env ((path-val str) (is-win bool)) -> (list str)
-    (if (fx= (len path-val) 0)
-      nil
-      (s/split-char path-val (if is-win 59 58))))
-
-  ;; Appends ".exe" on Windows if base does not already end in .exe/.cmd/.bat.
-  (def exe-name ((base str) (is-win bool)) -> str
-    (if (or (not is-win) (s/ends-with base ".exe") (s/ends-with base ".EXE")
-            (s/ends-with base ".cmd") (s/ends-with base ".bat"))
-      base
-      (cat base ".exe")))
-
-  ;; Checks whether p is a regular file effectively executable by the current user (kernel X_OK on POSIX).
-  ;; Fast-filters via stat (zero forks on misses) before verifying effective X_OK via /bin/sh test on POSIX.
-  (def- safe-exec-p ((p str)) -> bool (!fs-ro !exec !try)
-    (if (windows-host-p)
-      (safe-file-p p)
-      (let ((rf (xa-try (lambda () (and (sh/file-p p) (sh/exec-p p))))))
-        (if (and (eq (at rf 0) 'ok) (at rf 1))
-          (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "unset -f test 2>/dev/null; test -f \"$1\" && test -x \"$1\"" "_" p) "") 0) 0)
-          nil))))
-
-  ;; True when directory d is a genuine Alien stdlib directory (contains str.aln and sh.aln).
-  (def- alien-stdlib-dir-p ((d str)) -> bool (!fs-ro !try)
-    (and (safe-dir-p d)
-         (safe-file-p (sh/path-join d "str.aln"))
-         (safe-file-p (sh/path-join d "sh.aln"))))
-
-  ;; Returns the first verified Alien stdlib directory from xs (canonicalized via realpath), or empty string.
-  (def- first-stdlib-dir ((xs (list str))) -> str (!fs-ro !exec !try)
-    (cond
-      ((null xs) "")
-      ((alien-stdlib-dir-p (car xs))
-       (let ((r (xa-try (lambda () (sh/realpath (car xs))))))
-         (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (alien-stdlib-dir-p (at r 1)))
-           (at r 1)
-           (car xs))))
-      (t (first-stdlib-dir (cdr xs)))))
-
-  ;; Resolves a symlink via POSIX readlink -f (sh/realpath), failing closed on broken/looped links.
-  (def- resolve-bin-realpath ((bin-path str)) -> (vec any) (!fs-ro !exec !try)
-    (let ((r (xa-try (lambda () (sh/realpath bin-path)))))
-      (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx> (len (at r 1)) 0) (safe-exec-p (at r 1)))
-        (vec t (at r 1) "")
-        (vec nil "" (cat "cannot resolve executable path (broken or looped symlink): " bin-path)))))
-
-  ;; Picks sibling alien-render(.exe) next to raw or resolved alien binary (never crosses PATH versions).
-  (def- find-sibling-render ((raw-bin str) (real-bin str)) -> str (!fs-ro !exec !try)
-    (let* ((nm (exe-name "alien-render" (windows-host-p)))
-           (r1 (sh/path-join (sh/dirname real-bin) nm))
-           (r2 (sh/path-join (sh/dirname raw-bin) nm)))
-      (cond
-        ((safe-exec-p r1) r1)
-        ((safe-exec-p r2) r2)
-        (t ""))))
-
-  ;; Finds verified Alien stdlib dir relative to binary layout (build/ prefers lib/; bin/ prefers share/alien/lib).
-  (def- find-stdlib-for-bin ((raw-bin str) (real-bin str) (explicit-root str)) -> str (!fs-ro !exec !try)
-    (let* ((rdir (sh/dirname real-bin))
-           (rpar (sh/dirname rdir))
-           (rbase (sh/basename rdir))
-           (bpar (sh/dirname (sh/dirname raw-bin)))
-           (c1 (if (equal rbase "build")
-                 (list (sh/path-join rpar "lib")
-                       (sh/path-join rpar "share/alien/lib")
-                       (sh/path-join rpar "lib/alien"))
-                 (list (sh/path-join rpar "share/alien/lib")
-                       (sh/path-join rpar "lib/alien")
-                       (sh/path-join rpar "lib"))))
-           (c2 (list (sh/path-join bpar "share/alien/lib")
-                     (sh/path-join bpar "lib/alien")
-                     (sh/path-join bpar "lib")))
-           (c3 (if (fx> (len explicit-root) 0)
-                 (list (sh/path-join explicit-root "share/alien/lib")
-                       (sh/path-join explicit-root "lib/alien")
-                       (sh/path-join explicit-root "lib"))
-                 nil)))
-      (first-stdlib-dir (append c1 (append c2 c3)))))
-
-  ;; Walks absolute PATH entries strictly in order (skipping empty/relative entries to prevent cwd hijack).
-  (def- find-in-path-loop ((dirs (list str)) (name str) (is-win bool)) -> str (!fs-ro !exec !try)
-    (if (null dirs)
-      ""
-      (let ((d (car dirs)))
-        (if (or (fx= (len d) 0) (not (abs-path-p d)))
-          (find-in-path-loop (cdr dirs) name is-win)
-          (let* ((cand1 (sh/path-join d (exe-name name is-win)))
-                 (cand2 (sh/path-join d name)))
-            (cond
-              ((safe-exec-p cand1) cand1)
-              ((and is-win (not (equal cand1 cand2)) (safe-exec-p cand2)) cand2)
-              (t (find-in-path-loop (cdr dirs) name is-win))))))))
-
-  ;; Finds executable name by scanning PATH in exact order (POSIX ':' or Windows ';'), returning empty string if absent.
-  (def- find-in-path ((name str)) -> str (!fs-ro !exec !try)
-    (let* ((is-win (windows-host-p))
-           (p (sh/getenv-or "PATH" "")))
-      (if (fx= (len p) 0)
-        ""
-        (find-in-path-loop (split-path-env p is-win) name is-win))))
-
-  ;; Resolves a bare executable name via absolute PATH entries first (matching POSIX execvp / Windows PATH),
-  ;; preserving explicit paths containing '/' or '\'.
-  (def resolve-host-bin ((name str)) -> str (!fs-ro !exec !try)
-    (if (or (fx= (len name) 0) (path-has-sep-p name))
-      name
-      (let ((w (find-in-path name)))
-        (if (fx> (len w) 0) w name))))
-
-  ;; Builds toolchain vector #(ok alien-bin render-bin alien-lib err-msg) from a candidate alien binary.
-  (def- probe-alien-from-bin ((bin-path str) (explicit-root str)) -> (vec any) (!fs-ro !exec !try)
-    (let ((rr (resolve-bin-realpath bin-path)))
-      (if (not (at rr 0))
-        (vec nil "" "" "" (at rr 2))
-        (let* ((real (at rr 1))
-               (rb (find-sibling-render bin-path real))
-               (lb (find-stdlib-for-bin bin-path real explicit-root)))
-          (vec t real rb lb "")))))
-
-  ;; Probes an explicit Alien root (checkout layout build/alien(.exe) or installed prefix bin/alien(.exe)).
-  (def- probe-alien-root ((root str)) -> (vec any) (!fs-ro !exec !try)
-    (let* ((is-win (windows-host-p))
-           (anm (exe-name "alien" is-win))
-           (b-chk (sh/path-join (sh/path-join root "build") anm))
-           (b-pre (sh/path-join (sh/path-join root "bin") anm)))
-      (cond
-        ((safe-exec-p b-chk) (probe-alien-from-bin b-chk root))
-        ((safe-exec-p b-pre) (probe-alien-from-bin b-pre root))
-        (t (vec nil "" "" "" (cat "alien compiler CLI not executable under: " root))))))
-
-  ;; Resolves alien, sibling alien-render, and verified Alien lib/ from explicit alien-dir or PATH.
-  ;; Returns #(ok alien-bin render-bin alien-lib err-msg).
-  (def resolve-alien-tools ((alien-dir str)) -> (vec any) (!fs-ro !exec !try)
-    (if (fx> (len alien-dir) 0)
-      (probe-alien-root alien-dir)
-      (let ((w (find-in-path "alien")))
-        (if (fx> (len w) 0)
-          (probe-alien-from-bin w "")
-          (vec nil "" "" "" "alien compiler not found on PATH; install alien or pass --alien-dir / ALIEN_DIR")))))
-
-  ;; Queries target Python interpreter for include dir, EXT_SUFFIX, version, and strict abi3 compatibility.
-  ;; Returns #(ok inc ext ver abi3-sfx abi3-err err).
-  (def detect-python-config ((py-bin str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((py (resolve-host-bin py-bin))
-           (code (cat "import importlib.machinery, json, os, struct, sys, sysconfig\n"
-                      "sfxs = list(importlib.machinery.EXTENSION_SUFFIXES)\n"
-                      "is_win = (os.name == 'nt')\n"
-                      "abi3_sfx = '.pyd' if (is_win and '.pyd' in sfxs) else ('.abi3.so' if '.abi3.so' in sfxs else '')\n"
-                      "has_abi3 = bool(abi3_sfx)\n"
-                      "ft = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))\n"
-                      "ok_abi3 = (sys.implementation.name == 'cpython' and sys.version_info >= (3, 11) and struct.calcsize('P') == 8 and (not ft) and has_abi3)\n"
-                      "reason = '' if ok_abi3 else f'impl={sys.implementation.name}, ver={sys.version_info.major}.{sys.version_info.minor}, ptr={struct.calcsize(\"P\")}B, gil_disabled={ft}, abi3_suffix={has_abi3}'\n"
-                      "print(json.dumps({'inc': sysconfig.get_path('include') or '', 'ext': sysconfig.get_config_var('EXT_SUFFIX') or ('.pyd' if is_win else '.so'), 'abi3': abi3_sfx if ok_abi3 else '', 'abi3_err': reason, 'ver': sys.version.split()[0]}))\n"))
-           (r (sh/exec-cmd (list py "-c" code) "")))
-      (if (not (fx= (at r 0) 0))
-        (vec nil "" "" "" "" "" (cat "failed to probe python3: " (at r 2)))
-        (let ((dec (j/decode (s/trim (at r 1)))))
-          (if (not (eq (car dec) 'ok))
-            (vec nil "" "" "" "" "" "failed to decode python sysconfig JSON")
-            (let ((m (cdr dec)))
-              (vec t (j/jget-str m "inc" "") (j/jget-str m "ext" ".so")
-                   (j/jget-str m "ver" "") (j/jget-str m "abi3" "")
-                   (j/jget-str m "abi3_err" "") "")))))))
-
-  ;; Resolves an explicit LD override or platform linker (lld-link/link on Windows, ld on POSIX).
-  (def- resolve-ld-bin () -> str (!fs-ro !exec !try)
-    (let ((ld-env (sh/getenv-or "LD" "")))
-      (cond
-        ((fx> (len ld-env) 0) (resolve-host-bin ld-env))
-        ((windows-host-p)
-         (let ((w1 (find-in-path "lld-link"))
-               (w2 (find-in-path "link")))
-           (cond ((fx> (len w1) 0) w1) ((fx> (len w2) 0) w2) (t "lld-link.exe"))))
-        (t
-         (let ((w (find-in-path "ld"))) (if (fx> (len w) 0) w "/usr/bin/ld"))))))
-
-  ;; Resolves Darwin SDK linker flags via xcrun for aarch64-apple-darwin zero-C linking.
-  (def- darwin-ld-flags () -> (vec any) (!fs-ro !exec !try)
-    (let* ((xc (resolve-host-bin "xcrun"))
-           (sp (sh/exec-cmd (list xc "--show-sdk-path") "")))
-      (if (or (not (fx= (at sp 0) 0)) (fx= (len (s/trim (at sp 1))) 0))
-        (vec nil nil "xcrun --show-sdk-path failed; install Xcode Command Line Tools for macOS linking")
-        (let* ((sdk (s/trim (at sp 1)))
-               (sv (sh/exec-cmd (list xc "--show-sdk-version") ""))
-               (ver (if (and (fx= (at sv 0) 0) (fx> (len (s/trim (at sv 1))) 0))
-                      (s/trim (at sv 1))
-                      "14.0")))
-          (vec t (list "-dylib" "-arch" "arm64" "-platform_version" "macos" "14.0" ver
-                       "-syslibroot" sdk "-undefined" "dynamic_lookup" "-lSystem") "")))))
-
-  ;; Detects host native Alien-S target and linker flags for zero-C abi3 / N-API linking.
-  ;; Returns #(ok alien-target ld-bin ld-flags err-msg).
-  (def- detect-host-target () -> (vec any) (!fs-ro !exec !try)
-    (if (windows-host-p)
-      (vec t "x86-64-pc-windows-msvc" (resolve-ld-bin) (list "/DLL" "/NOLOGO") "")
-      (let ((un (sh/exec-cmd (list "uname" "-sm") "")))
-        (if (not (fx= (at un 0) 0))
-          (vec nil "" "" nil "failed to detect host OS/architecture via uname -sm")
-          (let ((out (s/trim (at un 1)))
-                (ld-bin (resolve-ld-bin)))
-            (cond
-              ((and (s/contains out "Linux") (s/contains out "x86_64"))
-               (vec t "x86-64-linux" ld-bin (list "-shared" "-z" "now") ""))
-              ((and (s/contains out "Linux") (or (s/contains out "aarch64") (s/contains out "arm64")))
-               (vec t "aarch64-linux" ld-bin (list "-shared" "-z" "now") ""))
-              ((and (s/contains out "Darwin") (or (s/contains out "arm64") (s/contains out "aarch64")))
-               (let ((df (darwin-ld-flags)))
-                 (if (at df 0)
-                   (vec t "aarch64-apple-darwin" ld-bin (at df 1) "")
-                   (vec nil "" "" nil (at df 2)))))
-              ((or (s/contains out "MINGW") (s/contains out "MSYS") (s/contains out "CYGWIN") (s/contains out "Windows"))
-               (vec t "x86-64-pc-windows-msvc" ld-bin (list "/DLL" "/NOLOGO") ""))
-              (t (vec nil "" "" nil (cat "unsupported host OS/arch for zero-C Alien-S abi3 bridge: " out)))))))))
+  ;; Re-export shared toolchain, host-probe, symbol-inspection, and source-snapshotting APIs from am_build_link.
+  (def- safe-dir-p ((p str)) -> bool (!fs-ro !try) (bl/safe-dir-p p))
+  (def- safe-file-p ((p str)) -> bool (!fs-ro !try) (bl/safe-file-p p))
+  (def- safe-exec-p ((p str)) -> bool (!fs-ro !exec !try) (bl/safe-exec-p p))
+  (def- alien-stdlib-dir-p ((d str)) -> bool (!fs-ro !try) (bl/alien-stdlib-dir-p d))
+  (def windows-host-p () -> bool (!fs-ro !exec !try) (bl/windows-host-p))
+  (def abs-path-p ((p str)) -> bool (bl/abs-path-p p))
+  (def split-path-env ((path-val str) (is-win bool)) -> (list str) (bl/split-path-env path-val is-win))
+  (def exe-name ((base str) (is-win bool)) -> str (bl/exe-name base is-win))
+  (def resolve-host-bin ((name str)) -> str (!fs-ro !exec !try) (bl/resolve-host-bin name))
+  (def resolve-alien-tools ((alien-dir str)) -> (vec any) (!fs-ro !exec !try) (bl/resolve-alien-tools alien-dir))
+  (def detect-python-config ((py-bin str)) -> (vec any) (!io !fs-ro !exec !try) (bl/detect-python-config py-bin))
+  (def detect-node-config ((node-bin str)) -> (vec any) (!io !fs-ro !exec !try) (bl/detect-node-config node-bin))
+  (def- detect-host-target () -> (vec any) (!fs-ro !exec !try) (bl/detect-host-target))
+  (def nm-p-has-sym ((lines (list str)) (sym str)) -> bool (bl/nm-p-has-sym lines sym))
+  (def- verify-custom-als-symbols ((spec sp/SliceSpec) (eobj-path str)) -> (vec any) (!fs-ro !exec !try) (bl/verify-custom-als-symbols spec eobj-path))
+  (def snapshot-sources-py ((py-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (bl/snapshot-sources-py py-bin src-path aex-path snap-src snap-aex))
+  (def snapshot-sources-node ((node-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+    (bl/snapshot-sources-node node-bin src-path aex-path snap-src snap-aex))
 
   ;; Resolves a path relative to base-dir unless rel is already absolute (POSIX or Windows drive/UNC).
   (def- resolve-rel ((base-dir str) (rel str)) -> str
@@ -270,7 +46,7 @@
 
   ;; Validates Python syntax and bytecode compilation of path using compile(..., 'exec').
   (def- check-py-syntax ((py-bin str) (path str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((r (sh/exec-cmd (list py-bin "-c"
+    (let ((r (sh/exec-cmd (list py-bin "-I" "-c"
                "import sys; src = open(sys.argv[1], 'r', encoding='utf-8').read(); compile(src, sys.argv[1], 'exec')"
                path) "")))
       (if (fx= (at r 0) 0)
@@ -289,7 +65,7 @@
                       "    p = np\n"
                       "base = p if (p and os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)) else None\n"
                       "print(tempfile.mkdtemp(prefix='.alien-migrate-stage-', dir=base))\n"))
-           (r (sh/exec-cmd (list py-bin "-c" code out-dir) ""))
+           (r (sh/exec-cmd (list py-bin "-I" "-c" code out-dir) ""))
            (sd (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
       (if (and (fx> (len sd) 0) (safe-dir-p sd))
         (vec t sd "")
@@ -301,8 +77,10 @@
   (def- publish-staged-outputs ((py-bin str) (stage-dir str) (out-dir str) (nm str) (py-mod str)
                                 (so-name str)) -> (vec any) (!io !fs-ro !fs !exec !try)
     (let* ((ext-mod (cat "_" nm "_alien"))
+           (pc-pfx (sh/getenv-or "PYTHONPYCACHEPREFIX" ""))
            (code (cat "import importlib.util, os, shutil, sys\n"
-                      "stg, out, ext_mod, py_mod, keep = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]\n"
+                      "stg, out, ext_mod, py_mod, keep, pc_pfx = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]\n"
+                      "if pc_pfx: sys.pycache_prefix = pc_pfx\n"
                       "pfx = ext_mod + '.'\n"
                       "if os.path.exists(out) and not os.path.isdir(out):\n"
                       "    raise RuntimeError(f'output path exists and is not a directory: {out}')\n"
@@ -366,7 +144,7 @@
                       "        p = os.path.join(out, fn)\n"
                       "        if os.path.isfile(p) or os.path.islink(p):\n"
                       "            os.unlink(p)\n"))
-           (r (sh/exec-cmd (list py-bin "-c" code stage-dir out-dir ext-mod py-mod so-name) "")))
+           (r (sh/exec-cmd (list py-bin "-I" "-c" code stage-dir out-dir ext-mod py-mod so-name pc-pfx) "")))
       (if (fx= (at r 0) 0)
         (vec t "")
         (vec nil (cat "failed to publish build artifacts into " out-dir ": " (at r 2))))))
@@ -396,7 +174,7 @@
                       "if impl is None or os.path.realpath(getattr(impl, '__file__', '') or '') != exp:\n"
                       "    raise RuntimeError(f'wrapper loaded {getattr(impl, \"__file__\", None)!r}, expected {exp!r}')\n"
                       "print(m.BACKEND)\n"))
-           (r (sh/exec-cmd (list py-bin "-B" "-c" code out-dir ext-mod py-mod fb-env so-path) "")))
+           (r (sh/exec-cmd (list py-bin "-I" "-B" "-c" code out-dir ext-mod py-mod fb-env so-path) "")))
       (if (fx= (at r 0) 0)
         (vec t (s/trim (at r 1)))
         (vec nil (cat "native smoke import failed for " ext-mod "/" py-mod ": " (at r 2))))))
@@ -444,70 +222,6 @@
                        "--file" src-path "--out-obj" obj-path "--emit-header" hdr-path))))
 
   ;; Collects all custom-als symbol names declared in spec exports.
-  (def- custom-als-syms-loop ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
-    (if (null fs)
-      (reverse acc)
-      (let ((ca (sp/fnspec-custom-als (car fs))))
-        (custom-als-syms-loop (cdr fs) (if (fx> (len ca) 0) (cons ca acc) acc)))))
-
-  ;; True when byte ch is ASCII space or horizontal tab.
-  (def- ascii-ws-p ((ch i64)) -> bool
-    (or (fx= ch 32) (fx= ch 9)))
-
-  ;; Advances index i past spaces/tabs in s.
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ascii-ws-p (at s i)))
-      (skip-ws s (fx+ i 1) n)
-      i))
-
-  ;; Advances index i to the next space/tab (or n) in s.
-  (def- scan-nonws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (ascii-ws-p (at s i))))
-      (scan-nonws s (fx+ i 1) n)
-      i))
-
-  ;; True when a POSIX `nm -g -P` type code denotes a defined external function (ELF and Mach-O).
-  (def- nm-defined-fn-type-p ((ty str)) -> bool
-    (or (equal ty "T") (equal ty "W")))
-
-  ;; True when sym appears as a defined external function in POSIX `nm -g -P` output (spaces/tabs, Mach-O '_' prefix).
-  (def nm-p-has-sym ((lines (list str)) (sym str)) -> bool
-    (if (null lines)
-      nil
-      (let* ((ln (s/trim (car lines)))
-             (n (len ln))
-             (e0 (scan-nonws ln 0 n))
-             (s1 (skip-ws ln e0 n))
-             (e1 (scan-nonws ln s1 n))
-             (nm0 (sub ln 0 e0))
-             (ty (sub ln s1 e1))
-             (nm1 (if (s/starts-with nm0 "_") (sub nm0 1 (len nm0)) nm0)))
-        (if (and (nm-defined-fn-type-p ty) (or (equal nm0 sym) (equal nm1 sym)))
-          t
-          (nm-p-has-sym (cdr lines) sym)))))
-
-  ;; Checks every declared custom-als symbol exists in POSIX `nm -g -P` output.
-  (def- check-custom-syms-loop ((syms (list str)) (lines (list str))) -> (vec any)
-    (cond
-      ((null syms) (vec t ""))
-      ((nm-p-has-sym lines (car syms))
-       (check-custom-syms-loop (cdr syms) lines))
-      (t
-       (vec nil (cat "missing custom-als symbol '" (car syms) "' in compiled als-extra object")))))
-
-  ;; Verifies every (custom-als "<sym>") declared in spec is defined in eobj-path before linking.
-  (def- verify-custom-als-symbols ((spec sp/SliceSpec) (eobj-path str)) -> (vec any) (!fs-ro !exec !try)
-    (let ((syms (custom-als-syms-loop (sp/slicespec-exports spec) nil)))
-      (cond
-        ((null syms) (vec t ""))
-        ((fx= (len eobj-path) 0)
-         (vec nil (cat "custom-als symbol '" (car syms) "' requires (als-extra \"<file>.als\")")))
-        (t
-         (let ((nm-r (sh/exec-cmd (list (resolve-host-bin "nm") "-g" "-P" eobj-path) "")))
-           (if (not (fx= (at nm-r 0) 0))
-             (vec nil (cat "failed to inspect als-extra symbols via nm: " (at nm-r 2)))
-             (check-custom-syms-loop syms (s/split-lines (at nm-r 1)))))))))
-
   ;; Compiles and links the zero-C Pure Alien-S abi3 bridge (+ optional als-extra .als) with bare ld.
   (def- build-zero-c-abi3-so ((spec sp/SliceSpec) (stage-dir str) (alien-bin str) (host-tgt str)
                               (ld-bin str) (ld-flags (list str)) (obj-path str) (aex-path str)
@@ -538,148 +252,6 @@
                       (if (fx= (at lr 0) 0)
                         (vec t "alien-s-abi3")
                         (vec nil (cat "zero-C abi3 ld link failed: " (at lr 1) " " (at lr 2))))))))))))))
-
-  ;; Snapshots regular source (+ optional als-extra + recursively imported .aln modules) into stage-dir and returns #(ok hex-sha256 err).
-  ;; When snap-src or snap-aex is empty, computes SHA-256 of the regular file(s) without writing a snapshot.
-  (def snapshot-sources-py ((py-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (let* ((code (cat "import hashlib, os, re, stat, sys\n"
-                      "src_p, aex_p, snap_s, snap_e = sys.argv[1:5]\n"
-                      "def read_reg(p, lbl):\n"
-                      "    try: st = os.stat(p)\n"
-                      "    except OSError: raise SystemExit(f'{lbl} not found: {p}')\n"
-                      "    if not stat.S_ISREG(st.st_mode): raise SystemExit(f'{lbl} is not a regular file: {p}')\n"
-                      "    return open(p, 'rb').read()\n"
-                      "def strip_aln_comments(s):\n"
-                      "    out, in_s, esc, in_c = [], False, False, False\n"
-                      "    for ch in s:\n"
-                      "        if in_c:\n"
-                      "            if ch == '\\n': in_c = False; out.append(ch)\n"
-                      "            continue\n"
-                      "        if in_s:\n"
-                      "            out.append(ch)\n"
-                      "            if esc: esc = False\n"
-                      "            elif ch == '\\\\': esc = True\n"
-                      "            elif ch == '\"': in_s = False\n"
-                      "            continue\n"
-                      "        if ch == ';': in_c = True; continue\n"
-                      "        if ch == '\"': in_s = True\n"
-                      "        out.append(ch)\n"
-                      "    return ''.join(out)\n"
-                      "def collect_aln_deps(root_p, root_bytes):\n"
-                      "    if not root_p.endswith('.aln'): return []\n"
-                      "    root_abs = os.path.abspath(root_p)\n"
-                      "    base = os.path.dirname(root_abs)\n"
-                      "    seen, out, q = {os.path.realpath(root_abs)}, [], [(base, root_bytes)]\n"
-                      "    imp_re = re.compile(r'\\(\\s*import\\s+([A-Za-z0-9_./-]+)')\n"
-                      "    while q:\n"
-                      "        cur_dir, raw = q.pop()\n"
-                      "        txt = strip_aln_comments(raw.decode('utf-8', 'ignore'))\n"
-                      "        for m in imp_re.finditer(txt):\n"
-                      "            mod = m.group(1)\n"
-                      "            rels = [mod.replace('.', '/') + '.aln', mod.replace('.', '/') + '.als', mod + '.aln', mod + '.als']\n"
-                      "            found = None\n"
-                      "            for d in (base, cur_dir):\n"
-                      "                for rel in rels:\n"
-                      "                    cand = os.path.normpath(os.path.join(d, rel))\n"
-                      "                    if os.path.exists(cand): found = cand; break\n"
-                      "                if found: break\n"
-                      "            if not found: continue\n"
-                      "            rp = os.path.realpath(found)\n"
-                      "            if rp in seen: continue\n"
-                      "            seen.add(rp)\n"
-                      "            db = read_reg(found, 'imported aln module')\n"
-                      "            key = os.path.relpath(found, base).replace('\\\\', '/')\n"
-                      "            out.append((key, db))\n"
-                      "            q.append((os.path.dirname(found), db))\n"
-                      "    out.sort(key=lambda x: x[0])\n"
-                      "    return out\n"
-                      "h = hashlib.sha256()\n"
-                      "b = read_reg(src_p, 'kernel source')\n"
-                      "if snap_s:\n"
-                      "    os.makedirs(os.path.dirname(snap_s), exist_ok=True)\n"
-                      "    open(snap_s, 'wb').write(b)\n"
-                      "h.update(f'src:{len(b)}:'.encode('ascii') + b + b'\\n')\n"
-                      "if aex_p:\n"
-                      "    e = read_reg(aex_p, 'als-extra source')\n"
-                      "    if snap_e:\n"
-                      "        os.makedirs(os.path.dirname(snap_e), exist_ok=True)\n"
-                      "        open(snap_e, 'wb').write(e)\n"
-                      "    h.update(f'extra:{len(e)}:'.encode('ascii') + e + b'\\n')\n"
-                      "else:\n"
-                      "    h.update(b'extra:none\\n')\n"
-                      "for rel, db in collect_aln_deps(src_p, b):\n"
-                      "    h.update(f'dep:{len(rel)}:{rel}:{len(db)}:'.encode('utf-8') + db + b'\\n')\n"
-                      "print(h.hexdigest())\n"))
-           (r (sh/exec-cmd (list py-bin "-c" code src-path aex-path snap-src snap-aex) "")))
-      (if (fx= (at r 0) 0) (vec t (s/trim (at r 1)) "") (vec nil "" (cat "failed to snapshot/hash kernel source: " (s/trim (at r 2)))))))
-
-  (def snapshot-sources-node ((node-bin str) (src-path str) (aex-path str) (snap-src str) (snap-aex str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (let* ((code (cat "const fs = require('fs'), path = require('path'), crypto = require('crypto');\n"
-                      "const [srcP, aexP, snapS, snapE] = process.argv.slice(1);\n"
-                      "function readReg(p, lbl) {\n"
-                      "  let st;\n"
-                      "  try { st = fs.statSync(p); } catch { console.error(lbl + ' not found: ' + p); process.exit(1); }\n"
-                      "  if (!st.isFile()) { console.error(lbl + ' is not a regular file: ' + p); process.exit(1); }\n"
-                      "  return fs.readFileSync(p);\n"
-                      "}\n"
-                      "function stripAlnComments(s) {\n"
-                      "  let out = '', inS = false, esc = false, inC = false;\n"
-                      "  for (let i = 0; i < s.length; i++) {\n"
-                      "    const ch = s[i];\n"
-                      "    if (inC) { if (ch === '\\n') { inC = false; out += ch; } continue; }\n"
-                      "    if (inS) { out += ch; if (esc) esc = false; else if (ch === '\\\\') esc = true; else if (ch === '\"') inS = false; continue; }\n"
-                      "    if (ch === ';') { inC = true; continue; }\n"
-                      "    if (ch === '\"') inS = true;\n"
-                      "    out += ch;\n"
-                      "  }\n"
-                      "  return out;\n"
-                      "}\n"
-                      "function collectAlnDeps(rootP, rootBuf) {\n"
-                      "  if (!rootP.endsWith('.aln')) return [];\n"
-                      "  const rootAbs = path.resolve(rootP), base = path.dirname(rootAbs);\n"
-                      "  const seen = new Set([fs.realpathSync(rootAbs)]), out = [], q = [[base, rootBuf]];\n"
-                      "  const impRe = /\\(\\s*import\\s+([A-Za-z0-9_.\\/-]+)/g;\n"
-                      "  while (q.length) {\n"
-                      "    const [curDir, raw] = q.pop();\n"
-                      "    const txt = stripAlnComments(raw.toString('utf8'));\n"
-                      "    for (const m of txt.matchAll(impRe)) {\n"
-                      "      const mod = m[1], rels = [mod.replace(/\\./g, '/') + '.aln', mod.replace(/\\./g, '/') + '.als', mod + '.aln', mod + '.als'];\n"
-                      "      let found = null;\n"
-                      "      for (const d of [base, curDir]) {\n"
-                      "        for (const rel of rels) {\n"
-                      "          const cand = path.resolve(d, rel);\n"
-                      "          if (fs.existsSync(cand)) { found = cand; break; }\n"
-                      "        }\n"
-                      "        if (found) break;\n"
-                      "      }\n"
-                      "      if (!found) continue;\n"
-                      "      const rp = fs.realpathSync(found);\n"
-                      "      if (seen.has(rp)) continue;\n"
-                      "      seen.add(rp);\n"
-                      "      const db = readReg(found, 'imported aln module');\n"
-                      "      const key = path.relative(base, found).replace(/\\\\/g, '/');\n"
-                      "      out.push([key, db]);\n"
-                      "      q.push([path.dirname(found), db]);\n"
-                      "    }\n"
-                      "  }\n"
-                      "  out.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);\n"
-                      "  return out;\n"
-                      "}\n"
-                      "const h = crypto.createHash('sha256');\n"
-                      "const b = readReg(srcP, 'kernel source');\n"
-                      "if (snapS) { fs.mkdirSync(path.dirname(snapS), { recursive: true }); fs.writeFileSync(snapS, b); }\n"
-                      "h.update('src:' + b.length + ':'); h.update(b); h.update('\\n');\n"
-                      "if (aexP) {\n"
-                      "  const e = readReg(aexP, 'als-extra source');\n"
-                      "  if (snapE) { fs.mkdirSync(path.dirname(snapE), { recursive: true }); fs.writeFileSync(snapE, e); }\n"
-                      "  h.update('extra:' + e.length + ':'); h.update(e); h.update('\\n');\n"
-                      "} else { h.update('extra:none\\n'); }\n"
-                      "for (const [rel, db] of collectAlnDeps(srcP, b)) {\n"
-                      "  h.update('dep:' + Buffer.byteLength(rel) + ':' + rel + ':' + db.length + ':'); h.update(db); h.update('\\n');\n"
-                      "}\n"
-                      "console.log(h.digest('hex'));\n"))
-           (r (sh/exec-cmd (list node-bin "-e" code src-path aex-path snap-src snap-aex) "")))
-      (if (fx= (at r 0) 0) (vec t (s/trim (at r 1)) "") (vec nil "" (cat "failed to snapshot/hash kernel source: " (s/trim (at r 2)))))))
 
   ;; Builds, verifies, and smoke-imports inside stage-dir, then publishes into out-dir.
   (def- link-and-verify-py ((spec sp/SliceSpec) (src-path str) (stage-dir str) (out-dir str)
@@ -816,23 +388,6 @@
                                       (at pycfg 4) (at pycfg 3) obj-path comp-aex (at shash 1))))))))))
                     (_rm (sh/rm-rf stage-dir)))
                res)))))))
-
-  ;; Probes Node.js runtime returning #(ok node-ver napi-ver err-msg) and requiring Node-API v8+.
-  (def detect-node-config ((node-bin str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((nd (resolve-host-bin node-bin))
-           (code "console.log(JSON.stringify({v: process.version, napi: parseInt(process.versions.napi || '0', 10), arch: process.arch}));")
-           (r (sh/exec-cmd (list nd "-e" code) "")))
-      (if (not (fx= (at r 0) 0))
-        (vec nil "" 0 (cat "failed to probe node '" node-bin "': " (at r 2)))
-        (let ((dec (j/decode (s/trim (at r 1)))))
-          (if (not (eq (car dec) 'ok))
-            (vec nil "" 0 "failed to decode node config JSON")
-            (let* ((m (cdr dec))
-                   (ver (j/jget-str m "v" ""))
-                   (napi (j/jget-int m "napi" 0)))
-              (if (fx< napi 8)
-                (vec nil ver napi (cat "zero-C Node-API bridge requires N-API v8+ (got v" (str napi) " on " ver ")"))
-                (vec t ver napi ""))))))))
 
   ;; Creates a private staging directory under the nearest existing writable ancestor of out-dir using Node.js.
   ;; Writes a private CommonJS package.json inside stage-dir (excluded from publish) so staged smoke imports work under ESM ancestors.
@@ -1418,7 +973,7 @@
                  (tgt (sp/slicespec-target spec)))
             (cond
               ((and (windows-host-p) (or (equal tgt "python") (equal tgt "node")))
-               (vec nil "native Windows python/node builds are not yet supported (pending upstream Win64 COFF extern-c, leaf-addr, .rdata ADDR64 relocations, and PE import-library linking); use --target wasm, build on Linux/macOS, or use pack --matrix for verified Win64 COFF kernel cross-compilation" (map)))
+               (vec nil "native Windows python/node builds are not yet supported (Win64 COFF direct extern-c landed upstream; remaining prerequisites are extern-data, leaf-addr/.rdata ADDR64 relocations, and PE import-library linking); use --target wasm, build on Linux/macOS, or use pack --matrix for verified Win64 COFF kernel cross-compilation" (map)))
               ((equal tgt "python")
                (build-python-slice spec (sh/dirname spec-path) out-dir alien-dir py-bin))
               ((equal tgt "node")

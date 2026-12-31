@@ -53,6 +53,8 @@
       ((or (equal ty "i32") (equal ty "u32") (equal ty "f32") (equal ty "f64")) "number")
       ((equal ty "u64") "bigint")
       ((equal ty "bool") "boolean")
+      ((equal ty "bytes-out") "Buffer")
+      ((equal ty "str-out") "string")
       ((equal ty "void") "void")
       (t "unknown")))
 

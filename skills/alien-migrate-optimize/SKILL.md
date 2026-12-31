@@ -12,28 +12,27 @@ never claim a speedup without an interleaved A/B JSON receipt.
 
 ## Tool Mapping (MCP or CLI)
 
-- Scan: MCP `migrate_scan` or `alien-migrate scan --repo <dir> --workload <code> --target python|node|wasm --json scan.json`
+- Doctor: MCP `migrate_doctor` or `alien-migrate doctor [--json doctor.json]`
+- Scan (static leaf-first default, zero target execution): MCP `migrate_scan` (omit `workload`) or `alien-migrate scan --repo <dir> --target python|node|wasm --json scan.json` (pass `--workload <code>` for optional profiled scan)
 - Advise: MCP `migrate_advise` or `alien-migrate advise --scan scan.json [--bench bench.json]`
-- Init: MCP `migrate_init` or `alien-migrate init --scan scan.json --out <dir> --target python|node|wasm`
+- Init: MCP `migrate_init` or `alien-migrate init --scan scan.json --out <dir> --target python|node|wasm [--with-tests]`
 - Build: MCP `migrate_build` or `alien-migrate build --spec migrate.sexp --out <out>`
 - Verify: MCP `migrate_verify` or `alien-migrate verify --spec migrate.sexp --out <out> --ref <mod>`
 - Suite parity: MCP `migrate_suite_parity` or `alien-migrate parity --dir <repo> --fallback-env ALIEN_MIGRATE_FALLBACK --cmd "<test>"`
 - Mutate (optional `alien-pit`): MCP `migrate_mutate` or `alien-migrate mutate --target <file> --test-cmd "<cmd>"`
 - Bench: MCP `migrate_bench` or `alien-migrate bench --setup <s> --baseline-stmt <b> --alien-stmt <a> --target python|node|wasm --json bench.json`
 - Scorecard: MCP `migrate_scorecard` or `alien-migrate scorecard --inputs a.json,b.json [--svg-dir <dir>]`
-- Pack: MCP `migrate_pack` or `alien-migrate pack --spec migrate.sexp --out <out> --dist <dist> --version <ver>`
+- Pack: MCP `migrate_pack` or `alien-migrate pack --spec migrate.sexp --out <out>|--assemble-npm <dirs>|--assemble-py <whls> --dist <dist> --version <ver>`
 - Render review view: MCP `migrate_render` or `alien-migrate render --file <src.als|src.aln> --target python|node|wasm`
 - Playbook lookup: MCP `migrate_playbook` (topics: `overview`, `manifest`, `alien-s`, `alien-lib`, `event-tape`, `optimize-loop`)
 
-## Phase 1: Profile and Discover Seams
+## Phase 1: Discover Migration Waves (Leaf-First)
 
-1. Run `migrate_scan` on a real, representative workload (avoid toy 1-call snippets).
+1. Run `migrate_doctor` to verify zero-C readiness, then run `migrate_scan` on the repository (omit `workload` for default zero-execution static leaf-first call-graph waves, or supply `workload` for optional runtime profiling).
 2. Read the JSON receipt:
-   - Grade `[A]`: coarse loop seam (strongest slice candidate).
-   - Grade `[B]`: simple non-loop leaf.
-   - Grade `[C]`: chatty leaf (`>= 200` calls and `< 4.0 us/call` self CPU). Do NOT port as an isolated host-to-Alien call.
-   - Grade `[D]`: async, generator, or dynamic (`eval`/`exec`/`getattr`/`setattr`). Keep in host runtime.
-3. Run `migrate_advise` on `scan.json` to get the recommended seam, strategy, optimization levers, and starter `migrate.sexp` template.
+   - Static leaf-first mode: follow `actionable_units` starting from Wave-0 pure leaves (`[A]`/`[B]`), migrating mutual-recursion SCC groups (`[C]`) together and leaving async/generator/dynamic host boundaries (`[D]`) as thin adapters.
+   - Profiled mode: `[A]` coarse loop, `[B]` non-loop leaf, `[C]` chatty leaf (coalesce), `[D]` async/dynamic boundary.
+3. Run `migrate_advise` on `scan.json` to get the recommended migration unit, strategy, optimization levers, and starter `migrate.sexp` template. For string/byte outputs, declare `(return str-out)` or `(return bytes-out)` so `alien-migrate` generates the zero-C output-buffer bridge automatically (zero `custom-als` required).
 
 ## Phase 2: Choose Architecture and Mode
 

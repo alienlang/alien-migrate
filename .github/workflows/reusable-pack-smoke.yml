@@ -1,0 +1,74 @@
+name: Reusable Pack Smoke (Live Dogfood)
+
+on:
+  workflow_dispatch:
+    inputs:
+      alien_migrate_version:
+        description: "alien-migrate version ('local' or release tag like 'v0.6.0')"
+        required: false
+        default: "local"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-python-wheelhouse:
+    name: Smoke reusable-pack (Python wheelhouse)
+    uses: ./.github/workflows/reusable-pack.yml
+    with:
+      spec: examples/codec_simd_pilot/migrate_py.sexp
+      version: "0.6.0"
+      target: python
+      alien_migrate_version: ${{ inputs.alien_migrate_version }}
+      artifact_name: smoke-codec-py-dist
+
+  smoke-node-bundle:
+    name: Smoke reusable-pack (Node npm bundle)
+    uses: ./.github/workflows/reusable-pack.yml
+    with:
+      spec: examples/codec_simd_pilot/migrate_node.sexp
+      version: "0.6.0"
+      target: node
+      alien_migrate_version: ${{ inputs.alien_migrate_version }}
+      artifact_name: smoke-codec-node-dist
+
+  verify-smoke-artifacts:
+    name: Verify assembled wheelhouse and npm bundle artifacts
+    needs: [smoke-python-wheelhouse, smoke-node-bundle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download Python wheelhouse artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: smoke-codec-py-dist
+          path: _verify/py
+
+      - name: Download Node npm bundle artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: smoke-codec-node-dist
+          path: _verify/node
+
+      - name: Verify assembled receipts, PEP 503 index, and 3-platform coverage
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, glob
+          py_rcpts = glob.glob('_verify/py/*-wheelhouse/wheelhouse_receipt.json')
+          assert len(py_rcpts) == 1, f'expected 1 wheelhouse_receipt.json, got {py_rcpts}'
+          pr = json.load(open(py_rcpts[0], encoding='utf-8'))
+          plats = sorted(w['platform_tag'] for w in pr['wheels'])
+          assert plats == ['linux_aarch64', 'linux_x86_64', 'macosx_14_0_arm64'], f'unexpected wheel plats: {plats}'
+          wh_dir = os.path.dirname(py_rcpts[0])
+          assert os.path.isfile(os.path.join(wh_dir, 'index.html'))
+          assert os.path.isfile(os.path.join(wh_dir, pr['pep503_name'], 'index.html'))
+          nd_rcpts = glob.glob('_verify/node/*/assembly_receipt.json')
+          assert len(nd_rcpts) == 1, f'expected 1 assembly_receipt.json, got {nd_rcpts}'
+          nr = json.load(open(nd_rcpts[0], encoding='utf-8'))
+          nplats = sorted(p['platform'] for p in nr['platforms'])
+          assert nplats == ['darwin-arm64', 'linux-arm64', 'linux-x64'], f'unexpected npm plats: {nplats}'
+          print('VERIFIED PYTHON WHEELHOUSE:', plats)
+          print('VERIFIED NODE NPM BUNDLE:', nplats)
+          PY

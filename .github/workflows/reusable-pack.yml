@@ -16,14 +16,14 @@ on:
         required: true
         type: string
       alien_migrate_version:
-        description: "alien-migrate release tag to download (e.g. v0.5.0), or 'local' to build from caller repo"
+        description: "alien-migrate release tag to download (e.g. v0.6.0), or 'local' to build from caller repo"
         required: false
-        default: "v0.5.0"
+        default: "v0.6.0"
         type: string
       alien_rev:
         description: "Pinned 40-hex commit SHA of alienlang/alien compiler toolchain"
         required: false
-        default: "c96ef49a30ab56bc262ce3f9ee82d6c22fa49e89"
+        default: "4060d65450e1b006b1444548b70c2ed17afd9962"
         type: string
       artifact_name:
         description: "Uploaded GitHub Actions artifact name (must be unique per call in a workflow run)"
@@ -47,6 +47,7 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           ALIEN_REV: ${{ inputs.alien_rev }}
+          AM_VER: ${{ inputs.alien_migrate_version }}
         run: |
           set -euo pipefail
           case "$ALIEN_REV" in
@@ -55,6 +56,14 @@ jobs:
           if [ "${#ALIEN_REV}" -ne 40 ]; then
             echo "alien_rev must be a 40-hex SHA: $ALIEN_REV" >&2
             exit 1
+          fi
+          if [ "$TARGET" = "python" ] && [ "${AM_VER:-}" != "local" ]; then
+            case "${AM_VER:-}" in
+              v0.1.*|v0.2.*|v0.3.*|v0.4.*|v0.5.*)
+                echo "target=python wheelhouse assembly requires alien_migrate_version >= v0.6.0 or 'local' (got $AM_VER)" >&2
+                exit 1
+                ;;
+            esac
           fi
           case "$TARGET" in
             wasm)
@@ -234,7 +243,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout alienlang/alien for local CLI build
-        if: inputs.target == 'node' && inputs.alien_migrate_version == 'local'
+        if: (inputs.target == 'node' || inputs.target == 'python') && inputs.alien_migrate_version == 'local'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: alienlang/alien
@@ -243,11 +252,17 @@ jobs:
           persist-credentials: false
 
       - name: Download Alien seeds for local CLI build
-        if: inputs.target == 'node' && inputs.alien_migrate_version == 'local'
+        if: (inputs.target == 'node' || inputs.target == 'python') && inputs.alien_migrate_version == 'local'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.artifact_name }}-alien-seeds
           path: _seeds
+
+      - name: Setup Python
+        if: inputs.target == 'python'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
 
       - name: Setup Node.js
         if: inputs.target == 'node'
@@ -284,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/final"
-          if [ "$TARGET" = "node" ]; then
+          if [ "$TARGET" = "node" ] || [ "$TARGET" = "python" ]; then
             mkdir -p "$RUNNER_TEMP/am-extract"
             if [ "$AM_VER" = "local" ]; then
               mkdir -p _alien/build
@@ -301,8 +316,25 @@ jobs:
               AM_BIN="$RUNNER_TEMP/am-extract/alien-migrate/bin/alien-migrate"
               test -f "$AM_BIN" && test -x "$AM_BIN"
             fi
-            DIRS=$(find "$RUNNER_TEMP/parts" -mindepth 2 -maxdepth 2 -type d | sort | paste -sd, -)
-            "$AM_BIN" pack --spec "$SPEC" --assemble-npm "$DIRS" --dist "$RUNNER_TEMP/final" --version "$VER"
+            if [ "$TARGET" = "node" ]; then
+              DIRS=$(find "$RUNNER_TEMP/parts" -mindepth 2 -maxdepth 2 -type d | sort | paste -sd, -)
+              "$AM_BIN" pack --spec "$SPEC" --assemble-npm "$DIRS" --dist "$RUNNER_TEMP/final" --version "$VER"
+            else
+              WHLS_LIST=$(find "$RUNNER_TEMP/parts" -type f -name '*.whl' | sort)
+              WHL_CNT=$(printf '%s\n' "$WHLS_LIST" | sed '/^$/d' | wc -l)
+              if [ "$WHL_CNT" -ne 3 ]; then
+                echo "expected 3 platform wheels (linux-x86_64, linux-aarch64, darwin-arm64), found $WHL_CNT" >&2
+                exit 1
+              fi
+              for req_plat in linux_x86_64 linux_aarch64 macosx_14_0_arm64; do
+                if ! printf '%s\n' "$WHLS_LIST" | grep -q "${req_plat}\.whl$"; then
+                  echo "missing expected wheel platform tag: $req_plat" >&2
+                  exit 1
+                fi
+              done
+              WHLS=$(printf '%s\n' "$WHLS_LIST" | paste -sd, -)
+              "$AM_BIN" pack --spec "$SPEC" --assemble-py "$WHLS" --dist "$RUNNER_TEMP/final" --version "$VER"
+            fi
           else
             find "$RUNNER_TEMP/parts" -mindepth 2 -maxdepth 2 -exec cp -a {} "$RUNNER_TEMP/final/" \;
           fi
