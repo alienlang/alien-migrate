@@ -299,15 +299,21 @@ method, a default export, and a slice that renames the function
 (`sum_bytes=total`), while the work packet spells the exact map whenever the
 drafted export isn't already the node's qualified name. A method keeps its
 class or object as the receiver during the cases, since `this.w(x)` is
-ordinary code. A named CommonJS default also works as `default`, whether or
-not the function carries a name of its own.
+ordinary code. A function directly on a module gets that module as its
+receiver, including an ES module namespace, so an ES module export whose
+result depends on `this` isn't supported. A named CommonJS default also works
+as `default`, whether or not the function carries a name of its own.
 
 Identity still comes from what ran rather than from what you asked for, and a
 name on its own wasn't enough to establish it. Python reads the callable's
 code object, whose qualified name and first line survive an alias, a
 rebinding, and the name `functools.wraps` copied onto a different function. A
 decorator wrapper nested in the decorator, or a C wrapper such as `lru_cache`,
-leads through `__wrapped__` to the decorated definition. JavaScript has no
+leads through `__wrapped__` to the decorated definition. A wrapped definition
+counts only when the map uses its own qualified name, so one reached through
+an alias or a subclass refuses until you name the original. A decorated static
+method with a double-underscore name can't be accepted, because Python exposes
+it under a mangled name; rename it first. JavaScript has no
 qualified name, so the driver asks V8's inspector where the function was
 defined and records that file and line beside the exported path it walked and
 the runtime name. Type-stripped TypeScript reports its `.ts` file, which is

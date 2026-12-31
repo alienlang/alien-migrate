@@ -389,8 +389,8 @@ Supported constructs:
   although a real one inside an interpolation still refuses, and so does a
   tagged template with an interpolation whose tag is a call, a subscript, or
   a parenthesized result. The same tag on a template without an interpolation
-  doesn't refuse, because there's no call inside the template for the lexer
-  to attach to anything. This was a quietly wrong graph before it was a
+  isn't detected, so the call of the tag's result is missing from the graph
+  with no diagnostic. This was a quietly wrong graph before it was a
   supported construct, since the lexer dropped or merged whatever followed
   and coverage still claimed 100%, and fixing it recovered 68 nodes in
   webpack that nothing had reported missing.
