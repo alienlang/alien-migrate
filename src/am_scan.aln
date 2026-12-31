@@ -269,12 +269,12 @@
       "        elif _trel and _orig not in (None, '*'):\n"
       "            if _orig in by_file.get(_trel, {}) or _orig in classes_in_file.get(_trel, set()) or _orig in mod_names.get(_trel, set()): _status = 'in_repo'\n"
       "            else:\n"
-      "                if (_trel, _orig) not in _rcache: _rcache[(_trel, _orig)] = resolve_symbol_all(_trel, _orig)\n"
+      "                if (_trel, _orig) not in _rcache: _rcache[(_trel, _orig)] = resolve_symbol_all(_trel, _orig, 1)\n"
       "                _h, _u, _e = _rcache[(_trel, _orig)]\n"
       "                if _h and not _u: _status = 'in_repo'\n"
       "                elif _e and not _u and not _h: _status = 'external'\n"
       "                else:\n"
-      "                    _status = 'unresolved'; _reason = 'the module is in the repo but this name does not resolve there (it may be generated or skipped, or its re-export chain may be broken or past 32 levels)'\n"
+      "                    _status = 'unresolved'; _reason = 'the module is in the repo but this name does not resolve there (it may be generated or skipped, or its re-export chain may be broken or past 32 import hops)'\n"
       "                    _hint = 'none: check the generated or skipped module, or shorten the re-export chain, since an alias cannot invent a missing name'\n"
       "        elif is_confirmed_ext_mod(_f, _base or _orig or '', _isrel): _status = 'external'\n"
       "        else:\n"
@@ -694,6 +694,10 @@
       "    top = mname.split('.')[0]\n"
       "    if top in repo_names or top in dir_py_stems.get(os.path.dirname(rel), ()): return False\n"
       "    return True\n"
+      "# Depth counts import hops from the importing file, so a caller that has\n"
+      "# already crossed into an imported module starts at 1, never at 0. Import\n"
+      "# coverage and every call spelling share that rule, which is what keeps\n"
+      "# them in agreement at exactly 32 hops instead of a hop apart.\n"
       "def resolve_symbol_all(rel, name, depth=0, seen=None):\n"
       "    if depth > 32 or not rel: return [], True, False\n"
       "    seen = seen if seen is not None else set()\n"
@@ -736,7 +740,7 @@
       "            for bm, orig, is_rel in from_map[head]:\n"
       "                trel = lookup_mod_rel(rel, bm)\n"
       "                if trel:\n"
-      "                    h2, u2, e2 = resolve_symbol_all(trel, orig, 0)\n"
+      "                    h2, u2, e2 = resolve_symbol_all(trel, orig, 1)\n"
       "                    hits.extend(h2)\n"
       "                    if not h2 and not e2: has_u = True\n"
       "                    elif u2: has_u = True\n"
@@ -760,7 +764,7 @@
       "        for mn in mnames:\n"
       "            trel = lookup_mod_rel(rel, mn)\n"
       "            if trel:\n"
-      "                h2, u2, e2 = resolve_symbol_all(trel, attr, 0)\n"
+      "                h2, u2, e2 = resolve_symbol_all(trel, attr, 1)\n"
       "                hits.extend(h2)\n"
       "                if not h2 and not e2: has_u = True\n"
       "                elif u2: has_u = True\n"
@@ -769,7 +773,7 @@
       "                pm = mn.rsplit('.', 1)[0]\n"
       "                prel = lookup_mod_rel(rel, pm)\n"
       "                if prel:\n"
-      "                    h2, _, _ = resolve_symbol_all(prel, ch[-2], 0)\n"
+      "                    h2, _, _ = resolve_symbol_all(prel, ch[-2], 1)\n"
       "                    c_hits = [('cls_attr', (h[1], attr)) for h in h2 if h[0] == 'cls']\n"
       "                    if c_hits: hits.extend(c_hits)\n"
       "                    else: has_u = True\n"
@@ -784,19 +788,19 @@
       "            crel = lookup_mod_rel(rel, cand)\n"
       "            if crel:\n"
       "                if len(ch) == 2:\n"
-      "                    h2, u2, e2 = resolve_symbol_all(crel, attr, 0)\n"
+      "                    h2, u2, e2 = resolve_symbol_all(crel, attr, 1)\n"
       "                    hits.extend(h2)\n"
       "                    if not h2 and not e2: has_u = True\n"
       "                    elif u2: has_u = True\n"
       "                    if e2: has_e = True\n"
       "                elif len(ch) == 3:\n"
-      "                    h2, _, _ = resolve_symbol_all(crel, ch[1], 0)\n"
+      "                    h2, _, _ = resolve_symbol_all(crel, ch[1], 1)\n"
       "                    c_hits = [('cls_attr', (h[1], attr)) for h in h2 if h[0] == 'cls']\n"
       "                    if c_hits: hits.extend(c_hits)\n"
       "                    else: has_u = True\n"
       "                else: has_u = True\n"
       "            elif len(ch) == 2 and lookup_mod_rel(rel, bm):\n"
-      "                h2, _, _ = resolve_symbol_all(lookup_mod_rel(rel, bm), orig, 0)\n"
+      "                h2, _, _ = resolve_symbol_all(lookup_mod_rel(rel, bm), orig, 1)\n"
       "                c_hits = [('cls_attr', (h[1], attr)) for h in h2 if h[0] == 'cls']\n"
       "                if c_hits: hits.extend(c_hits)\n"
       "                else: has_u = True\n"
@@ -805,7 +809,7 @@
       "    if matched and file_imports.get(rel, {}).get('star'):\n"
       "        h0, u0, e0 = resolve_symbol_all(rel, head, 0); has_u = has_u or u0\n"
       "        def _chain_in(crel, parts):\n"
-      "            h2, u2, e2 = resolve_symbol_all(crel, parts[0], 0)\n"
+      "            h2, u2, e2 = resolve_symbol_all(crel, parts[0], 1)\n"
       "            if len(parts) == 1: return h2, u2\n"
       "            out, uu = [], u2\n"
       "            for h in h2:\n"
@@ -826,7 +830,7 @@
       "        for h in h0:\n"
       "            if h[0] == 'cls': hits.append(('cls_attr', (h[1], attr)))\n"
       "            elif h[0] == 'mod':\n"
-      "                h2, u2, e2 = resolve_symbol_all(h[1], attr, 0)\n"
+      "                h2, u2, e2 = resolve_symbol_all(h[1], attr, 1)\n"
       "                hits.extend(h2)\n"
       "                if not h2 and not e2: has_u = True\n"
       "                elif u2: has_u = True\n"
@@ -1254,6 +1258,25 @@
       "    if (p.ctrlClose) return true;\n"
       "    return p.t === 'p' ? RE_PREV_PUNC.has(p.v) : (p.t === 'id' && RE_PREV_KW.has(p.v));\n"
       "  };\n"
+      "  // Reads template text from i until the closing backtick or the next\n"
+      "  // interpolation, and says which one stopped it. The distinction is the\n"
+      "  // whole nested-template fix: after an interpolation opens, a backtick\n"
+      "  // starts the nested template, so treating any backtick here as this\n"
+      "  // template's close swallowed it and then dropped or merged the\n"
+      "  // functions that followed, with coverage still claiming 100%.\n"
+      "  // tplDepth is already a stack, so nesting needs nothing else. The\n"
+      "  // parentheses an interpolation (or a JSX expression) becomes carry\n"
+      "  // syn, because two interpolations in a row are not a call of the\n"
+      "  // first one's result.\n"
+      "  const tplTail = () => {\n"
+      "    while (i < n && src[i] !== '`') {\n"
+      "      if (src[i] === '\\\\' && i + 1 < n) { if (src[i + 1] === '\\n') line++; i += 2; continue; }\n"
+      "      if (src[i] === '$' && src[i + 1] === '{') { tplDepth.push(0); toks.push({ t: 'p', v: '(', l: line, syn: 1 }); i += 2; return false; }\n"
+      "      if (src[i] === '\\n') line++; i++;\n"
+      "    }\n"
+      "    if (i >= n) return false;\n"
+      "    i++; return true;\n"
+      "  };\n"
       "  const isTsxGenericAt = pos => {\n"
       "    let q = pos + 1;\n"
       "    const skipWs = () => { for (;;) {\n"
@@ -1271,7 +1294,7 @@
       "  while (i < n) {\n"
       "    const c = src[i], nx = i + 1 < n ? src[i + 1] : '', jt = jtop();\n"
       "    if (jt && jt.k === 'text') {\n"
-      "      if (c === '{') { jsxSt.push({ k: 'expr', bd: 0 }); toks.push({ t: 'p', v: '(', l: line }); i++; continue; }\n"
+      "      if (c === '{') { jsxSt.push({ k: 'expr', bd: 0 }); toks.push({ t: 'p', v: '(', l: line, syn: 1 }); i++; continue; }\n"
       "      if (c === '<' && nx === '/') {\n"
       "        const sl = line; i += 2; while (i < n && src[i] !== '>') { if (src[i] === '\\n') line++; i++; }\n"
       "        if (i < n) i++; jsxSt.pop(); toks.push({ t: 'jsx', v: '</>', l: sl }); continue;\n"
@@ -1299,7 +1322,7 @@
       "      }\n"
       "      if (jt.afterName && c === '<') { jt.td = 1; jt.afterName = false; i++; continue; }\n"
       "      if (c !== ' ' && c !== '\\t' && c !== '\\r') jt.afterName = false;\n"
-      "      if (c === '{') { jsxSt.push({ k: 'expr', bd: 0 }); toks.push({ t: 'p', v: '(', l: line }); i++; continue; }\n"
+      "      if (c === '{') { jsxSt.push({ k: 'expr', bd: 0 }); toks.push({ t: 'p', v: '(', l: line, syn: 1 }); i++; continue; }\n"
       "      if (c === '/' && nx === '>') { i += 2; jsxSt.pop(); toks.push({ t: 'jsx', v: '/>', l: line }); continue; }\n"
       "      if (c === '>') { i++; jt.k = 'text'; toks.push({ t: 'jsx', v: '>', l: line }); continue; }\n"
       "      i++; continue;\n"
@@ -1330,25 +1353,15 @@
       "    }\n"
       "    if (c === '`') {\n"
       "      const sl = line; i++;\n"
-      "      while (i < n && src[i] !== '`') {\n"
-      "        if (src[i] === '\\\\' && i + 1 < n) { if (src[i + 1] === '\\n') line++; i += 2; continue; }\n"
-      "        if (src[i] === '$' && src[i + 1] === '{') { tplDepth.push(0); toks.push({ t: 'p', v: '(', l: line }); i += 2; break; }\n"
-      "        if (src[i] === '\\n') line++; i++;\n"
-      "      }\n"
-      "      if (i < n && src[i] === '`') { i++; toks.push({ t: 'str', v: '', l: sl, e: line }); }\n"
+      "      if (tplTail()) toks.push({ t: 'str', v: '', l: sl, e: line });\n"
       "      continue;\n"
       "    }\n"
       "    if (c === '}' && tplDepth.length && tplDepth[tplDepth.length - 1] === 0) {\n"
-      "      tplDepth.pop(); const _tplTok = { t: 'p', v: ')', l: line }; toks.push(_tplTok); i++;\n"
-      "      while (i < n && src[i] !== '`') {\n"
-      "        if (src[i] === '\\\\' && i + 1 < n) { if (src[i + 1] === '\\n') line++; i += 2; continue; }\n"
-      "        if (src[i] === '$' && src[i + 1] === '{') { tplDepth.push(0); toks.push({ t: 'p', v: '(', l: line }); i += 2; break; }\n"
-      "        if (src[i] === '\\n') line++; i++;\n"
-      "      }\n"
-      "      _tplTok.e = line; if (i < n && src[i] === '`') i++;\n"
+      "      tplDepth.pop(); const _tplTok = { t: 'p', v: ')', l: line, syn: 1 }; toks.push(_tplTok); i++;\n"
+      "      tplTail(); _tplTok.e = line;\n"
       "      continue;\n"
       "    }\n"
-      "    if (c === '}' && jt && jt.k === 'expr' && jt.bd === 0) { jsxSt.pop(); toks.push({ t: 'p', v: ')', l: line }); i++; continue; }\n"
+      "    if (c === '}' && jt && jt.k === 'expr' && jt.bd === 0) { jsxSt.pop(); toks.push({ t: 'p', v: ')', l: line, syn: 1 }); i++; continue; }\n"
       "    if (c === '/' && prevAllowsRe()) {\n"
       "      const sl = line; i++; let inCls = false;\n"
       "      while (i < n && src[i] !== '\\n') {\n"
@@ -1753,7 +1766,7 @@
       "          else addCall('NEW:' + nx.v, tk.l);\n"
       "          continue;\n"
       "        }\n"
-      "        if (tk.t === 'p' && (tk.v === ')' || tk.v === ']') && nx && nx.t === 'p' && (nx.v === '(' || (nx.v === '?.' && toks[k + 2] && toks[k + 2].v === '('))) { bad(tk.l, 'call of a call or subscript result'); }\n"
+      "        if (tk.t === 'p' && !tk.syn && (tk.v === ')' || tk.v === ']') && nx && nx.t === 'p' && !nx.syn && (nx.v === '(' || (nx.v === '?.' && toks[k + 2] && toks[k + 2].v === '('))) { bad(tk.l, 'call of a call or subscript result'); }\n"
       "        if (tk.t === 'id' && !KW.has(tk.v) && (!pv || (pv.v !== '.' && pv.v !== '?.' && !['function','const','let','var','class'].includes(pv.v))) && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) addCall('ARG:' + tk.v, tk.l);\n"
       "        if (tk.t === 'id' && !KW.has(tk.v) && pv && (pv.v === '.' || pv.v === '?.') && k >= sIdx + 2 && toks[k-2].t === 'id' && (!nx || (nx.v !== '(' && nx.v !== '.' && nx.v !== '?.' && nx.v !== ':'))) addCall('ARGA:' + toks[k-2].v + '.' + tk.v, tk.l);\n"
       "        if (tk.t === 'id' && (!KW.has(tk.v) || (pv && (pv.v === '.' || pv.v === '?.'))) && nx && nx.t === 'p') {\n"
@@ -2437,8 +2450,11 @@
                           "  - Guidance: " adv "\n")))
         (fmt-static-rows rows (fx+ i 1) n (cons line-s acc)))))
 
-  ;; Formats bottom-up wave summary lines.
-  (def- fmt-wave-summary ((ws (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Formats bottom-up wave summary lines. Wave 0 names its pure leaves beside
+  ;; the bucket size, because the bucket also holds self-recursive and grade D
+  ;; functions, and calling the whole bucket leaves invites exactly the
+  ;; miscount the marked pilot published.
+  (def- fmt-wave-summary ((ws (vec any)) (i i64) (n i64) (pure i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
       acc
       (let* ((w (at ws i))
@@ -2446,9 +2462,12 @@
              (cnt (j/jget-int w "count" 0))
              (fns (j/jget-vec w "functions" (vec)))
              (preview (if (fx> (len fns) 0) (cat " (e.g. " (str (at fns 0)) ")") ""))
-             (label (if (fx= wv 0) " [leaves, migrate first]" "")))
-        (fmt-wave-summary ws (fx+ i 1) n
-          (cons (cat "- Wave " (str wv) label ": " (str cnt) " function(s)" preview "\n") acc)))))
+             (label (if (fx= wv 0)
+                      (cat ": " (str cnt) " function(s), " (str pure)
+                           " of them pure leaves to migrate first")
+                      (cat ": " (str cnt) " function(s)"))))
+        (fmt-wave-summary ws (fx+ i 1) n pure
+          (cons (cat "- Wave " (str wv) label preview "\n") acc)))))
 
   ;; Formats the shown static-scan diagnostics; the JSON array always holds all of them.
   (def- fmt-diagnostics ((ds (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -2495,7 +2514,7 @@
                             (str (j/jget-int m "internal_edges" 0)) " internal edge(s), "
                             (str (j/jget-int m "unresolved_call_nodes" 0)) " node(s) with unresolved calls)\n\n"
                             "Conservative Waves (not a work queue; order by call_wave and read wave_reason):\n")))
-             (a2 (fmt-wave-summary ws 0 (len ws) a1))
+             (a2 (fmt-wave-summary ws 0 (len ws) lc a1))
              (a3 (cons "\nDisplay Candidates (first 25; the JSON nodes array holds the whole graph):\n" a2))
              (a4 (fmt-static-rows cands 0 (len cands) a3))
              (shown (if (fx> (len diags) 100) 100 (len diags)))

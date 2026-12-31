@@ -94,7 +94,8 @@ keeps a cap, and it says so in its shape rather than hiding the rest.
   recognized config over 1 MiB, and a symlink each get a diagnostic and
   count in `skipped_files` where that applies, an alias value nested past 64
   levels makes its map opaque with a diagnostic, and Python re-export chains
-  stop resolving past 32 levels and surface as unresolved diagnostics.
+  stop resolving past 32 import hops from the importing file to the
+  definition, surfacing as unresolved diagnostics.
 - A few lexer bounds can make a JS or TS declaration unreadable rather than
   wrong in a claimed way, so they're documented here instead of diagnosed:
   a type annotation the walker skips ends after 96 tokens, a generic angle
@@ -136,8 +137,11 @@ alone.
   languages, even though their diagnostics collapse, and a site with any
   unresolved branch counts as unresolved rather than resolved by its
   confirmed target.
-- Wave 0 leaves have zero internal callees, no unresolved calls, no cycle,
-  and no async, yield, or dynamic boundary.
+- Pure Wave-0 leaves have zero internal callees, no unresolved calls, no
+  cycle, and no async, yield, or dynamic boundary. The Wave-0 bucket is
+  wider than that, since a self-recursive or grade D function with no
+  callees still lands there, so the text report names both counts in the
+  same line and `leaf_count` carries only the pure ones.
 - Any unresolved call pushes its whole strongly connected component to at
   least Wave 1. Mutual recursion moves together, and direct recursion gets
   its own cycle note.
@@ -233,8 +237,12 @@ Supported constructs:
   or `lib.` prefix, package roots, and sibling modules in the same directory.
 - Guarded module imports inside `if`, `try`, `with`, and `match` count every
   branch, because static scan can't know which branch a deployment takes.
-  Re-exports through other in-repo modules resolve up to 32 levels deep, and
-  import cycles terminate cleanly.
+  Re-exports through other in-repo modules resolve up to 32 import hops from
+  the importing file to the definition, and import cycles terminate cleanly.
+  Every spelling counts those hops the same way, whether the name arrives
+  by a named, star, or local import, through a module attribute, or as a
+  class base, because a bound that moved with the spelling would let import
+  coverage claim a chain its own call refuses.
 - Plain calls, module attribute chains such as `mod.Tool.sm()`, two-part
   `self.` and `cls.` method calls, `super().method()`, constructor calls
   through `__init__` and `__new__`, and `Class().method()` all produce edges.
@@ -267,10 +275,12 @@ Refused with a diagnostic:
   be confirmed external gets an `unresolved-import` diagnostic. That covers
   missing relative modules, a relative level that escapes past the repo or
   package root, missing names in an existing module, a re-export chain that's
-  broken or past 32 levels, generated modules that aren't on disk, and C
+  broken or past 32 hops, generated modules that aren't on disk, and C
   extensions with no Python source. Coverage resolves imported names rather
   than trusting the first module that mentions them, so a long chain can't
-  report 100% while its call refuses.
+  report 100% while its call refuses. The module in `import m` still counts
+  as resolved when only a name reached through it is past the bound, since
+  the module really is there; the call carries the diagnostic instead.
 - Calls the resolver can't confirm get an `unresolved-call` diagnostic at the
   call site. The usual cases are methods on parameters and other unknown
   receivers, missing attributes on known classes, calls of call results or
@@ -363,6 +373,15 @@ Supported constructs:
   types prove nothing, typed parameter counts stay at zero, and an untyped
   parameter is never trusted by method name alone, because `obj.get()` in a
   real repo is as likely to be in-repo code as a map.
+- Template literals nest. The lexer tracks interpolations as a stack, so a
+  template that starts directly inside one (`` `outer ${`inner`}` ``), runs
+  several levels deep, or sits inside JSX keeps its own calls as edges of
+  the enclosing function and leaves the functions after it intact. Two
+  interpolations in a row aren't a call of the first one's result either,
+  although a real one inside an interpolation still refuses. This was a
+  quietly wrong graph before it was a supported construct, since the lexer
+  dropped or merged whatever followed and coverage still claimed 100%, and
+  fixing it recovered 68 nodes in webpack that nothing had reported missing.
 
 Refused with a diagnostic:
 

@@ -357,5 +357,5 @@ Linux x86-64. They aren't synthetic size claims.
   0.672 s. Call wave 0 holds 141 code nodes, with 89 unresolved.
 
 The ledger hasn't been exercised on a webpack-sized repo. Static scan has, and
-it produces a 94.7 MiB graph for webpack, but freezing and diffing 34,472 nodes
+it produces a 93.4 MiB graph for webpack, but freezing and diffing 34,540 nodes
 as plain text would be a different claim. This release doesn't make it.
