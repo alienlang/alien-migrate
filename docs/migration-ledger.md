@@ -79,11 +79,15 @@ your repo today.
   original, and a bound, native, or evaluated JavaScript function have no
   definition site the driver can record. Neither does any JavaScript function
   when Node's inspector wouldn't open. A standalone `verify` still runs all
-  of them; `accept` won't guess which definition they were. Definition sites
-  also stop at line granularity, because that's what a node's span knows.
-  Definitions sharing a line refuse as ambiguous, while a JavaScript
-  function returned from inside a node's span and exported under that node's
-  name can still look like the node itself.
+  of them; `accept` won't guess which definition they were. That inspector
+  route has been tested on Node 22 only, so the Node 18+ prerequisite in the
+  README isn't a claim that JavaScript or Wasm acceptance was tested on Node
+  18, 20, or a later major. Definition sites also stop at line granularity,
+  because that's what a node's span knows. Definitions the scanner lists that
+  share a line refuse as ambiguous, but a same-line definition it doesn't
+  list as a node can't trigger that refusal. A JavaScript function returned
+  from inside a node's span and exported under that node's name can still look
+  like the node itself.
 - **Several repos or several targets in one ledger.** One ledger describes
   one repo and one target (`python`, `node`, or `wasm`). Cross-repo calls
   are outside the static graph to begin with, and re-planning a ledger as a
