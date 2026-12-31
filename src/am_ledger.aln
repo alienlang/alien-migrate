@@ -78,6 +78,17 @@
     (let ((r (read-lines repo file)))
       (if (at r 0) (span-from-lines (at r 1) file line loc) (vec nil "" (at r 2)))))
 
+  ;; Hashes one whole repo file in the canonical text form a verify receipt carries.
+  ;; docs/migration-ledger.md defines the form once: CRLF becomes LF, a lone CR stays,
+  ;; and a nonempty file without a final LF gains one. Reading lines and restoring one
+  ;; LF per line produces exactly that, which is why this agrees with the span hash
+  ;; about line endings and with both verify drivers about the bytes they hashed.
+  (def- canonical-file-sha256 ((repo str) (file str)) -> (vec any) (!fs-ro !try)
+    (let ((r (read-lines repo file)))
+      (if (at r 0)
+        (vec t (sha256-hex (span-loop (at r 1) 0 (len (at r 1)) nil)) "")
+        (vec nil "" (at r 2)))))
+
   ;; True when a path segment list holds a conventional test directory.
   (def- test-dir-p ((segs (list str))) -> bool
     (cond
@@ -281,6 +292,35 @@
   (def- qstr ((s0 str)) -> str
     (cat "\"" (escape-loop s0 0 (len s0) (strbuf-new (fx+ (len s0) 8))) "\""))
 
+  ;; True when every byte of s0[i..n) can stand unquoted in a shell command.
+  (def- shell-safe-loop-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (at s0 i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                 (and (fx>= b 97) (fx<= b 122))
+                 (fx= b 47) (fx= b 46) (fx= b 95) (fx= b 45) (fx= b 58)
+                 (fx= b 61) (fx= b 44) (fx= b 64) (fx= b 43) (fx= b 37))
+             (shell-safe-loop-p s0 (fx+ i 1) n)))))
+
+  ;; Escapes one value for single quotes, closing and reopening around each quote.
+  (def- shell-quote-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (shell-quote-loop s0 (fx+ i 1) n
+        (if (fx= (at s0 i) 39)
+          (strbuf-push-str! sb "'\\''")
+          (strbuf-push-byte! sb (at s0 i))))))
+
+  ;; Quotes a value for a printed shell command only when it needs it.
+  ;; Node ids and paths can hold spaces or quotes, and a packet is meant to be
+  ;; pasted into a shell, so plain values keep their spelling and the rest
+  ;; gain single quotes.
+  (def- shell-quote ((s0 str)) -> str
+    (if (and (fx> (len s0) 0) (shell-safe-loop-p s0 0 (len s0)))
+      s0
+      (cat "'" (shell-quote-loop s0 0 (len s0) (strbuf-new (fx+ (len s0) 8))) "'")))
+
   ;; Emits a clause holding quoted strings, or a bare clause when the vector is empty.
   (def- strs-clause-loop ((v (vec any)) (i i64) (acc (list str))) -> str
     (if (fx>= i (len v))
@@ -306,6 +346,8 @@
            ") (mismatches " (str (j/jget-int a "verify_mismatches" 0))
            ") (backend " (qstr (j/jget-str a "backend" "")) "))\n"
            "        (verify-receipt-sha256 " (qstr (j/jget-str a "verify_receipt_sha256" "")) ")\n"
+           "        (reference " (qstr (j/jget-str a "reference" "")) ")\n"
+           "        (reference-sha256 " (qstr (j/jget-str a "reference_sha256" "")) ")\n"
            "        (bench (label " (qstr (j/jget-str a "bench_label" "")) ")"
            " (speedup-x " (str (j/jget-f64 a "bench_speedup_x" 0.0)) ")"
            " (baseline-median-ms " (str (j/jget-f64 a "bench_baseline_median_ms" 0.0)) ")"
@@ -398,11 +440,33 @@
       ((and (pairp a) (stringp (car a))) (clause-strs-loop (cdr a) (vec-push acc (car a))))
       (t nil)))
 
-  ;; Parses an acceptance record, returning nil when a required receipt field is missing.
-  (def- parse-accepted ((cs any)) -> any
+  ;; True when a clause holds exactly one string, which an empty string alone cannot say.
+  (def- clause-str-p ((cs any) (key str)) -> bool
+    (let ((a (clause-args cs key)))
+      (and (pairp a) (stringp (car a)) (null (cdr a)))))
+
+  ;; True when s0[i..n) holds only lowercase hex bytes.
+  (def- hex-loop-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (at s0 i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+             (hex-loop-p s0 (fx+ i 1) n)))))
+
+  ;; True when a value has the shape `accept` writes for every hash it records.
+  (def- sha256-p ((s0 str)) -> bool
+    (and (fx= (len s0) 64) (hex-loop-p s0 0 64)))
+
+  ;; Parses an acceptance record, returning nil unless every field `accept` writes is there.
+  ;; The check covers the whole record, not just the hashes: a record without its export,
+  ;; spec, reference, or bench clause is not proof of anything, and the backend has to be
+  ;; the one this target's verify actually runs, since "python" exercised no Alien slice.
+  ;; Bench numbers go through the scorecard's own check, so an invented speedup cannot
+  ;; survive a hand edit either. Authenticity is still review's job, as the docs say.
+  (def- parse-accepted ((cs any) (target str)) -> any
     (let* ((vrf (clause-args cs "verify"))
            (bnc-c (clause-args cs "bench"))
-           (a (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+           (a (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
              "export" (clause-str cs "export"))
              "spec" (clause-str cs "spec"))
              "slice" (clause-str cs "slice"))
@@ -412,24 +476,40 @@
              "verify_mismatches" (clause-int vrf "mismatches" -1))
              "backend" (clause-str vrf "backend"))
              "verify_receipt_sha256" (clause-str cs "verify-receipt-sha256"))
+             "reference" (clause-str cs "reference"))
+             "reference_sha256" (clause-str cs "reference-sha256"))
              "bench_label" (clause-str bnc-c "label"))
              "bench_speedup_x" (clause-f64 bnc-c "speedup-x"))
              "bench_baseline_median_ms" (clause-f64 bnc-c "baseline-median-ms"))
              "bench_alien_median_ms" (clause-f64 bnc-c "alien-median-ms"))
              "bench_receipt_sha256" (clause-str cs "bench-receipt-sha256"))))
-      (if (and (fx> (len (j/jget-str a "abi_fingerprint" "")) 0)
-               (fx> (len (j/jget-str a "kernel_sha256" "")) 0)
-               (fx> (len (j/jget-str a "verify_receipt_sha256" "")) 0)
-               (fx> (len (j/jget-str a "bench_receipt_sha256" "")) 0)
+      (if (and (fx> (len (j/jget-str a "export" "")) 0)
+               (fx> (len (j/jget-str a "spec" "")) 0)
+               (fx> (len (j/jget-str a "slice" "")) 0)
+               (fx> (len (j/jget-str a "reference" "")) 0)
+               (s/contains (j/jget-str a "abi_fingerprint" "") "|")
+               (sha256-p (j/jget-str a "kernel_sha256" ""))
+               (sha256-p (j/jget-str a "verify_receipt_sha256" ""))
+               (sha256-p (j/jget-str a "reference_sha256" ""))
+               (sha256-p (j/jget-str a "bench_receipt_sha256" ""))
                (fx> (j/jget-int a "verify_total" 0) 0)
-               (fx= (j/jget-int a "verify_mismatches" -1) 0))
+               (fx= (j/jget-int a "verify_mismatches" -1) 0)
+               (equal (j/jget-str a "backend" "")
+                      (if (equal target "wasm") "alien-wasm" "alien"))
+               (clause-str-p bnc-c "label")
+               (bnc/valid-receipt-p
+                 (put (put (put (put (make-map)
+                   "label" (j/jget-str a "bench_label" ""))
+                   "speedup_x" (j/jget-f64 a "bench_speedup_x" 0.0))
+                   "baseline_median_ms" (j/jget-f64 a "bench_baseline_median_ms" 0.0))
+                   "alien_median_ms" (j/jget-f64 a "bench_alien_median_ms" 0.0))))
         a
         nil)))
 
   ;; Parses one node block, returning #(node-or-nil err).
   ;; A node written before call waves existed reads its conservative wave as the call wave
   ;; and says "unknown" for the reason, so an old ledger still opens and orders cautiously.
-  (def- parse-node ((form any)) -> (vec any)
+  (def- parse-node ((form any) (target str)) -> (vec any)
     (if (not (and (pairp form) (equal (str (car form)) "node")))
       (vec nil "ledger nodes must each be a (node ...) block")
       (let* ((cs (cdr form))
@@ -440,7 +520,7 @@
              (callees (clause-strs-loop (clause-args cs "callees") (vec)))
              (callers (clause-strs-loop (clause-args cs "callers") (vec)))
              (scc (clause-strs-loop (clause-args cs "scc") (vec)))
-             (accepted (if (clause-p cs "accepted") (parse-accepted (clause-args cs "accepted")) nil))
+             (accepted (if (clause-p cs "accepted") (parse-accepted (clause-args cs "accepted") target) nil))
              (wave (clause-int cs "wave" -1))
              (reason (clause-str cs "wave-reason"))
              (node0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
@@ -480,17 +560,17 @@
           (t (vec (if (mapp accepted) (put node0 "accepted" accepted) node0) ""))))))
 
   ;; Parses node blocks, rejecting duplicates and unknown edge targets.
-  (def- parse-nodes-loop ((forms any) (seen (map str bool)) (acc (vec any))) -> (vec any)
+  (def- parse-nodes-loop ((forms any) (target str) (seen (map str bool)) (acc (vec any))) -> (vec any)
     (cond
       ((null forms) (vec t acc ""))
       ((not (pairp forms)) (vec nil nil "ledger nodes must be a proper list"))
       (t
-       (let ((pr (parse-node (car forms))))
+       (let ((pr (parse-node (car forms) target)))
          (cond
            ((not (mapp (at pr 0))) (vec nil nil (at pr 1)))
            ((has seen (j/jget-str (at pr 0) "id" ""))
             (vec nil nil (cat "ledger holds node " (j/jget-str (at pr 0) "id" "") " twice")))
-           (t (parse-nodes-loop (cdr forms) (put seen (j/jget-str (at pr 0) "id" "") t)
+           (t (parse-nodes-loop (cdr forms) target (put seen (j/jget-str (at pr 0) "id" "") t)
                 (vec-push acc (at pr 0)))))))))
 
   ;; Returns the first unknown edge target across nodes, or "" when the graph is closed.
@@ -502,6 +582,17 @@
              (u2 (if (fx> (len u) 0) u (edges-known-loop (j/jget-vec n "callers" (vec)) 0 known))))
         (if (fx> (len u2) 0) (cat (j/jget-str n "id" "") " -> " u2) (unknown-edge nodes (fx+ i 1) known)))))
 
+  ;; True when any line starts with a git conflict marker.
+  ;; Balanced parentheses can make a conflicted ledger parse, with the first clause
+  ;; winning, so the markers themselves refuse the file. Nothing `plan` writes can
+  ;; start a line this way, because strings stay quoted and indented on their line.
+  (def- conflict-lines-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((or (s/starts-with (car lines) "<<<<<<<") (s/starts-with (car lines) ">>>>>>>")
+           (s/starts-with (car lines) "=======") (s/starts-with (car lines) "|||||||")) t)
+      (t (conflict-lines-p (cdr lines)))))
+
   ;; Reads and validates a ledger file, returning #(ok ledger-map err).
   (def- read-ledger ((path str)) -> (vec any) (!fs-ro !try)
     (if (not (sh/file-p path))
@@ -509,6 +600,10 @@
       (let* ((raw (sh/read-file-or path ""))
              (pr (xa-try (lambda () (parse-lisp raw)))))
         (cond
+          ((conflict-lines-p (s/split-lines raw))
+           (vec nil nil (cat "ledger contains git conflict markers: " path
+                             ". Resolve the conflict by hand, then run status; "
+                             "there is no merge driver, and a conflicted ledger is never guessed at")))
           ((not (eq (at pr 0) 'ok)) (vec nil nil (cat "ledger is not readable S-expression text: " path)))
           ((or (not (pairp (at pr 1))) (not (null (cdr (at pr 1)))))
            (vec nil nil "ledger must contain exactly one (migration-ledger ...) form"))
@@ -519,7 +614,7 @@
                (let* ((cs (cdr form))
                       (fmt (clause-int cs "format" -1))
                       (target (clause-sym cs "target"))
-                      (nr (parse-nodes-loop (clause-args cs "nodes") (make-map) (vec))))
+                      (nr (parse-nodes-loop (clause-args cs "nodes") target (make-map) (vec))))
                  (cond
                    ((not (fx= fmt (ledger-format)))
                     (vec nil nil (cat "ledger format " (str fmt) " is not supported by this build (it reads format "
@@ -671,8 +766,15 @@
              ((not (at scan-r 0)) (vec nil (at scan-r 1) (make-map)))
              (t
               (let ((nr (nodes-from-scan (at scan-r 2) repo include-tests)))
-                (if (not (at nr 0))
-                  (vec nil (at nr 2) (make-map))
+                (cond
+                  ((not (at nr 0)) (vec nil (at nr 2) (make-map)))
+                  ((fx= (len (at nr 1)) 0)
+                   (vec nil (cat "the static scan found no functions for target " target " in " repo
+                                 ", so there is nothing to freeze and no ledger was written. "
+                                 "Check --target first, since a Python plan of a TypeScript repo "
+                                 "looks exactly like this, then check the excludes in alien-migrate.sexp")
+                     (make-map)))
+                  (t
                   (let* ((fresh (order-nodes (at nr 1)))
                          (prior-nodes (if exists (j/jget-vec (at prior-r 1) "nodes" (vec)) (vec)))
                          (prior (index-nodes prior-nodes 0 (make-map)))
@@ -702,7 +804,7 @@
                                     (id-bullets "- Nodes added since the last plan" added)
                                     (id-bullets "- Nodes removed since the last plan" removed))
                                "")
-                             "- Next: alien-migrate next --repo " repo " --ledger " path "\n")
+                             "- Next: alien-migrate next --repo " (shell-quote repo) " --ledger " (shell-quote path) "\n")
                         (put (put (put (put (put (put (put (put (put (put (make-map)
                           "ledger" path)
                           "target" target)
@@ -713,7 +815,7 @@
                           "call_waves" (fx+ hi 1))
                           "preserved" (strs-vec preserved (vec)))
                           "reset" (strs-vec reset (vec)))
-                          "added" (strs-vec added (vec)))))))))))))))
+                          "added" (strs-vec added (vec))))))))))))))))
 
   ;; True when a node is still in the migration queue.
   (def- pending-code-p ((n (map str any))) -> bool
@@ -784,9 +886,25 @@
     (cat slice (if (equal target "python") ".render.py" ".render.js")))
 
   ;; Explains a wave_reason in the terms a person needs before trusting the queue position.
+  ;; A cycle needs its own wording, because the scanner orders it as one unit and can
+  ;; still call a member a leaf while the packet lists its real callees right below.
   (def- wave-reason-line ((n (map str any))) -> str
-    (let ((r (j/jget-str n "wave_reason" "unknown")))
+    (let ((r (j/jget-str n "wave_reason" "unknown"))
+          (scc (j/jget-vec n "scc" (vec)))
+          (callees (j/jget-vec n "callees" (vec))))
       (cond
+        ((fx> (len scc) 1)
+         (cat "- Why here: this node sits in a recursion cycle, and the scanner orders the whole cycle "
+              "as one unit at one call wave, so its place comes from the cycle rather than from the "
+              "callees listed below. Those callees are real, and the cycle should move together."
+              (if (or (equal r "unresolved-calls") (equal r "callees-and-unresolved-calls"))
+                " Unresolved calls also mean the cycle may reach more than the graph shows, so read the bodies before you trust the depth."
+                "")
+              "\n"))
+        ((and (equal r "leaf") (vec-has (j/jget-vec n "flags" (vec)) "self-recursive" 0))
+         "- Why here: it calls itself and has no other internal callees, and the scanner resolved every call it found.\n")
+        ((and (equal r "leaf") (fx> (len callees) 0))
+         "- Why here: the scanner put it at this call wave, and the callees listed below are the ones that matter, whatever the wave reason calls it.\n")
         ((equal r "leaf")
          "- Why here: a confirmed leaf, with no internal callees and no unresolved calls.\n")
         ((equal r "callees")
@@ -842,15 +960,17 @@
            "  1. Save the contract as " dir "/migrate.sexp and write " dir "/" slice ".als.\n"
            "  2. alien-migrate build --spec " dir "/migrate.sexp --out " dir "/build\n"
            "  3. alien-migrate verify --spec " dir "/migrate.sexp --out " dir "/build --ref <reference-module> --json " dir "/verify.json\n"
+           "     The reference has to be " file " itself, since accept checks the hash of the file verify loaded.\n"
            "  4. alien-migrate bench --target " target " --spec " dir "/migrate.sexp --out " dir "/build --fn " export
            " --setup <setup> --baseline-stmt <expr> --alien-stmt <expr> --label " export " --json " dir "/bench.json\n"
-           "  5. alien-migrate accept --repo " repo " --ledger " path " --id " id
+           "  5. alien-migrate accept --repo " (shell-quote repo) " --ledger " (shell-quote path)
+           " --id " (shell-quote id)
            " --spec " dir "/migrate.sexp --out " dir "/build --verify " dir "/verify.json --bench " dir "/bench.json\n"
            "\nRendered review view:\n"
            "- The build publishes " dir "/build/" (render-view-name target slice)
            ", which is the read-only host-language view of the kernel.\n"
            "- To regenerate it beside the original: alien-migrate render --file " dir "/" slice ".als --target "
-           target " --orig " repo "/" file "\n")))
+           target " --orig " (shell-quote (cat repo "/" file)) "\n")))
 
   ;; Runs `next`, refusing a drifted span rather than handing out a packet for the wrong code.
   (def next-work ((py-bin str) (node-bin str) (repo str) (path str) (node-id str)) -> (vec any)
@@ -871,8 +991,13 @@
             ((not (mapp n))
              (vec t
                (cat "=== alien-migrate Work Packet ===\n"
-                    "- The migration queue is empty: every code node in " path " is migrated.\n"
-                    "- Run alien-migrate status --repo " repo " --ledger " path " to check for drift.\n")
+                    (if (fx= (count-nodes nodes 0 "code" -1 "" 0) 0)
+                      (cat "- The migration queue is empty because " path
+                           " holds no code nodes, which isn't the same as finishing. "
+                           "Check the target and the excludes, then plan again.\n")
+                      (cat "- The migration queue is empty: every code node in " path " is migrated.\n"))
+                    "- Run alien-migrate status --repo " (shell-quote repo)
+                    " --ledger " (shell-quote path) " to check for drift.\n")
                (put (put (make-map) "done" (j/json-bool t)) "node" (j/json-null))))
             ((equal (j/jget-str n "role" "") "test")
              (vec nil (cat "node " (j/jget-str n "id" "")
@@ -1064,7 +1189,11 @@
       (t "")))
 
   ;; Validates the verify half of the proof: alien backend, real cases, zero mismatches, this export.
-  (def- verify-problem ((r (map str any)) (binding (map str any)) (export str)) -> str
+  ;; The reference hash is what ties the receipt to this node. Without it the same receipt
+  ;; would record a source change that was never re-verified, or a same-named function in
+  ;; another file, because the export name and the plan check cannot tell those apart.
+  (def- verify-problem ((r (map str any)) (binding (map str any)) (export str)
+                        (file str) (file-sha str)) -> str
     (let ((m (receipt-mismatch "verify" "alien-migrate-verify" r binding))
           (want-backend (if (equal (j/jget-str binding "target" "") "wasm") "alien-wasm" "alien")))
       (cond
@@ -1076,6 +1205,19 @@
          (cat "verify receipt reports " (str (j/jget-int r "mismatches" -1)) " mismatch(es)"))
         ((not (vec-has (j/jget-vec r "exports" (vec)) export 0))
          (cat "verify receipt does not cover export " export))
+        ((fx= (len (j/jget-str r "ref_sha256" "")) 0)
+         (cat "stale verify receipt: it carries no hash of the reference source it proved, "
+              "so it predates reference binding and can't be tied to " file
+              ". Rerun verify against " file " itself, then accept with the fresh receipt"))
+        ((not (sha256-p (j/jget-str r "ref_sha256" "")))
+         "verify receipt reference source hash is not a SHA-256, so the receipt can't be trusted; rerun verify")
+        ((fx= (len (j/jget-str r "ref" "")) 0)
+         "stale verify receipt: it doesn't name the reference module it proved, so rerun verify")
+        ((not (equal (j/jget-str r "ref_sha256" "") file-sha))
+         (cat "verify receipt proved a different reference source than " file " as it stands now, "
+              "so it either predates an edit to that file or belongs to a same-named function "
+              "somewhere else. The reference for an acceptance is the node's own file, "
+              "so rerun verify against " file " itself before recording it"))
         (t ""))))
 
   ;; Validates the bench half: this export, plus the same finite and consistent math scorecard demands.
@@ -1092,11 +1234,26 @@
          "bench receipt does not record the expressions it measured")
         (t ""))))
 
+  ;; Resolves a path against the working directory and through symlinks, when it can.
+  ;; A lexical absolute path is the fallback, since a spelling that's merely unusual
+  ;; shouldn't turn into a refusal.
+  (def- canonical-path ((p str)) -> str (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda () (sh/realpath p)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx> (len (at r 1)) 0))
+        (at r 1)
+        (let ((a (sh/abs-path p)))
+          (if (and (stringp a) (fx> (len a) 0)) a p)))))
+
   ;; Makes a spec path repo-relative when it lives under the repo, so the ledger stays portable.
-  (def- portable-spec-path ((repo str) (spec-path str)) -> str
-    (let ((pfx (cat repo "/")))
-      (if (s/starts-with spec-path pfx)
-        (sub spec-path (len pfx) (len spec-path))
+  ;; Both paths get resolved first, because "--repo . with an absolute --spec", a trailing
+  ;; slash, a "./" prefix, and a symlinked checkout all name the same file, and only the
+  ;; resolved spellings can be compared. A spec outside the repo keeps the path it was given.
+  (def- portable-spec-path ((repo str) (spec-path str)) -> str (!fs-ro !exec !try)
+    (let* ((repo-abs (canonical-path repo))
+           (spec-abs (canonical-path spec-path))
+           (pfx (if (s/ends-with repo-abs "/") repo-abs (cat repo-abs "/"))))
+      (if (s/starts-with spec-abs pfx)
+        (sub spec-abs (len pfx) (len spec-abs))
         spec-path)))
 
   ;; Replaces one node in a vector by id.
@@ -1124,7 +1281,10 @@
             ((equal (j/jget-str n "role" "") "test")
              (vec nil (cat "node " node-id " is a test node, and tests stay on the host") (make-map)))
             ((equal (j/jget-str n "state" "") "migrated")
-             (vec nil (cat "node " node-id " is already migrated; re-plan with --force if its source changed")
+             (vec nil (cat "node " node-id " is already migrated, and there's no way to re-record a "
+                           "new kernel for a migrated node yet. Re-plan with --force if its source "
+                           "changed; if only the kernel changed, remove the node's acceptance record "
+                           "and set it back to pending in review, then accept the fresh receipts")
                (make-map)))
             (t
              (let* ((span (read-span repo (j/jget-str n "file" "")
@@ -1133,6 +1293,7 @@
                     (export (if (fx> (len export-raw) 0)
                               export-raw
                               (ctr/last-name-component (j/jget-str n "name" ""))))
+                    (file-sha (canonical-file-sha256 repo (j/jget-str n "file" "")))
                     (vr (load-receipt verify-path "verify"))
                     (bn (load-receipt bench-path "bench")))
                (cond
@@ -1148,17 +1309,18 @@
                  ((not (vec-has (j/jget-vec (at br 1) "exports" (vec)) export 0))
                   (vec nil (cat "manifest does not export " export
                                 " (pass --export when the slice renames the function)") (make-map)))
+                 ((not (at file-sha 0)) (vec nil (at file-sha 2) (make-map)))
                  ((not (at vr 0)) (vec nil (at vr 3) (make-map)))
                  ((not (at bn 0)) (vec nil (at bn 3) (make-map)))
                  (t
-                  (let* ((vp (verify-problem (at vr 1) (at br 1) export))
+                  (let* ((vp (verify-problem (at vr 1) (at br 1) export (j/jget-str n "file" "") (at file-sha 1)))
                          (bp (bench-problem (at bn 1) (at br 1) export)))
                     (cond
                       ((fx> (len vp) 0) (vec nil (cat "accept refused: " vp) (make-map)))
                       ((fx> (len bp) 0) (vec nil (cat "accept refused: " bp) (make-map)))
                       (t
                        (let* ((binding (at br 1))
-                              (accepted (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                              (accepted (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
                                 "export" export)
                                 "spec" (portable-spec-path repo spec-path))
                                 "slice" (j/jget-str binding "slice" ""))
@@ -1168,6 +1330,8 @@
                                 "verify_mismatches" 0)
                                 "backend" (j/jget-str (at vr 1) "backend" ""))
                                 "verify_receipt_sha256" (at vr 2))
+                                "reference" (j/jget-str (at vr 1) "ref" ""))
+                                "reference_sha256" (at file-sha 1))
                                 "bench_label" (j/jget-str (at bn 1) "label" ""))
                                 "bench_speedup_x" (j/jget-f64 (at bn 1) "speedup_x" 0.0))
                                 "bench_baseline_median_ms" (j/jget-f64 (at bn 1) "baseline_median_ms" 0.0))
@@ -1188,7 +1352,8 @@
                                   " ms medians), " (str (j/jget-int accepted "verify_total" 0))
                                   " verify cases with 0 mismatches\n"
                                   "- Proof is bound to slice " (j/jget-str accepted "slice" "")
-                                  ", export " export ", and the current kernel bytes\n"
+                                  ", export " export ", the current kernel bytes, and "
+                                  (j/jget-str n "file" "") " as the reference it proved\n"
                                   "- Progress: " (str migrated) "/" (str code) " code node(s) ("
                                   (pct-text migrated code) ")\n")
                              (put (put (put (make-map) "node" done) "migrated" migrated) "code_nodes" code))))))))))))))))

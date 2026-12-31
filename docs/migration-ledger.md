@@ -25,7 +25,27 @@ your repo today.
   its state and needs fresh proof. Moving within a file is fine, because
   the source hash doesn't change. There's no rename detection, no merge
   driver for two branches that both edited the ledger, and no notion of
-  one node becoming two.
+  one node becoming two. A ledger with git conflict markers in it doesn't
+  open at all, even when the parentheses happen to balance, because picking
+  the first clause would guess at somebody else's merge.
+- **Re-recording a kernel, or a reference that isn't the node's own file.**
+  There's no way to record a new kernel for a migrated node today:
+  `accept` refuses it, and `plan --force` keeps the old kernel hash because
+  the source didn't change. The honest workaround is to remove the node's
+  acceptance record and set it back to `pending` in review, where a person
+  can see what happened, and then run `accept` with fresh receipts. A
+  reference that isn't the node's own file can't back an acceptance either,
+  which rules out compiled output and JSX or TypeScript that needs a build
+  step. The ledger can still plan and track those nodes, and a standalone
+  `verify` still works; it just can't tie compiled bytes back to the source
+  they came from. Erasable TypeScript doesn't have this problem, since
+  Node's type stripping loads the `.ts` file itself.
+- **State outside the recorded span.** A module constant a function reads
+  isn't part of its span, so changing that constant isn't drift and
+  `status` stays quiet. The same goes for anything else the scanner didn't
+  put inside the span. The verify receipt does cover the whole file, so an
+  acceptance gathered before such an edit won't be recorded after it, but
+  a node that's already migrated won't warn you.
 - **Several repos or several targets in one ledger.** One ledger describes
   one repo and one target (`python`, `node`, or `wasm`). Cross-repo calls
   are outside the static graph to begin with, and re-planning a ledger as a
@@ -87,6 +107,11 @@ unconfirmed ones. A node with `wave_reason unresolved-calls` therefore sits at
 call wave 0 as an unknown to verify, and its packet says so rather than calling
 it a leaf.
 
+A scan that finds no functions at all doesn't freeze anything. `plan`
+refuses it and writes no ledger, because the usual cause is a Python plan
+of a TypeScript repo, and an empty ledger would read as finished while also
+blocking the right target.
+
 Scoping belongs in `alien-migrate.sexp` at the repo root, where `plan` keeps
 aliases and excludes next to the code. `status` reads the same file, so it
 rescans the graph you planned. The `--config` and `--exclude` flags stay on
@@ -129,7 +154,10 @@ order, which is everything you need to start without re-reading the repo.
 Contract drafting reads annotations statically. Python goes through
 `ast.parse` (no target code runs, and string annotations and
 `Annotated[T, ...]` unwrap), while JS and TS go through a header scan that
-blanks comments and literals before it looks for the parameter list.
+blanks comments and literals before it looks for the parameter list. The
+scan also steps over a generic list first, so a constraint like
+`<T extends (x: string) => string>` can't pass its own parentheses off as
+the parameters, while the type parameter itself stays a TODO.
 
 Only unambiguous annotations become boundary types. Python `int`, `float`,
 `bool`, `bytes`, `str`, and `list[str]` map cleanly, as do TS `string`,
@@ -148,14 +176,26 @@ drafter would rather stop you than guess:
 - TS `number`, which doesn't say integer or float, let alone the width.
 - `bytearray` and `memoryview`, which don't say whether the buffer is read
   or mutated, or which format a view holds.
+- A list or buffer meeting a `void` return, such as `list[str]` in Python
+  or `Uint8Array` in TypeScript. The annotation names the shape, but it
+  doesn't say whether the body edits the argument in place, and a void
+  return makes that mutation the likely effect. The drafted types don't
+  write changes back, so the draft is incomplete until you've checked the
+  body and chosen the `mut-` form where the ABI has one, or a new return
+  value a host adapter can assign. Python `bytes` and a TypeScript
+  readonly list don't need the note, because they can't be mutated.
 - Defaults, variadics, keyword-only and destructured parameters, async
   functions, decorators, and methods, where annotations simply don't state
   what the boundary would need. A method draft drops `self` and says that
   the instance state has to be extracted in a host adapter.
 
-An incomplete draft says so at the top and won't parse as a manifest, which
-is deliberate. A complete draft is validated through the real manifest
-parser before `next` calls it complete, and exceptions are never inferred:
+An incomplete draft says so at the top. One with a `TODO-type` in it won't
+parse as a manifest, which is deliberate, while one that's only missing a
+decision, such as a default or a possible in-place mutation, may parse
+perfectly well. The notes are the contract there, so read them before
+building rather than trusting the parser to stop you. A complete
+draft is validated through the real manifest parser before `next` calls it
+complete, and exceptions are never inferred:
 if the body raises, you add `(return err-i64)` yourself. JSDoc types and
 type aliases aren't resolved, so a TS alias reads as ambiguous.
 
@@ -166,8 +206,13 @@ with each other, with the manifest, and with the build that's on disk now,
 or nothing is recorded.
 
 - `verify --json <out>` writes a receipt bound to the manifest's ABI
-  fingerprint, the kernel hash, the exports exercised, and the reference
-  module.
+  fingerprint, the kernel hash, the exports exercised, the reference
+  module, and a hash of the exact reference file the driver loaded. The
+  fuzzing compares the return value or the exception, and it also compares
+  every list and buffer argument after the call, whether the manifest
+  declared it `mut-` or not and whether both sides raised or not. A kernel
+  that does nothing therefore can't pass against a function that edits its
+  argument in place.
 - `bench --spec <migrate.sexp> --out <build-dir> --fn <export> --json <out>`
   binds the timing to the same fingerprint and kernel, names the export
   measured, and records the setup and both statements. A free-form bench
@@ -178,8 +223,28 @@ or nothing is recorded.
   It then requires an Alien backend, real cases, zero mismatches, this
   export in both receipts, and bench numbers that are finite and
   consistent with each other under the same check `scorecard` uses.
-- The node's own source has to match the plan too. Proof gathered against
-  code that has since changed proves nothing about the recorded slice.
+- The node's own source has to match the plan too, and the receipt's
+  reference hash has to match the node's file as it stands now. Proof
+  gathered against code that has since changed proves nothing about the
+  recorded slice, and neither does proof for a same-named function in
+  another file.
+
+That last check is deliberately strict, so it's worth saying plainly. The
+reference module for an acceptance is the node's own file, and editing
+anything in that file, a helper at the bottom as much as the node itself,
+means rerunning `verify` before `accept` will record the work. Rerun the
+bench at the same time if the edit could have moved the baseline, since
+the enforced check covers the verify receipt only. Line endings don't
+count as an edit. The canonical form both drivers and the ledger hash, and
+the one place this document defines it, is this: CRLF becomes LF, a lone
+CR stays as it is, and a nonempty file without a final LF gains one. A
+checkout that rewrites endings therefore won't void honest proof, which
+matches how span hashes already treat the same rewrite.
+
+A verify receipt with no reference hash gets named as stale in the same
+way, because it predates reference binding and can't be tied to any source
+at all. `accept` says so and tells you to rerun `verify` against the node's
+own file, rather than calling it a mismatch.
 
 A v3 receipt gets named as stale, whichever half
 carries it. The fingerprint moved from v3 to v4 when string lists, pairs, and
@@ -189,11 +254,17 @@ then tells you to rebuild and rerun verify and bench. It doesn't report a v3
 receipt as a mysterious contract mismatch.
 
 What lands in the ledger is the export, a portable spec path, the
-fingerprint and kernel hash, the verify totals, the bench medians, and a
-hash of each receipt file, so the record still points at the exact proof
-even after someone reruns a command. A node that claims `migrated` without
-a complete acceptance record can't be read back at all, which keeps a hand
-edit from quietly inflating progress.
+fingerprint and kernel hash, the verify totals, the reference module and
+its hash, the bench medians, and a hash of each receipt file, so the
+record still points at the exact proof even after someone reruns a
+command. The spec path is relative to the repo whenever the spec lives
+inside it, however you spelled either path, and a spec outside the repo
+keeps the path it was given. A node that claims `migrated` without a
+complete acceptance record can't be read back at all, which keeps a hand
+edit from quietly inflating progress. Complete means every field `accept`
+writes: dropping the bench clause, the export, or the reference fails, and
+so does a backend that isn't the one this target's verify runs, a hash that
+isn't a SHA-256, or bench numbers that don't agree with each other.
 
 Pass `--export` when the slice renames the function, and note that one
 `accept` records one node. A slice that covers a whole recursion cycle
@@ -218,7 +289,9 @@ CI can hold the line without parsing text.
 
 A line-ending rewrite isn't drift, because spans normalize to LF before
 hashing. Cosmetic edits inside a span are, since the ledger can't tell a
-comment from a behavior change, and re-planning is cheap.
+comment from a behavior change, and re-planning is cheap. Edits outside
+every span aren't drift at all, so a changed module constant won't show up
+here even when a migrated function reads it.
 
 ## A Session, Start to Finish
 

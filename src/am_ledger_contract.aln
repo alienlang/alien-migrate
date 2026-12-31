@@ -122,11 +122,28 @@
       "  return -1;\n"
       "}\n"
       "const isAsync = /(^|[^A-Za-z0-9_$])async([^A-Za-z0-9_$]|$)/.test(s.split('\\n')[0] || '');\n"
+      "// A generic list before the parameters can hold parentheses and arrows of its\n"
+      "// own, so step over it first. An arrow inside a constraint closes nothing.\n"
+      "function matchAngle(i) {\n"
+      "  let d = 0;\n"
+      "  for (let k = i; k < s.length; k++) {\n"
+      "    if (s[k] === '=' && s[k + 1] === '>') { k++; continue; }\n"
+      "    if (s[k] === '<') d++;\n"
+      "    else if (s[k] === '>') { d--; if (d === 0) return k; }\n"
+      "  }\n"
+      "  return -1;\n"
+      "}\n"
+      "let head = 0;\n"
+      "const lt = s.indexOf('<'), lp0 = s.indexOf('('), ar0 = s.indexOf('=>');\n"
+      "if (lt >= 0 && (lp0 < 0 || lt < lp0) && (ar0 < 0 || lt < ar0)) {\n"
+      "  const gt = matchAngle(lt);\n"
+      "  if (gt >= 0) head = gt + 1;\n"
+      "}\n"
       "// A bare single-parameter arrow has no parentheses to find.\n"
-      "const lp = s.indexOf('(');\n"
-      "const arrow = s.indexOf('=>');\n"
+      "const lp = s.indexOf('(', head);\n"
+      "const arrow = s.indexOf('=>', head);\n"
       "if (lp < 0 || (arrow >= 0 && arrow < lp)) {\n"
-      "  const m = s.match(/(?:^|[^A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\\s*=>/);\n"
+      "  const m = s.slice(head).match(/(?:^|[^A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\\s*=>/);\n"
       "  if (m && arrow >= 0) {\n"
       "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, decorators: [],\n"
       "          params: [{ name: m[1], annotation: '', kind: 'positional', has_default: false }], returns: '' });\n"
@@ -320,12 +337,35 @@
       ((equal kind "destructured") (cat "parameter " nm " is destructured, so its boundary fields are not stated"))
       (t (cat "parameter " nm " has kind " kind ", which migrate.sexp cannot express"))))
 
-  ;; Drafts parameters from index i, returning #(params-text notes-rev complete).
+  ;; True when a drafted parameter is a list or buffer the boundary does not write back.
+  ;; Python bytes stay out, because they cannot be mutated at all, and so does a TS
+  ;; readonly list. Everything else here has the problem bytearray already had: the
+  ;; annotation names the shape without saying whether the body edits it in place.
+  (def- mutable-param-p ((target str) (ty str) (ann str)) -> bool
+    (if (equal target "python")
+      (equal ty "str-list")
+      (and (or (equal ty "str-list") (equal ty "bytes") (equal ty "f32-slice")
+               (equal ty "f64-slice") (equal ty "i64-slice"))
+           (not (s/starts-with (norm-annotation ann) "readonly")))))
+
+  ;; Notes each list or buffer a void function may be mutating, in parameter order.
+  (def- mutation-notes ((ms (list str)) (notes (list str))) -> (list str)
+    (if (null ms)
+      notes
+      (mutation-notes (cdr ms)
+        (cons (cat "parameter " (car ms) ", and a void return makes in-place mutation "
+                   "the likely effect. Annotations do not say whether the body mutates it, "
+                   "so check the body first: use the mut- form where the ABI has one, or "
+                   "return a new value for a host adapter to assign back.")
+              notes))))
+
+  ;; Drafts parameters from index i, returning #(params-text notes-rev complete mutables-rev).
   ;; The drafter keeps a TODO-type placeholder for anything ambiguous rather than dropping the parameter.
   (def- draft-params ((target str) (ps (vec any)) (i i64) (seen (map str bool))
-                      (acc (list str)) (notes (list str)) (complete bool)) -> (vec any)
+                      (acc (list str)) (notes (list str)) (complete bool)
+                      (mutables (list str))) -> (vec any)
     (if (fx>= i (len ps))
-      (vec (s/join-nonempty (reverse acc) " ") notes complete)
+      (vec (s/join-nonempty (reverse acc) " ") notes complete mutables)
       (let* ((p (at ps i))
              (raw-nm (j/jget-str p "name" ""))
              (nm (ini/norm-ident raw-nm "arg"))
@@ -346,7 +386,11 @@
              (ok (and complete (fx> (len ty) 0) (fx= (len kp) 0)
                       (not (j/jget-bool p "has_default" nil)) (equal nm raw-nm) (not (has seen nm)))))
         (draft-params target ps (fx+ i 1) (put seen nm t)
-          (cons (cat "(" nm " " (if (fx> (len ty) 0) ty "TODO-type") ")") acc) n5 ok))))
+          (cons (cat "(" nm " " (if (fx> (len ty) 0) ty "TODO-type") ")") acc) n5 ok
+          (if (mutable-param-p target ty ann)
+            (cons (cat raw-nm " is a list or buffer the drafted " ty
+                       " boundary does not write back") mutables)
+            mutables)))))
 
   ;; Drops the first parameter of a vector (self or cls), keeping order.
   (def- vec-drop-first ((v (vec any)) (i i64) (acc (vec any))) -> (vec any)
@@ -417,12 +461,14 @@
                    (first-nm (if (fx> (len ps0) 0) (j/jget-str (at ps0 0) "name" "") ""))
                    (drop-self (and (equal target "python") is-method (not is-static) (fx> (len ps0) 0)))
                    (ps (if drop-self (vec-drop-first ps0 1 (vec)) ps0))
-                   (pr (draft-params target ps 0 (make-map) nil nil t))
+                   (pr (draft-params target ps 0 (make-map) nil nil t nil))
                    (rr (map-type target (j/jget-str sig "returns" "") t))
                    (ret-ty (at rr 0))
                    (dn (decorator-notes ds 0 (at pr 1) nil))
                    (n1 (at dn 0))
-                   (n2 (if (fx> (len (at rr 1)) 0) (cons (cat "return value: " (at rr 1) ".") n1) n1))
+                   (void-mutation (and (equal ret-ty "void") (not (null (at pr 3)))))
+                   (n1b (if void-mutation (mutation-notes (at pr 3) n1) n1))
+                   (n2 (if (fx> (len (at rr 1)) 0) (cons (cat "return value: " (at rr 1) ".") n1b) n1b))
                    (is-gen (vec-has-str (j/jget-vec node "flags" (vec)) "yield" 0))
                    (n2b (if is-gen
                           (cons "the function yields, so its real return is an iterator and the boundary cannot carry it; materialize in a host adapter." n2)
@@ -439,7 +485,7 @@
                    (n5 (if (not (equal export raw-export))
                          (cons (cat "the name " raw-export " is not a valid boundary identifier, so the draft exports " export " and callers need rewiring.") n4)
                          n4))
-                   (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not (at dn 1))
+                   (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not void-mutation) (not (at dn 1))
                                    (not (j/jget-bool sig "is_async" nil)) (not is-gen)
                                    (not (and is-method (not is-static)))
                                    (equal export raw-export)))

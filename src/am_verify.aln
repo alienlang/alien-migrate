@@ -1,5 +1,8 @@
 ;;; src/am_verify.aln -- Differential equivalence and semantic-cliff verification engine.
 ;;; Tests target repo suites under fallback vs Alien and fuzzes host/Alien semantic boundaries fail-closed.
+;;; Both drivers hash the exact reference file they loaded, using the canonical text form
+;;; docs/migration-ledger.md defines (CRLF becomes LF, a lone CR stays, and a nonempty file
+;;; without a final LF gains one), so `accept` can tell which source a receipt actually proved.
 (module am_verify
   (export run-diff-fuzz run-suite-parity)
   (import str :as s)
@@ -32,7 +35,7 @@
   ;; Returns part 1 of the inline Python semantic-cliff differential fuzzer script (stdlib only).
   (def- fuzz-script-p1 () -> str
     (cat
-      "import array, importlib, importlib.machinery, importlib.util, json, os, random, struct, sys\n"
+      "import array, hashlib, importlib, importlib.machinery, importlib.util, json, os, random, struct, sys\n"
       "alien_dir, alien_mod_name, ref_dir, ref_mod_name, mode, desc_json, n_rand_s, fb_env, out_json = sys.argv[1:10]\n"
       "n_rand = int(n_rand_s)\n"
       "if fb_env: os.environ.pop(fb_env, None)\n"
@@ -73,6 +76,12 @@
       "rf = os.path.realpath(getattr(mod_ref, '__file__', '') or '')\n"
       "if af and rf and af == rf:\n"
       "    raise SystemExit(f'verify refused self-comparison on identical file: {af}')\n"
+      "def ref_digest(p):\n"
+      "    if not os.path.isfile(p): return ''\n"
+      "    data = open(p, 'rb').read().replace(b'\\r\\n', b'\\n')\n"
+      "    if data and not data.endswith(b'\\n'): data += b'\\n'\n"
+      "    return hashlib.sha256(data).hexdigest()\n"
+      "ref_sha256 = ref_digest(rf)\n"
       "fns = json.loads(desc_json)\n"
       "if not fns:\n"
       "    raise SystemExit('verify requires at least one exported function')\n"
@@ -212,20 +221,21 @@
       "                mismatches.append({'fn': nm, 'kind': 'ret', 'alien': repr(ra)[:80], 'ref': repr(rr)[:80]})\n"
       "            else:\n"
       "                for j, ty in enumerate(ptys):\n"
-      "                    if ty.startswith('mut-'):\n"
+      "                    if ty in ('bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'):\n"
       "                        la, lr = list(a_args[j]), list(r_args[j])\n"
       "                        if len(la) != len(lr) or any(not same_val(x, y) for x, y in zip(la, lr)):\n"
-      "                            mismatches.append({'fn': nm, 'kind': 'mut-arg', 'idx': j})\n"
+      "                            mismatches.append({'fn': nm, 'kind': 'arg', 'idx': j})\n"
       "        if len(mismatches) >= 10: break\n"
       "if total == 0:\n"
       "    raise SystemExit('verify ran 0 test cases')\n"
       "with open(out_json, 'w', encoding='utf-8') as fh:\n"
-      "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend}, fh)\n"))
+      "    json.dump({'total': total, 'domain_rejected': domain_rejected, 'mismatches': len(mismatches), 'samples': mismatches, 'backend': backend, 'ref_sha256': ref_sha256}, fh)\n"))
 
-  ;; Returns inline Node.js semantic-cliff differential fuzzer script comparing Alien .node/.mjs/.wasm vs JS ref.
-  (def- fuzz-node-script () -> str
+  ;; Returns part 1 of the inline Node.js fuzzer script comparing Alien .node/.mjs/.wasm vs JS ref.
+  (def- fuzz-node-script-p1 () -> str
     (cat
       "const fs = require('fs');\n"
+      "const crypto = require('crypto');\n"
       "const path = require('path');\n"
       "const { pathToFileURL } = require('url');\n"
       "const [alienDir, hostMod, refDir, refMod, mode, descJson, nRandS, fbEnv, outJson, tgt, isEsmS] = process.argv.slice(1);\n"
@@ -245,7 +255,7 @@
       "if (!np.startsWith(fs.realpathSync(aDirAbs) + path.sep) || !np.endsWith(expExt)) {\n"
       "  console.error('verify refused binary outside --out: ' + np); process.exit(1);\n"
       "}\n"
-      "const refPath = refDir ? path.resolve(refDir, (refMod.endsWith('.js') || refMod.endsWith('.cjs') || refMod.endsWith('.mjs') || refMod.endsWith('.node')) ? refMod : refMod + '.js') : refMod;\n"
+      "const refPath = refDir ? path.resolve(refDir, ['.js', '.cjs', '.mjs', '.node', '.ts', '.mts', '.cts', '.jsx', '.tsx'].some(ext => refMod.endsWith(ext)) ? refMod : refMod + '.js') : refMod;\n"
       "let refResolved = refPath;\n"
       "try { refResolved = require.resolve(refPath); } catch {}\n"
       "if (fs.existsSync(refResolved)) {\n"
@@ -253,6 +263,12 @@
       "  if (refReal === fs.realpathSync(aJs) || refReal === np) {\n"
       "    console.error('verify refused self-comparison on identical file: ' + refReal); process.exit(1);\n"
       "  }\n"
+      "}\n"
+      "let refSha256 = '';\n"
+      "if (fs.existsSync(refResolved) && fs.statSync(refResolved).isFile()) {\n"
+      "  let data = fs.readFileSync(refResolved).toString('latin1').replace(/\\r\\n/g, '\\n');\n"
+      "  if (data && !data.endsWith('\\n')) data += '\\n';\n"
+      "  refSha256 = crypto.createHash('sha256').update(Buffer.from(data, 'latin1')).digest('hex');\n"
       "}\n"
       "let modRef;\n"
       "try { modRef = require(refPath); } catch (e) {\n"
@@ -291,6 +307,11 @@
       "  if (ty === 'i64-slice' || ty === 'mut-i64-slice') return [new BigInt64Array(0), new BigInt64Array([0n]), new BigInt64Array([-5n, 0n, 7n, 1024n])];\n"
       "  return [0];\n"
       "}\n"
+      ""))
+
+  ;; Returns part 2 of the inline Node.js semantic-cliff differential fuzzer script.
+  (def- fuzz-node-script-p2 () -> str
+    (cat
       "function randVal(ty) {\n"
       "  if (ty === 'i64' || ty === 'int') return randInt(-100000, 100000);\n"
       "  if (ty === 'u64') return BigInt(randInt(0, 100000));\n"
@@ -356,9 +377,9 @@
       "    }\n"
       "    fnCompared++;\n"
       "    let ok = (ea === null && er === null) ? sameVal(oa, or_) : (ea !== null && er !== null && ea === er);\n"
-      "    if (ok && ea === null) {\n"
+      "    if (ok) {\n"
       "      for (let k = 0; k < fd.params.length; k++) {\n"
-      "        if (fd.params[k].startsWith('mut-') && !sameVal(aa[k], ar[k])) { ok = false; break; }\n"
+      "        if (['bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'].includes(fd.params[k]) && !sameVal(aa[k], ar[k])) { ok = false; break; }\n"
       "      }\n"
       "    }\n"
       "    if (!ok) {\n"
@@ -371,7 +392,7 @@
       "    if (mismatches.length < 10) mismatches.push({ fn: fd.name, ea: null, er: '0 cases compared (all domain_rejected)', oa: '', or: '' });\n"
       "  }\n"
       "}\n"
-      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND }), 'utf8');\n"
+      "fs.writeFileSync(outJson, JSON.stringify({ total, domain_rejected: domainRejected, mismatches: mismatchCount, samples: mismatches, backend: modAln.BACKEND, ref_sha256: refSha256 }), 'utf8');\n"
       "})().catch((err) => { console.error(String(err && err.stack || err)); process.exit(1); });\n"))
 
   ;; Runs semantic-cliff differential fuzzing comparing built Alien slice against reference module (python, node, or wasm).
@@ -390,7 +411,7 @@
         (let* ((out-j (sh/path-join tmp "verify.json"))
                (r (if (or (equal tgt "node") (equal tgt "wasm"))
                     (sh/exec-cmd
-                      (list bin "-e" (fuzz-node-script)
+                      (list bin "-e" (cat (fuzz-node-script-p1) (fuzz-node-script-p2))
                             alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j tgt is-esm)
                       "")
                     (sh/exec-cmd
