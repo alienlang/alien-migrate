@@ -974,12 +974,15 @@
            "  3. alien-migrate verify --spec " dir "/migrate.sexp --out " dir "/build --ref <reference-module>"
            ref-map " --json " dir "/verify.json\n"
            "     The reference has to be " file " itself, since accept checks the hash of the file verify loaded, "
-           "the qualified function it tested (" qname "), and every in-repo module that run loaded.\n"
-           (if (equal target "python")
-             ""
-             (cat "     JavaScript and TypeScript only expose exports, so " qname
-                  " has to be exported under that name (export { ... }; or exports in CommonJS) "
-                  "before verify can reach it.\n"))
+           "the definition it tested (" qname ", by where that definition sits), "
+           "and every in-repo module that run loaded.\n"
+           (cond
+             ((equal target "python") "")
+             ((equal qname "default")
+              "     The module's default export is the definition itself here, so --ref-map reaches it as default whether or not the function carries a name of its own.\n")
+             (t (cat "     JavaScript and TypeScript only expose exports, so " qname
+                     " has to be exported under that name (export { ... }; or exports in CommonJS) "
+                     "before verify can reach it.\n")))
            "  4. alien-migrate bench --target " target " --spec " dir "/migrate.sexp --out " dir "/build --fn " export
            " --setup <setup> --baseline-stmt <expr> --alien-stmt <expr> --label " export " --json " dir "/bench.json\n"
            "  5. alien-migrate accept --repo " (shell-quote repo) " --ledger " (shell-quote path)
@@ -1288,14 +1291,141 @@
              (vec)))
           (t (vec "" (at res 1)))))))
 
+  ;; Returns one export's recorded definition site, or nil when the receipt has none.
+  (def- fn-site-map ((r (map str any)) (export str)) -> any
+    (let ((sites (if (and (has r "ref_fn_sites") (mapp (get r "ref_fn_sites")))
+                   (get r "ref_fn_sites")
+                   (make-map))))
+      (if (has sites export) (get sites export) nil)))
+
+  ;; True when a definition site has the shape a driver writes, empty site included.
+  ;; An empty file with line zero is how a driver says it couldn't identify the
+  ;; callable, which is a different answer from a receipt somebody edited badly.
+  (def- fn-site-p ((site any)) -> bool
+    (and (mapp site) (has site "path") (has site "name") (has site "file") (has site "line")
+         (stringp (get site "path")) (stringp (get site "name"))
+         (stringp (get site "file")) (numberp (get site "line"))
+         (fx> (len (get site "path")) 0)
+         (or (and (fx= (len (get site "file")) 0) (fx= (get site "line") 0))
+             (and (fx> (get site "line") 0)
+                  (loaded-path-p (get site "file") (s/split-char (get site "file") 47))))))
+
+  ;; True when a definition site could be one node, by span and by name evidence.
+  ;; Python's code object names the whole qualified definition, so nothing less
+  ;; than that name will do. JavaScript offers only the exported path and a
+  ;; runtime last component, and either one can corroborate the span: an alias
+  ;; keeps the runtime name, while a named function expression or a named
+  ;; CommonJS default keeps the path. Span alone would take more than that,
+  ;; since nested code sits inside an enclosing definition's span too; the
+  ;; ledger doc names the nested case a line still can't separate.
+  (def- fn-site-candidate-p ((target str) (site (map str any)) (line i64) (n (map str any))) -> bool
+    (and (fx>= line (j/jget-int n "line" 0))
+         (fx< line (fx+ (j/jget-int n "line" 0) (j/jget-int n "loc" 0)))
+         (if (equal target "python")
+           (equal (j/jget-str site "name" "") (j/jget-str n "name" ""))
+           (or (equal (j/jget-str site "path" "") (j/jget-str n "name" ""))
+               (and (fx> (len (j/jget-str site "name" "")) 0)
+                    (equal (j/jget-str site "name" "")
+                           (ctr/last-name-component (j/jget-str n "name" ""))))))))
+
+  ;; Collects the ids in one file whose spans and names both fit a definition site.
+  (def- fn-site-candidates ((target str) (site (map str any)) (line i64) (file str)
+                            (nodes (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len nodes))
+      acc
+      (let ((n (at nodes i)))
+        (fn-site-candidates target site line file nodes (fx+ i 1)
+          (if (and (equal (j/jget-str n "file" "") file)
+                   (fn-site-candidate-p target site line n))
+            (vec-push acc (j/jget-str n "id" ""))
+            acc)))))
+
+  ;; Says why a callable with no definition site can't back an acceptance.
+  ;; The languages fail to identify different things, and the useful next step
+  ;; isn't the same, so accept doesn't pretend one sentence covers both.
+  (def- fn-unidentified ((target str) (export str) (tested str) (node-name str)) -> str
+    (if (equal target "python")
+      (cat "verify receipt tested " tested " for export " export
+           ", but the driver couldn't record where that callable was defined, so it "
+           "can't show the callable is " node-name ". A lambda, a functools.partial, a "
+           "nested function with no wrapped original, and code with no source file all "
+           "read that way. Verify the plain definition itself, naming it with --ref-map "
+           export "=" node-name " when the export doesn't")
+      (cat "verify receipt tested " tested " for export " export
+           ", but the driver couldn't record where that function was defined, so it "
+           "can't show the function is " node-name " and accept won't guess from its "
+           "name. A bound, native, or evaluated function has no source location, and "
+           "neither does anything when Node's inspector wouldn't open. Export the plain "
+           "definition, name it with --ref-map " export "=" node-name
+           " when the export doesn't, and rerun verify with a Node whose inspector works")))
+
+  ;; Checks a receipt's definition site against the node, returning "" when it fits only that node.
+  ;; This is the half a name couldn't do: a fallback in another file, a static
+  ;; method exported under a helper's name, and a wrapper all share a last name
+  ;; component with a node that never ran, while their lines don't.
+  (def- fn-identity-problem ((r (map str any)) (target str) (export str) (tested str)
+                             (n (map str any)) (nodes (vec any))) -> str
+    (let* ((site (fn-site-map r export))
+           (file (j/jget-str n "file" ""))
+           (node-name (j/jget-str n "name" "")))
+      (cond
+        ((not (mapp site))
+         (cat "stale verify receipt: it doesn't record where the reference function for "
+              "export " export " was defined, so it predates definition-site binding "
+              "and a same-named fallback or method could stand in for " node-name
+              ". Rerun verify against " file " itself"))
+        ((not (fn-site-p site))
+         (cat "verify receipt carries a definition site for export " export
+              " that this build didn't write, so the receipt can't be trusted; rerun verify"))
+        ((fx= (len (j/jget-str site "file" "")) 0)
+         (fn-unidentified target export tested node-name))
+        (t
+         (let* ((line (j/jget-int site "line" 0))
+                (rr (resolve-loaded-loop (s/split-char (j/jget-str site "file" "") 47)
+                      (dir-stack (s/split-char file 47) nil)))
+                (where (if (at rr 0) (at rr 1) (j/jget-str site "file" "")))
+                (hits (if (and (at rr 0) (equal where file))
+                        (fn-site-candidates target site line file nodes 0 (vec))
+                        (vec)))
+                (span (cat file ":" (str (j/jget-int n "line" 0)) "+"
+                           (str (j/jget-int n "loc" 0)))))
+           (cond
+             ((and (fx= (len hits) 1) (equal (str (at hits 0)) (j/jget-str n "id" ""))) "")
+             ((vec-has hits (j/jget-str n "id" "") 0)
+              (cat "verify receipt tested " tested " for export " export ", defined at "
+                   where ":" (str line) ", and that line sits inside " (str (len hits))
+                   " node(s) whose names also fit (" (s/join-nonempty (vec-strs hits 0 nil) ", ")
+                   "), so a line can't say which definition ran. Put the definitions on "
+                   "separate lines, plan --force to refreeze their spans, then rerun verify"))
+             (t
+              (cat "verify receipt tested " tested " for export " export ", defined at "
+                   where ":" (str line) ", and this node is " node-name " (" span
+                   "), so that proof belongs to a different function"
+                   (if (fx> (len hits) 0)
+                     (cat "; the definition that ran matches "
+                          (s/join-nonempty (vec-strs hits 0 nil) ", "))
+                     "")
+                   ". "
+                   (if (equal (j/jget-str site "path" "") node-name)
+                     (cat "The name " node-name " already reaches that different definition, "
+                          "so rerunning the same --ref-map won't help: a fallback, a "
+                          "rebinding, a wrapper, or a later import has replaced it. Make "
+                          "the module expose the definition itself under that name, then "
+                          "rerun verify")
+                     (cat "Rerun verify with --ref-map " export "=" node-name
+                          ", which is also how a private helper, a static method, and a "
+                          "slice that renames the function get proof of their own"))))))))))
+
   ;; Validates the verify half: backend, real cases, this export, this file, this function.
-  ;; The reference hash ties a receipt to a file, and the qualified function the driver
-  ;; recorded ties it to a node. Either one alone leaves a hole the other closes, since
-  ;; a hash can't tell a module function from a method of the same last name, while a
-  ;; name can't tell current source from the version an edit replaced.
+  ;; The reference hash ties a receipt to a file, and the definition site the driver
+  ;; recorded ties it to a node. Neither one alone is enough, since a hash can't tell
+  ;; a module function from a method of the same last name, while a line number in
+  ;; some earlier version of the file wouldn't mean anything either.
   (def- verify-problem ((r (map str any)) (binding (map str any)) (export str)
-                        (file str) (file-sha str) (node-name str)) -> str
+                        (n (map str any)) (nodes (vec any)) (file-sha str)) -> str
     (let* ((m (receipt-mismatch "verify" "alien-migrate-verify" r binding))
+           (file (j/jget-str n "file" ""))
+           (node-name (j/jget-str n "name" ""))
            (want-backend (if (equal (j/jget-str binding "target" "") "wasm") "alien-wasm" "alien"))
            (fns (if (and (has r "ref_fns") (mapp (get r "ref_fns"))) (get r "ref_fns") (make-map)))
            (tested (j/jget-str fns export "")))
@@ -1326,15 +1456,7 @@
               "tested for export " export ", so it predates function binding and can't tell "
               node-name " from another function in " file ". Rerun verify, naming the "
               "function with --ref-map " export "=" node-name " when the export doesn't"))
-        ((not (equal tested node-name))
-         (cat "verify receipt tested " tested " for export " export ", and this node is "
-              node-name " in " file ", so that proof belongs to a different function. "
-              "Rerun verify with --ref-map " export "=" node-name ", which is also how a "
-              "private helper, a static method, and a slice that renames the function "
-              "get proof of their own. A Python decorator has to preserve the qualified "
-              "name (functools.wraps does), and a JavaScript function has to be exported "
-              "under the name the node uses, or the driver will keep reporting what ran"))
-        (t ""))))
+        (t (fn-identity-problem r (j/jget-str binding "target" "") export tested n nodes)))))
 
   ;; Validates the bench half: this export, plus the same finite and consistent math scorecard demands.
   (def- bench-problem ((r (map str any)) (binding (map str any)) (export str)) -> str
@@ -1429,8 +1551,7 @@
                  ((not (at vr 0)) (vec nil (at vr 3) (make-map)))
                  ((not (at bn 0)) (vec nil (at bn 3) (make-map)))
                  (t
-                  (let* ((vp (verify-problem (at vr 1) (at br 1) export (j/jget-str n "file" "")
-                               (at file-sha 1) (j/jget-str n "name" "")))
+                  (let* ((vp (verify-problem (at vr 1) (at br 1) export n nodes (at file-sha 1)))
                          (lp (if (fx> (len vp) 0)
                                (vec "" (vec))
                                (loaded-modules-problem (at vr 1) repo (j/jget-str n "file" ""))))
@@ -1480,8 +1601,12 @@
                                   "in-repo module that run loaded still matches ("
                                   (str (len (at lp 1))) " module(s): "
                                   (s/join-nonempty (vec-strs (at lp 1) 0 nil) ", ")
-                                  "). Installed packages, data files, and code outside the "
-                                  "repo aren't covered, so the ledger doesn't claim them\n"
+                                  "). Installed packages, the standard library, native "
+                                  "extensions, data files read by hand, subprocesses, "
+                                  "code evaluated from a string, modules only an "
+                                  "untaken branch would have imported, and code "
+                                  "outside the repo aren't covered, so the ledger "
+                                  "doesn't claim them\n"
                                   "- Progress: " (str migrated) "/" (str code) " code node(s) ("
                                   (pct-text migrated code) ")\n")
                              (put (put (put (put (make-map) "node" done) "migrated" migrated)

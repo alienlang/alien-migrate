@@ -142,6 +142,11 @@
       "// has its parentheses right there, so it doesn't count.\n"
       "const declEnd = Math.min(...['(', '=', ':'].map(x => { const i = s.indexOf(x, head); return i < 0 ? s.length : i; }));\n"
       "const isStatic = /(^|[^A-Za-z0-9_$])static\\s+[^\\s(]/.test(s.slice(head, declEnd));\n"
+      "// A getter or a setter reads the same way, and for the same reason: a\n"
+      "// method merely named get has its parentheses right there, while\n"
+      "// `static get total()` is a property that nobody can call.\n"
+      "const isAccessor = /(^|[^A-Za-z0-9_$])(get|set)\\s+[^\\s(]/.test(s.slice(head, declEnd));\n"
+      "const usesThis = /(^|[^A-Za-z0-9_$])this([^A-Za-z0-9_$]|$)/.test(s);\n"
       "const nm = s.slice(head).match(new RegExp('(^|[^A-Za-z0-9_$])' + base + '\\\\s*:'));\n"
       "if (nm) {\n"
       "  const colon = head + nm.index + nm[0].length - 1;\n"
@@ -172,7 +177,7 @@
       "if (lp < 0 || (arrow >= 0 && arrow < lp)) {\n"
       "  const m = s.slice(head).match(/(?:^|[^A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\\s*=>/);\n"
       "  if (m && arrow >= 0) {\n"
-      "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, decorators,\n"
+      "    out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, is_accessor: isAccessor, uses_this: usesThis, decorators,\n"
       "          params: [{ name: m[1], annotation: '', kind: 'positional', has_default: false }], returns: '' });\n"
       "  } else out({ found: false, error: 'no parameter list in recorded span' });\n"
       "  process.exit(0);\n"
@@ -220,7 +225,7 @@
       "  }\n"
       "  returns = s.slice(k + 1, e).trim();\n"
       "}\n"
-      "out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, decorators, params, returns });\n"
+      "out({ found: true, is_method: qname.includes('.'), is_async: isAsync, is_static: isStatic, is_accessor: isAccessor, uses_this: usesThis, decorators, params, returns });\n"
       ""))
 
   ;; Runs the static signature reader for one node, returning #(ok signature-map err).
@@ -496,6 +501,7 @@
                    (is-static (or (vec-has-str ds "staticmethod" 0)
                                   (j/jget-bool sig "is_static" nil)))
                    (is-method (j/jget-bool sig "is_method" nil))
+                   (is-accessor (j/jget-bool sig "is_accessor" nil))
                    (ps0 (j/jget-vec sig "params" (vec)))
                    (first-nm (if (fx> (len ps0) 0) (j/jget-str (at ps0 0) "name" "") ""))
                    (drop-self (and (equal target "python") is-method (not is-static) (fx> (len ps0) 0)))
@@ -528,19 +534,24 @@
                          (cons "the function is async and the boundary is synchronous; keep a thin host adapter around any migrated core." n2b)
                          n2b))
                    (n4 (cond
+                         (is-accessor
+                          (cons "the node is a getter or a setter, which isn't a callable function: reading the property runs it, so verify has nothing to call. Extract the computation into a plain function the accessor calls, and migrate that." n3))
                          (drop-self
                           (cons (cat "the draft drops " first-nm ", because annotations do not say which instance state the method reads; extract those fields in a host adapter.") n3))
                          ((and is-method (not is-static))
                           (cons "annotations do not say which instance state the method reads through this; extract those fields in a host adapter." n3))
                          ((and is-method is-static (not (equal target "python")))
-                          (cons "the function is a static method, so the draft is a plain function and the class attribute needs rewiring." n3))
+                          (cons (if (j/jget-bool sig "uses_this" nil)
+                                  "the function is a static method that reaches through this, and verify calls it with its class as the receiver, so this.w(x) works there. The kernel receives no this, though, so the helpers and state it reaches that way have to move into the slice or stay in a host adapter, and the class attribute needs rewiring."
+                                  "the function is a static method, so the draft is a plain function and the class attribute needs rewiring.")
+                            n3))
                          (t n3)))
                    (n5 (if (not (equal export raw-export))
                          (cons (cat "the name " raw-export " is not a valid boundary identifier, so the draft exports " export " and callers need rewiring.") n4)
                          n4))
                    (complete0 (and (at pr 2) (fx> (len ret-ty) 0) (not void-mutation)
                                    (not void-unobservable) (not (at dn 1))
-                                   (not (j/jget-bool sig "is_async" nil)) (not is-gen)
+                                   (not (j/jget-bool sig "is_async" nil)) (not is-gen) (not is-accessor)
                                    (not (and is-method (not is-static)))
                                    (equal export raw-export)))
                    (ret (if (fx> (len ret-ty) 0) ret-ty "TODO-type"))

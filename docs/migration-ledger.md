@@ -58,6 +58,15 @@ your repo today.
   required does count, since Node loaded it as a module. `accept` names the
   modules it checked and says this much in the same breath, rather than
   letting a clean acceptance imply wider proof than it has.
+- **Editing source while `verify` runs.** Concurrent modification during a
+  proof run isn't supported. The drivers hash loaded files around the cases
+  rather than hashing the exact bytes each loader compiled, so a file edited
+  while a slow import is still running, or a callee that's imported lazily
+  and then edited before the run ends, can put the new hash on code the cases
+  ran in its earlier form. An eagerly imported file edited during the cases
+  usually does refuse, because the earlier hash is the one the receipt keeps,
+  but that isn't a promise to build a workflow on. Don't edit, check out,
+  rebase, or regenerate source during `verify`, and rerun it if anything did.
 - **Functions the driver can't reach or can't identify.** JavaScript and
   TypeScript only expose exports, so a private helper genuinely needs one
   under the name the node uses: add `export { helper };`, or
@@ -66,11 +75,15 @@ your repo today.
   neither needs an alias there. An instance method isn't reachable as
   `K.method` in either language, since the boundary can't carry its receiver,
   and the packet asks you to extract the fields it reads in a host adapter.
-  A Python decorator that doesn't preserve the qualified name
-  (`functools.wraps` does), a `functools.partial`, a bound JavaScript
-  function, and a named function expression stored under a different name
-  all record an identity no node matches. A standalone `verify` still runs
-  them; `accept` won't guess which definition they were.
+  A Python lambda, a `functools.partial`, a nested function with no wrapped
+  original, and a bound, native, or evaluated JavaScript function have no
+  definition site the driver can record. Neither does any JavaScript function
+  when Node's inspector wouldn't open. A standalone `verify` still runs all
+  of them; `accept` won't guess which definition they were. Definition sites
+  also stop at line granularity, because that's what a node's span knows.
+  Definitions sharing a line refuse as ambiguous, while a JavaScript
+  function returned from inside a node's span and exported under that node's
+  name can still look like the node itself.
 - **Several repos or several targets in one ledger.** One ledger describes
   one repo and one target (`python`, `node`, or `wasm`). Cross-repo calls
   are outside the static graph to begin with, and re-planning a ledger as a
@@ -216,11 +229,16 @@ drafter would rather stop you than guess:
   asks for a return value a host adapter can act on, or for the effect to
   stay in the adapter where a test can see it.
 - Defaults, variadics, keyword-only and destructured parameters, async
-  functions, decorators, and instance methods, where annotations simply
-  don't state what the boundary would need. A method draft drops `self` and
-  says that the instance state has to be extracted in a host adapter. Static
-  methods are plain functions in both languages, so they can draft complete,
-  with a note that the class attribute needs rewiring.
+  functions, decorators, getters and setters, and instance methods, where
+  annotations simply don't state what the boundary would need. A method draft
+  drops `self` and says that the instance state has to be extracted in a host
+  adapter, while an accessor isn't callable at all, so its note asks for a
+  plain function the accessor calls. Static methods can draft complete in
+  both languages, with a note that the class attribute needs rewiring. When a
+  JavaScript static method reaches through `this`, the note also says what
+  changes at the boundary: `verify` calls it with its class as the receiver,
+  while the kernel receives no `this`, so the helpers and state it reaches
+  that way have to move into the slice or stay in an adapter.
 
 An incomplete draft says so at the top. One with a `TODO-type` in it won't
 parse as a manifest, which is deliberate, while one that's only missing a
@@ -240,9 +258,10 @@ or nothing is recorded.
 
 - `verify --json <out>` writes a receipt bound to the manifest's ABI
   fingerprint, the kernel hash, the exports exercised, the reference
-  module, a hash of the exact reference file the driver loaded, the qualified
-  function behind each export, and a hash of every source module that run
-  loaded. The fuzzing compares the return value or the exception, and it also compares
+  module, a hash of the exact reference file the driver loaded, the function
+  behind each export and where that function was defined, and a hash of every
+  source module that run loaded. The fuzzing compares the return value or
+  the exception, and it also compares
   every list and buffer argument after the call, whether the manifest
   declared it `mut-` or not and whether both sides raised or not. A kernel
   that does nothing therefore can't pass against a function that edits its
@@ -258,8 +277,8 @@ or nothing is recorded.
   export in both receipts, and bench numbers that are finite and
   consistent with each other under the same check `scorecard` uses.
 - The node's own source has to match the plan too, the receipt's reference
-  hash has to match the node's file as it stands now, and the qualified
-  function the driver tested for this export has to be this node. Proof
+  hash has to match the node's file as it stands now, and the definition the
+  driver tested for this export has to sit inside this node's span. Proof
   gathered against code that has since changed proves nothing about the
   recorded slice, and neither does proof for a same-named function in
   another file or in the same one.
@@ -274,12 +293,32 @@ recursion cycle. That single mechanism covers a private helper
 (`sum_bytes=_sum_bytes`), a static method (`sum_bytes=K.sum_bytes`), an object
 method, a default export, and a slice that renames the function
 (`sum_bytes=total`), while the work packet spells the exact map whenever the
-drafted export isn't already the node's qualified name. Identity still comes
-from what ran rather than from what you asked for. Python reads the callable's
-`__qualname__` and module, so an alias or a rebinding records the definition
-behind it. JavaScript has no qualified name, so the driver walks the exported
-path and checks it against the function's own runtime name, which is why
-`export { total as sum_bytes }` records `total`.
+drafted export isn't already the node's qualified name. A method keeps its
+class or object as the receiver during the cases, since `this.w(x)` is
+ordinary code. A named CommonJS default also works as `default`, whether or
+not the function carries a name of its own.
+
+Identity still comes from what ran rather than from what you asked for, and a
+name on its own wasn't enough to establish it. Python reads the callable's
+code object, whose qualified name and first line survive an alias, a
+rebinding, and the name `functools.wraps` copied onto a different function. A
+decorator wrapper nested in the decorator, or a C wrapper such as `lru_cache`,
+leads through `__wrapped__` to the decorated definition. JavaScript has no
+qualified name, so the driver asks V8's inspector where the function was
+defined and records that file and line beside the exported path it walked and
+the runtime name. Type-stripped TypeScript reports its `.ts` file, which is
+what the node's span describes.
+
+`accept` does the matching, because it's the side that knows the nodes. It
+requires the definition line to fall inside a node's span and the name
+evidence to fit that same node, and it records the work only when exactly the
+node you named fits. An optional implementation with an in-file fallback, a
+static method exported under a private helper's name, a rebinding, and an
+unnamed wrapper therefore refuse for the node that never ran, while the
+definition that did run still accepts. The refusal names the line that ran,
+and it doesn't send you around in a circle: when the name you asked for
+already reaches the wrong definition, it says the same `--ref-map` won't help
+and asks you to make the module expose the definition itself.
 
 Those checks are deliberately strict, so it's worth saying plainly. The
 reference module for an acceptance is the node's own file, and editing
@@ -304,8 +343,8 @@ has no equivalent cache to inherit, and its driver reads V8 coverage beside
 type-stripped TypeScript modules a reference loaded.
 
 A verify receipt missing any part of this binding gets named as stale rather
-than as a mismatch, whether it's the reference hash, the qualified function,
-or the loaded modules. Each one predates the check that needs it, and
+than as a mismatch, whether it's the reference hash, the function, where that
+function was defined, or the loaded modules. Each one predates the check that needs it, and
 `accept` says which and tells you to rerun `verify` against the node's own
 file.
 
@@ -320,7 +359,7 @@ What lands in the ledger is the export, a portable spec path, the
 fingerprint and kernel hash, the verify totals, the reference module, its
 hash, and the qualified function that was tested, the bench medians, and a
 hash of each receipt file, so the record still points at the exact proof even
-after someone reruns a command. The loaded-module hashes stay in the verify
+after someone reruns a command. The definition site and the loaded-module hashes stay in the verify
 receipt that record points at, with paths relative to the reference file,
 because copying them into the ledger would bloat every acceptance in a large
 repo and an absolute checkout path wouldn't travel. The spec path is relative
@@ -386,7 +425,10 @@ git add migration.sexp alien_slices/<slice>
 
 Build output directories named `build` are skipped by the scanner, so
 generated wrappers don't wander into the graph on the next rescan. Keep the
-convention and the ledger stays about your code.
+convention and the ledger stays about your code. Building into the source
+directory itself still produces honest proof, because the drivers skip the
+generated files by name rather than skipping everything under `--out`, but a
+later rescan may see those wrappers as new nodes unless you exclude them.
 
 ## Scanner Coupling
 
