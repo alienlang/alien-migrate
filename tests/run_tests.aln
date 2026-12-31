@@ -2474,7 +2474,7 @@
                         "expect_fail(rebuild('pure', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/WHEEL', b'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: cp311-abi3-' + rc['wheels'][0]['platform_tag'].encode() + b'\\n')), 'pure', 'WHEEL schema mismatch')\n"
                         "expect_fail(rebuild('nopi', lambda e: e.pop('codec_simd_py.pyi')), 'nopi', 'missing required wheel members')\n"
                         "expect_fail(rebuild('wrap', lambda e: e.__setitem__('codec_simd_py.py', b'BACKEND = \"alien\"\\n')), 'wrap', 'does not match manifest-generated wrapper')\n"
-                        "expect_fail(rebuild('elf', lambda e: e.__setitem__('_codec_simd_py_alien.abi3.so', b'\\x7fELF\\x02\\x01' + b'\\x00'*10 + b'\\x03\\x00\\x3e\\x00' + b'\\x00'*108)), 'elf', 'ELF header/arch mismatch')\n"
+                        "expect_fail(rebuild('elf', lambda e: e.__setitem__('_codec_simd_py_alien.abi3.so', b'\\x7fELF\\x02\\x01' + b'\\x00'*10 + b'\\x03\\x00\\x3e\\x00' + b'\\x00'*108)), 'elf', 'header/arch mismatch')\n"
                         "expect_fail(rebuild('mver', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 9.9\\nName: codec_simd_py\\nVersion: 0.6.0\\n')), 'mver', 'invalid Metadata-Version')\n"
                         "expect_fail(rebuild('reqp', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: codec_simd_py\\nVersion: 0.6.0\\nRequires-Python: ==2.7\\n')), 'reqp', 'Requires-Python mismatch')\n"
                         "gap_d = os.path.join(tmp_d, 'm_gap'); os.makedirs(gap_d, exist_ok=True)\n"
@@ -2787,7 +2787,7 @@
                           "    assert q.returncode != 0 and want in q.stderr, f'{tag}: rc={q.returncode} err={q.stderr}'\n"
                           "so_k = '_codec_simd_py_alien.abi3.so'\n"
                           "expect_fail(rebuild('norp', lambda e: e.__setitem__('codec_simd_py-0.6.0.dist-info/METADATA', b'Metadata-Version: 2.1\\nName: codec_simd_py\\nVersion: 0.6.0\\n')), 'norp', 'Requires-Python mismatch')\n"
-                          "expect_fail(rebuild('noinit', lambda e: e.__setitem__(so_k, e[so_k].replace(b'PyInit__codec', b'PyInit__xodec'))), 'noinit', 'loader hash cannot find')\n"
+                          "expect_fail(rebuild('noinit', lambda e: e.__setitem__(so_k, e[so_k].replace(b'PyInit__codec', b'PyInit__xodec'))), 'noinit', 'loader hash cannot find' if platform.system() == 'Linux' else 'missing exported')\n"
                           "if platform.system() == 'Linux' and os.path.exists('/usr/bin/true'):\n"
                           "    expect_fail(rebuild('pie', lambda e: e.__setitem__(so_k, open('/usr/bin/true', 'rb').read())), 'pie', 'PIE executable')\n"
                           "print('R5_REGRESSIONS_OK')\n") cli-bin d py nd adir) "")))
