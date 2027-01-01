@@ -79,7 +79,11 @@ unchanged-result signal and heap buffer for spilled signatures also landed, but
 the escapers below weren't reworked to use them, so their numbers haven't
 changed.
 
-## What the v0.8.0 Data Boundaries Changed
+## What the v0.8.0 Data Boundaries Changed (2026-12-31, Python Codec)
+
+These are the numbers from 2026-12-31, before the native codec landed. I've
+left them standing because they're the evidence for what the interpreted
+codec cost, and the shipped combination gets its own section after them.
 
 Sixteen more Wave-0 and Wave-1 nodes now run in kernels, for 43 of 230, and
 the most useful result isn't the count. The same library came out ahead with
@@ -242,6 +246,59 @@ load. That's why stage 4 reruns here as the bridge. The node timings are also
 new: the harness captures the real inputs from one core and one extension run
 and replays them, with repeats noted in `bench.json`, instead of timing a
 synthetic row that could flatter either side.
+
+### The shipped combination, rerun end to end
+
+Later on 2026-12-31 I merged the finished data codec, meaning tuple records,
+per-schema codecs, and native Python encode and decode, then reran every stage
+without retuning the migration. The one natural shape change was attribute
+lists, which now cross as a tuple list instead of dict records. Tuples didn't
+remove the kind field, though, because they can't: upstream returns tuples
+from three handlers and a list from `_handle_key_value`, and a homogeneous
+tuple list has no other way to say which entries were lists. The shim no
+longer converts dict keys, but it still rebuilds that one handler's lists.
+
+The published run below is the third of three full runs. Core stage 6 ranged
+from 1.00x to 1.01x and stage 7 from 0.96x to 0.97x, while extensions ranged
+from 1.02x to 1.05x and 1.00x to 1.03x, so I wouldn't read the second decimal
+as a property of the code.
+
+- **Core documentation, against 134.695 ms upstream:** stage 1 ran at 1.01x
+  (133.118 ms), stage 2 at 0.98x (137.013 ms), stage 3 at 0.99x (135.811 ms),
+  stage 4 at 1.00x (134.884 ms), stage 5 at 0.99x (135.690 ms), stage 6 at
+  **1.00x** (134.751 ms), and stage 7 at **0.97x** (139.362 ms).
+- **Ten extensions, against 197.520 ms upstream:** stage 1 ran at 1.00x
+  (197.544 ms), stage 2 at 0.99x (200.134 ms), stage 3 at 0.98x (200.761 ms),
+  stage 4 at 0.99x (200.182 ms), stage 5 at 1.02x (194.012 ms), stage 6 at
+  **1.02x** (194.250 ms), and stage 7 at **1.00x** (198.302 ms). The
+  delimiter-heavy document improved from 0.68x to 0.92x at stage 7, which is
+  where the placeholder crossings were densest.
+- **The record nodes now pay for themselves.** On the same captured inputs,
+  attribute lists went from 0.20x to **1.87x** and list items from 0.37x to
+  **1.09x**. Table splitting stayed at 7.25x and detab at 1.24x, since those
+  boundaries were already native. NormalizeWhitespace also measured 1.20x in
+  this run, although I'd treat that as the shared host and bridge changes
+  together rather than a new claim about the node.
+- **Chatty calls got much cheaper without becoming cheap.** The placeholder
+  search replay improved from 0.04x to 0.18x (6.838 ms against 1.230 ms for
+  4,566 calls), and the break check went from 0.16x to 0.37x. The crossing
+  counts didn't change at all, so 2,308 searches in the core run still cost
+  several milliseconds that upstream's regex and tuple never spend.
+
+The honest summary changed in an interesting way. Stage 6 is now a migration
+someone could ship, at about even on the core converter and slightly ahead
+with extensions, where the table scanner does most of the useful work.
+Stage 7 still isn't one I'd recommend for Python-Markdown, because expressing
+`__findPlaceholder` was never the same as having a reason to cross for it. The
+codec removed an unfair tax on records. It didn't move the element tree, and
+that remains where a fast version of this library would have to come from.
+
+Correctness didn't move with the numbers. The final stage again had 1,238
+upstream tests passed and 52 skipped of 1,290, with the suite unmodified and
+171,485 direct comparisons matching. The methodology is also the same one
+described above, with the same caveat about three stages interleaving on a
+shared, unpinned host. The native codec did grow the extension, from 91,856 B
+to 119,240 B, while the kernel object stayed at 31,688 B.
 
 ## Choosing the Repository
 
@@ -449,7 +506,7 @@ CC=/nonexistent/cc "$ALIEN_DIR/build/alien-run" \
 ```
 
 Pass `--markdown-dir` to use a checkout you already have. The run prints the static scan,
-builds `markdown_kernels` (31,688 B object, 91,856 B `.abi3.so`), checks parity against
+builds `markdown_kernels` (31,688 B object, 119,240 B `.abi3.so`), checks parity against
 the original functions, runs the upstream suite at stage 7, prints the
 NormalizeWhitespace number on its own, and writes stages 0 to 7, crossing
 counts, and replayed node timings into `bench.json` beside `scan.json`.

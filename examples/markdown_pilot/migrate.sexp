@@ -128,7 +128,7 @@
     (fn "attrs_and_remainder"
       (c-name "attrs_and_remainder")
       (params (src str))
-      (return (record-list Attr (key (optional str)) (value (optional str)) (kind i64))))
+      (return (tuple-list Attr (key (optional str)) (value (optional str)) (kind i64))))
     (fn "simple_text_inline"
       (c-name "simple_text_inline")
       (params (m match))

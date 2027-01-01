@@ -53,11 +53,12 @@ Moving a node didn't always help, and
 Two shapes still don't exist, and the record stage had to work around both.
 A record can't hold a list beside a scalar, so an attribute remainder rides
 as a final record and an ordered list's start number rides on its first item.
-Attribute lists also genuinely want the tuple record form another lane owns,
-because upstream returns tuples from three handlers and a list from the
-fourth. The pilot didn't wait for it, and the measured cost says why: the
-Python data runtime walking each field twice dominates the dict conversion
-that tuples would remove.
+Attribute lists now use the tuple record form that landed later on
+2026-12-31, although the kind field stayed, because upstream returns tuples
+from three handlers and a list from the fourth and a tuple list can't say
+that on its own. With native encode and decode beside it, the node went from
+0.20x to 1.87x on captured inputs, and stage 6 reached 1.00x core and 1.02x
+with extensions. The placeholder search is still a bad crossing at 0.18x.
 
 The remaining groups haven't changed in substance. Mutable receivers,
 registry dispatch, element trees, general dicts and sets, the host's own
