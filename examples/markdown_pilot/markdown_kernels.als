@@ -1,10 +1,10 @@
 ;;; examples/markdown_pilot/markdown_kernels.als -- Typed Alien-S kernels for the Python-Markdown pilot.
 ;;; Each export is one Wave-0 or Wave-1 node from the static scan, bound only through the
-;;; generated ABI. NormalizeWhitespace also uses str-list to str-list-out, and no custom-als
-;;; bridge code is used anywhere.
-;;; Strings cross the boundary as UTF-8, so these kernels only claim nodes whose result does
-;;; not depend on codepoint indices. Output kernels always return the exact required length,
-;;; writing a piece only when it fits, which is the str-out retry protocol.
+;;; generated ABI, and no custom-als bridge code is used anywhere. Later stages add string
+;;; lists and pairs, flat record lists, a codepoint substring range, and host match tapes.
+;;; The host still owns every regex a tape describes, while a fixed internal pattern may be
+;;; written out here only behind a shim that checks its identity. Output kernels size before
+;;; they write, which is the generated retry protocol.
 
 ;; Footnote backlink placeholder bytes (STX, zz1337820767766393qq, ETX).
 (const-table FN_PH (array u8 22)
@@ -230,7 +230,6 @@
 ;; Wave 1: FencedBlockPreprocessor._escape, every ampersand plus quotes.
 (def fenced_escape ((src (slice u8)) (out (slice u8 mut))) -> i64
   (return (call-leaf escape-mode src out 2)))
-
 
 ;; Index of the next byte c at or after i, or n, scanning clean chunks with v128.
 ;; Whole-document placeholder replaces need this, since CPython's replace scans in C.
@@ -746,4 +745,609 @@
       (return need))
     (call-leaf nw-pass tape offs noffs tab out hdr 1)
     (put-u64! out (+ 8 (* cnt 8)) bytes)
+    (return need)))
+
+;; Writes one little-endian word at o and returns the position after it.
+(def- put-w ((out (slice u8 mut)) (o i64) (v i64)) -> i64
+  (put-u64! out o v)
+  (return (+ o 8)))
+
+;; Copies src[lo..hi) to out at o when writing, and returns the new o either way.
+(def- put-maybe ((out (slice u8 mut)) (o i64) (src (slice u8)) (lo i64) (hi i64)
+                 (writing i64)) -> i64
+  (if (!= writing 0)
+    (return (call-leaf put-span out o src lo hi)))
+  (return (+ o (- hi lo))))
+
+;; End of the line starting at i, not counting its newline.
+(def- line-end ((src (slice u8)) (i i64)) -> i64
+  (let ((j i64 i))
+    (while (and (< j (len src)) (!= (at src j) 10))
+      (set! j (+ j 1)))
+    (return j)))
+
+;; Returns 1 when src[lo..hi) is blank for Python's str.strip.
+(def- blank-p ((src (slice u8)) (lo i64) (hi i64)) -> i64
+  (let ((i i64 lo))
+    (while (< i hi)
+      (let* ((d i64 (call-leaf decode-cp src i)) (cp i64 (/ d 8)))
+        (if (= (call-leaf py-ws-p cp) 0) (return 0))
+        (set! i (+ i (bit-and d 7)))))
+    (return 1)))
+
+;; Returns 1 when src[lo..hi) starts with width spaces, the detab prefix test.
+(def- space-prefix-p ((src (slice u8)) (lo i64) (hi i64) (width i64)) -> i64
+  (if (> width (- hi lo)) (return 0))
+  (let ((k i64 0))
+    (while (< k width)
+      (if (!= (at src (+ lo k)) 32) (return 0))
+      (set! k (+ k 1)))
+    (return 1)))
+
+;; One detab pass over the included lines. Sizing leaves the remainder's start
+;; in the output header, where the export can pick it up before writing.
+(def- detab-pass ((src (slice u8)) (width i64) (out (slice u8 mut)) (base i64)
+                  (writing i64)) -> i64
+  (let* ((n i64 (len src)) (i i64 0) (o i64 0) (first i64 1) (done i64 0))
+    (while (= done 0)
+      (let* ((lo i64 i) (hi i64 (call-leaf line-end src i))
+             (pre i64 (call-leaf space-prefix-p src lo hi width)))
+        (if (and (= pre 0) (= (call-leaf blank-p src lo hi) 0))
+          (progn
+            (if (= writing 0) (put-u64! out 0 lo))
+            (set! done 1))
+          (progn
+            (if (= first 0)
+              (progn
+                (if (!= writing 0) (put! out (+ base o) 10))
+                (set! o (+ o 1))))
+            (set! first 0)
+            (if (!= pre 0)
+              (set! o (+ (- (call-leaf put-maybe out (+ base o) src (+ lo width) hi writing)
+                            base) 0)))
+            (if (< hi n)
+              (set! i (+ hi 1))
+              (progn
+                (if (= writing 0) (put-u64! out 0 n))
+                (set! done 1)))))))
+    (return o)))
+
+;; Wave 1: BlockProcessor.detab through a pair of strings. A prefixed line wins
+;; over the blank test, as it does upstream, so its extra spaces survive.
+(def block_detab ((src (slice u8)) (width i64) (out (slice u8 mut))) -> i64
+  (let* ((newlen i64 (call-leaf detab-pass src width out 0 0))
+         (rest i64 (load-u64 out 0))
+         (restlen i64 (- (len src) rest))
+         (need i64 (+ (+ 16 newlen) restlen)))
+    (if (> need (len out)) (return need))
+    (put-u64! out 0 newlen)
+    (put-u64! out 8 restlen)
+    (call-leaf detab-pass src width out 16 1)
+    (call-leaf put-span out (+ 16 newlen) src rest (len src))
+    (return need)))
+
+;; Scans RE_CODE_PIPES over bytes, storing tics and pipes in output scratch
+;; when writing. Returns the tic count and leaves the pipe count at out[0].
+(def- table-scan ((src (slice u8)) (out (slice u8 mut)) (base i64) (pipes i64)
+                  (writing i64)) -> i64
+  (let* ((n i64 (len src)) (i i64 0) (nt i64 0) (np i64 0))
+    (while (< i n)
+      (let ((c i64 (at src i)))
+        (cond
+          ((and (= c 92) (< (+ i 1) n) (= (at src (+ i 1)) 92)) (set! i (+ i 2)))
+          ((or (= c 96) (and (= c 92) (< (+ i 1) n) (= (at src (+ i 1)) 96)))
+           (let* ((esc i64 (if (= c 92) 1 0)) (j i64 (+ i esc)) (tb i64 (+ base (* nt 32))))
+             (while (and (< j n) (= (at src j) 96)) (set! j (+ j 1)))
+             (if (!= writing 0)
+               (progn
+                 (put-u64! out tb (- (- j i) esc))
+                 (put-u64! out (+ tb 8) i)
+                 (put-u64! out (+ tb 16) (- j 1))
+                 (put-u64! out (+ tb 24) esc)))
+             (set! nt (+ nt 1))
+             (set! i j)))
+          ((and (= c 92) (< (+ i 1) n) (= (at src (+ i 1)) 124)) (set! i (+ i 2)))
+          ((= c 124)
+           (progn
+             (if (!= writing 0) (put-u64! out (+ pipes (* np 8)) i))
+             (set! np (+ np 1))
+             (set! i (+ i 1))))
+          (t (set! i (+ i 1))))))
+    (put-u64! out 0 np)
+    (return nt)))
+
+;; Pairs tic runs into regions after the pipes, then compacts surviving pipes.
+(def- table-good ((out (slice u8 mut)) (base i64) (nt i64) (np i64)) -> i64
+  (let* ((pipes i64 (+ base (* nt 32))) (regions i64 (+ pipes (* np 8)))
+         (pos i64 0) (nr i64 0) (g i64 0) (q i64 0))
+    (while (< pos nt)
+      (let* ((tb i64 (+ base (* pos 32)))
+             (size i64 (- (load-u64 out tb) (load-u64 out (+ tb 24)))))
+        (if (= size 0)
+          (set! pos (+ pos 1))
+          (let ((j i64 (+ pos 1)))
+            (while (and (< j nt) (!= (load-u64 out (+ base (* j 32))) size)) (set! j (+ j 1)))
+            (if (< j nt)
+              (let ((rb i64 (* nr 16)))
+                (put-u64! out (+ regions rb) (load-u64 out (+ tb 8)))
+                (put-u64! out (+ (+ regions rb) 8) (load-u64 out (+ (+ base (* j 32)) 16)))
+                (set! nr (+ nr 1))
+                (set! pos (+ j 1)))
+              (set! pos (+ pos 1)))))))
+    (while (< q np)
+      (let* ((pipe i64 (load-u64 out (+ pipes (* q 8)))) (throw i64 0) (r i64 0) (stop i64 0))
+        (while (and (< r nr) (= stop 0))
+          (cond
+            ((< pipe (load-u64 out (+ regions (* r 16)))) (set! stop 1))
+            ((<= pipe (load-u64 out (+ (+ regions (* r 16)) 8)))
+             (progn (set! throw 1) (set! stop 1)))
+            (t (set! r (+ r 1)))))
+        (if (= throw 0) (progn (put-u64! out (+ pipes (* g 8)) pipe) (set! g (+ g 1)))))
+      (set! q (+ q 1)))
+    (return g)))
+
+;; Wave 1: TableProcessor._split, with its internal regex written out.
+;; Every delimiter in that pattern is ASCII, so byte regions order exactly as
+;; the codepoint regions upstream does. The buffer the kernel asks for holds
+;; the result plus tic, pipe, and region scratch after it, since a generated
+;; kernel gets no allocator and a fixed cap would change which rows migrate.
+(def table_split ((src (slice u8)) (out (slice u8 mut))) -> i64
+  (let* ((nt i64 (call-leaf table-scan src out 0 0 0)) (np i64 (load-u64 out 0))
+         (n i64 (len src)) (base i64 (+ (+ 24 (* np 8)) n))
+         (need i64 (+ (+ base (* nt 48)) (* np 8))))
+    (if (> need (len out)) (return need))
+    (call-leaf table-scan src out base (+ base (* nt 32)) 1)
+    (let* ((g i64 (call-leaf table-good out base nt np)) (cnt i64 (+ g 1))
+           (hdr i64 (+ 16 (* cnt 8))) (pipes i64 (+ base (* nt 32)))
+           (lo i64 0) (o i64 0) (k i64 0))
+      (put-u64! out 0 cnt)
+      (while (<= k g)
+        (let ((hi i64 (if (< k g) (load-u64 out (+ pipes (* k 8))) n)))
+          (put-u64! out (+ 8 (* k 8)) o)
+          (call-leaf put-span out (+ hdr o) src lo hi)
+          (set! o (+ o (- hi lo)))
+          (set! lo (+ hi 1))
+          (set! k (+ k 1))))
+      (put-u64! out (+ 8 (* cnt 8)) o)
+      (return (+ hdr o)))))
+
+;; Content start after a list marker at p, or -1. CHILD_RE and INDENT_RE
+;; share this tail: digits and a dot, or one bullet, then at least one space.
+(def- marker-end ((src (slice u8)) (p i64) (hi i64)) -> i64
+  (if (>= p hi) (return -1))
+  (let* ((c i64 (at src p)) (q i64 p))
+    (cond
+      ((= (call-leaf dig-p c) 1)
+       (progn
+         (while (and (< q hi) (= (call-leaf dig-p (at src q)) 1)) (set! q (+ q 1)))
+         (if (or (>= q hi) (!= (at src q) 46)) (return -1))
+         (set! q (+ q 1))))
+      ((or (= c 42) (= c 43) (= c 45)) (set! q (+ p 1)))
+      (t (return -1)))
+    (if (or (>= q hi) (!= (at src q) 32)) (return -1))
+    (while (and (< q hi) (= (at src q) 32)) (set! q (+ q 1)))
+    (return q)))
+
+;; One list line as content * 8 + kind, where kind is 0 continuation, 1 child,
+;; 2 indented, or 3 for a non-ASCII character where a marker could sit.
+;; The upstream patterns use Unicode digits, and no Unicode table crosses, so
+;; that last case sends the whole block back to upstream.
+(def- item-line ((src (slice u8)) (lo i64) (hi i64) (tab i64)) -> i64
+  (let* ((sp i64 0) (p i64 lo))
+    (while (and (< p hi) (= (at src p) 32))
+      (set! p (+ p 1))
+      (set! sp (+ sp 1)))
+    (if (and (< p hi) (< sp (* tab 2)) (>= (at src p) 128)) (return 3))
+    (let ((content i64 (call-leaf marker-end src p hi)))
+      (if (< content 0) (return (* lo 8)))
+      (cond
+        ((< sp tab) (return (+ (* content 8) 1)))
+        ((< sp (* tab 2)) (return (+ (* lo 8) 2)))
+        (t (return (* lo 8)))))))
+
+;; Closes one list item record at pos, backpatching its text length and
+;; adding the ordered-list start number to the first record only.
+(def- item-close ((src (slice u8)) (out (slice u8 mut)) (pos i64) (lenpos i64)
+                  (cnt i64) (slo i64) (shi i64) (writing i64)) -> i64
+  (if (!= writing 0) (put-u64! out lenpos (- pos (+ lenpos 8))))
+  (if (and (= cnt 1) (>= slo 0))
+    (progn
+      (if (!= writing 0)
+        (progn (put-u64! out pos 1) (put-u64! out (+ pos 8) (- shi slo))))
+      (return (call-leaf put-maybe out (+ pos 16) src slo shi writing))))
+  (if (!= writing 0) (put-u64! out pos 0))
+  (return (+ pos 8)))
+
+;; One get_items pass, or -1 for a block upstream should keep: a Unicode
+;; marker candidate, no first item, or an ordered list opening with a bullet.
+(def- items-pass ((src (slice u8)) (tab i64) (ol i64) (out (slice u8 mut))
+                  (writing i64)) -> i64
+  (let* ((n i64 (len src)) (i i64 0) (pos i64 8) (cnt i64 0) (indented i64 0)
+         (lenpos i64 0) (lines i64 0) (slo i64 -1) (shi i64 -1) (done i64 0))
+    (while (= done 0)
+      (let* ((lo i64 i) (hi i64 (call-leaf line-end src i))
+             (packed i64 (call-leaf item-line src lo hi tab))
+             (kind i64 (bit-and packed 7)) (content i64 (/ packed 8)) (fresh i64 0))
+        (if (= kind 3) (return -1))
+        (if (= cnt 0)
+          (if (!= kind 1)
+            (return -1)
+            (progn
+              (set! fresh 1)
+              (if (!= ol 0)
+                (let ((p i64 lo))
+                  (while (and (< p hi) (= (at src p) 32)) (set! p (+ p 1)))
+                  (if (or (>= p hi) (= (call-leaf dig-p (at src p)) 0)) (return -1))
+                  (set! slo p)
+                  (while (and (< p hi) (= (call-leaf dig-p (at src p)) 1)) (set! p (+ p 1)))
+                  (set! shi p)))))
+          (if (or (= kind 1) (and (= kind 2) (= indented 0))) (set! fresh 1)))
+        (if (!= fresh 0)
+          (progn
+            (if (> cnt 0)
+              (set! pos (call-leaf item-close src out pos lenpos cnt slo shi writing)))
+            (set! cnt (+ cnt 1))
+            (set! indented (if (= kind 2) 1 0))
+            (set! lenpos pos)
+            (set! pos (+ pos 8))
+            (set! lines 0)))
+        (if (> lines 0)
+          (progn
+            (if (!= writing 0) (put! out pos 10))
+            (set! pos (+ pos 1))))
+        (set! pos (call-leaf put-maybe out pos src content hi writing))
+        (set! lines (+ lines 1))
+        (if (< hi n) (set! i (+ hi 1)) (set! done 1))))
+    (set! pos (call-leaf item-close src out pos lenpos cnt slo shi writing))
+    (if (!= writing 0) (put-u64! out 0 cnt))
+    (return pos)))
+
+;; Wave 1: OListProcessor.get_items as a record list. The ABI has no record
+;; holding a list beside a scalar, so STARTSWITH rides on the first item and
+;; the shim assigns it; an empty list means upstream keeps the block.
+(def get_items ((src (slice u8)) (tab i64) (ol i64) (out (slice u8 mut))) -> i64
+  (let ((need i64 (call-leaf items-pass src tab ol out 0)))
+    (if (< need 0)
+      (progn
+        (if (> 8 (len out)) (return 8))
+        (put-u64! out 0 0)
+        (return 8)))
+    (if (> need (len out)) (return need))
+    (return (call-leaf items-pass src tab ol out 1))))
+
+;; Returns 1 for a byte an attribute word may hold: not a space, equals, or brace.
+(def- attr-word-p ((c i64)) -> i64
+  (if (or (= c 32) (= c 61) (= c 125)) (return 0))
+  (return 1))
+
+;; End of the attribute word starting at i.
+(def- attr-word-end ((src (slice u8)) (i i64)) -> i64
+  (let ((j i64 i))
+    (while (and (< j (len src)) (= (call-leaf attr-word-p (at src j)) 1))
+      (set! j (+ j 1)))
+    (return j)))
+
+;; Writes one Attr record at pos. Key and value spans use -1 for an absent
+;; value, while key kind 1 is the literal id a hash word produces.
+(def- attr-record ((src (slice u8)) (out (slice u8 mut)) (pos i64) (klo i64)
+                   (khi i64) (vlo i64) (vhi i64) (kind i64) (writing i64)) -> i64
+  (let ((o i64 pos))
+    (if (< klo 0)
+      (progn
+        (if (!= writing 0) (put-u64! out o 0))
+        (set! o (+ o 8)))
+      (progn
+        (if (!= writing 0)
+          (progn
+            (put-u64! out o 1)
+            (put-u64! out (+ o 8) (if (= khi -2) 2 (- khi klo)))
+            (if (= khi -2)
+              (progn (put! out (+ o 16) 105) (put! out (+ o 17) 100)))))
+        (set! o (if (= khi -2) (+ o 18)
+                   (call-leaf put-maybe out (+ o 16) src klo khi writing)))))
+    (if (< vlo 0)
+      (progn
+        (if (!= writing 0) (put-u64! out o 0))
+        (set! o (+ o 8)))
+      (progn
+        (if (!= writing 0)
+          (progn (put-u64! out o 1) (put-u64! out (+ o 8) (- vhi vlo))))
+        (set! o (call-leaf put-maybe out (+ o 16) src vlo vhi writing))))
+    (if (!= writing 0) (put-u64! out o kind))
+    (return (+ o 8))))
+
+;; One re.Scanner pass for the attribute list, with its four handlers inside.
+;; The final record has no key and carries the remainder from its first brace.
+(def- attrs-pass ((src (slice u8)) (out (slice u8 mut)) (writing i64)) -> i64
+  (let* ((n i64 (len src))
+         (i i64 0)
+         (pos i64 8)
+         (cnt i64 0)
+         (rem i64 -1))
+    (while (and (< i n) (< rem 0))
+      (let ((c i64 (at src i)))
+        (cond
+          ((= c 32) (set! i (+ i 1)))
+          ((= (call-leaf attr-word-p c) 0) (set! rem i))
+          (t
+           (let* ((lo i64 i)
+                  (khi i64 (call-leaf attr-word-end src i))
+                  (vlo i64 -1)
+                  (vhi i64 -1)
+                  (kind i64 0)
+                  (klo i64 lo)
+                  (kend i64 khi)
+                  (tok i64 khi)
+                  (quoted i64 0))
+             (if (and (< khi n) (= (at src khi) 61) (< (+ khi 1) n)
+                      (or (= (at src (+ khi 1)) 34) (= (at src (+ khi 1)) 39)))
+               (let* ((q i64 (at src (+ khi 1))) (j i64 (+ khi 2)))
+                 (while (and (< j n) (!= (at src j) 10) (!= (at src j) q))
+                   (set! j (+ j 1)))
+                 (if (and (< j n) (= (at src j) q))
+                   (progn
+                     (set! quoted 1)
+                     (set! vlo (+ khi 2))
+                     (set! vhi j)
+                     (set! tok (+ j 1))))))
+             (if (= quoted 0)
+               (cond
+                 ((and (< khi n) (= (at src khi) 61)
+                       (> (call-leaf attr-word-end src (+ khi 1)) (+ khi 1)))
+                  (progn
+                    (set! kind 1)
+                    (set! vlo (+ khi 1))
+                    (set! vhi (call-leaf attr-word-end src vlo))
+                    (set! tok vhi)))
+                 ((= (at src lo) 46)
+                  (progn (set! kend (+ lo 1)) (set! vlo (+ lo 1)) (set! vhi khi)))
+                 ((= (at src lo) 35)
+                  (progn (set! kend -2) (set! vlo (+ lo 1)) (set! vhi khi)))
+                 (t (set! kind kind))))
+             (set! pos (call-leaf attr-record src out pos klo kend vlo vhi kind writing))
+             (set! cnt (+ cnt 1))
+             (set! i tok))))))
+    (if (< rem 0) (set! rem n))
+    (let ((j i64 rem))
+      (while (and (< j n) (!= (at src j) 125)) (set! j (+ j 1)))
+      (set! pos (call-leaf attr-record src out pos -1 -1 (if (< j n) j n) n 2 writing)))
+    (if (!= writing 0) (put-u64! out 0 (+ cnt 1)))
+    (return pos)))
+
+;; Wave 1: get_attrs_and_remainder with _handle_double_quote,
+;; _handle_single_quote, _handle_key_value, and _handle_word absorbed, so the
+;; scanner and its handlers cross once for the whole attribute string. Kind 1
+;; keeps upstream's list where the other handlers return tuples.
+(def attrs_and_remainder ((src (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((need i64 (call-leaf attrs-pass src out 0)))
+    (if (> need (len out)) (return need))
+    (return (call-leaf attrs-pass src out 1))))
+
+;; Little-endian i64 at tape[off..off+8).
+(def- tape-word ((tape (slice u8)) (off i64)) -> i64
+  (let ((v i64 0) (i i64 0))
+    (while (< i 8)
+      (set! v (bit-or v (shl (at tape (+ off i)) (* i 8))))
+      (set! i (+ i 1)))
+    (return v)))
+
+;; End of a length-prefixed string starting at pos in a tape.
+(def- tape-str-end ((tape (slice u8)) (pos i64)) -> i64
+  (return (+ (+ pos 8) (call-leaf tape-word tape pos))))
+
+;; Position of group idx in a match tape, or -1 when there is no such group.
+(def- group-at ((tape (slice u8)) (idx i64)) -> i64
+  (if (= (call-leaf tape-word tape 0) 0) (return -1))
+  (if (or (< idx 0) (>= idx (call-leaf tape-word tape 24))) (return -1))
+  (let ((pos i64 32) (i i64 0))
+    (while (< i idx)
+      (let* ((ne i64 (call-leaf tape-str-end tape (+ pos 16)))
+             (tl i64 (call-leaf tape-word tape ne)))
+        (set! pos (+ (+ ne 8) (if (< tl 0) 0 tl)))
+        (set! i (+ i 1))))
+    (return pos)))
+
+;; Text position and length of the group at pos, packed as lo * 2^32 + len,
+;; or -1 when the group did not participate. Tape positions fit comfortably.
+(def- group-text ((tape (slice u8)) (pos i64)) -> i64
+  (let* ((ne i64 (call-leaf tape-str-end tape (+ pos 16)))
+         (tl i64 (call-leaf tape-word tape ne)))
+    (if (< tl 0) (return -1))
+    (return (+ (* (+ ne 8) 4294967296) tl))))
+
+;; Writes an optional span of tape at o, where packed -1 means absent.
+(def- put-opt-span ((tape (slice u8)) (out (slice u8 mut)) (o i64) (packed i64)) -> i64
+  (if (< packed 0)
+    (progn (put-u64! out o 0) (return (+ o 8))))
+  (let* ((lo i64 (/ packed 4294967296)) (tl i64 (- packed (* lo 4294967296))))
+    (put-u64! out o 1)
+    (put-u64! out (+ o 8) tl)
+    (return (call-leaf put-span out (+ o 16) tape lo (+ lo tl)))))
+
+;; Size of an optional span, for the retry protocol.
+(def- opt-span-size ((packed i64)) -> i64
+  (if (< packed 0) (return 8))
+  (let ((lo i64 (/ packed 4294967296)))
+    (return (+ 16 (- packed (* lo 4294967296))))))
+
+;; Writes ok, an optional text, and a span: the handleMatch record shape.
+;; A false ok sends the call back to upstream, which raises its own error.
+(def- handle-record ((tape (slice u8)) (out (slice u8 mut)) (ok i64) (packed i64)
+                     (lo i64) (hi i64)) -> i64
+  (let ((need i64 (+ (+ 8 (call-leaf opt-span-size packed)) 16)))
+    (if (> need (len out)) (return need))
+    (put-u64! out 0 ok)
+    (let ((o i64 (call-leaf put-opt-span tape out 8 packed)))
+      (put-u64! out o lo)
+      (put-u64! out (+ o 8) hi)
+      (return need))))
+
+;; Wave 1: SimpleTextInlineProcessor.handleMatch. The host ran its own
+;; pattern, replaceable as ever, and the tape carries group 1 and the span.
+(def simple_text_inline ((tape (slice u8)) (out (slice u8 mut))) -> i64
+  (let* ((g0 i64 (call-leaf group-at tape 0)) (g1 i64 (call-leaf group-at tape 1)))
+    (if (or (< g0 0) (< g1 0))
+      (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+    (return (call-leaf handle-record tape out 1 (call-leaf group-text tape g1)
+                       (call-leaf tape-word tape g0) (call-leaf tape-word tape (+ g0 8))))))
+
+;; Wave 0: SimpleTextPattern.handleMatch, group 2 of a host match.
+(def simple_text_pattern ((tape (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((g i64 (call-leaf group-at tape 2)))
+    (if (< g 0) (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+    (return (call-leaf handle-record tape out 1 (call-leaf group-text tape g) -1 -1))))
+
+;; Returns 1 when tape[lo..lo+tl) equals one string in a string list.
+(def- list-has-span ((tape (slice u8)) (lo i64) (tl i64) (list (slice u8))
+                     (offs (ptr i64)) (noffs i64)) -> i64
+  (let ((k i64 0))
+    (while (< k (- noffs 1))
+      (let* ((a i64 (ptr-load-i64 offs k)) (b i64 (ptr-load-i64 offs (+ k 1))))
+        (if (= (- b a) tl)
+          (let ((j i64 0) (same i64 1))
+            (while (< j tl)
+              (if (!= (at tape (+ lo j)) (at list (+ a j))) (set! same 0))
+              (set! j (+ j 1)))
+            (if (= same 1) (return 1)))))
+      (set! k (+ k 1)))
+    (return 0)))
+
+;; Decimal digit count of a nonnegative value.
+(def- dec-len ((v i64)) -> i64
+  (let* ((n i64 1) (x i64 v))
+    (while (>= x 10)
+      (set! x (/ x 10))
+      (set! n (+ n 1)))
+    (return n)))
+
+;; Wave 1: EscapeInlineProcessor.handleMatch. ESCAPED_CHARS crosses as a
+;; string list on every call, because extensions append to it and the ABI has
+;; no receiver to remember it by. That cost is part of the measurement.
+(def escape_inline ((tape (slice u8)) (list (slice u8)) (offs (ptr i64)) (noffs i64)
+                    (out (slice u8 mut))) -> i64
+  (let* ((g0 i64 (call-leaf group-at tape 0)) (g1 i64 (call-leaf group-at tape 1)))
+    (if (or (< g0 0) (< g1 0))
+      (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+    (let* ((packed i64 (call-leaf group-text tape g1))
+           (lo i64 (call-leaf tape-word tape g0)) (hi i64 (call-leaf tape-word tape (+ g0 8))))
+      (if (< packed 0) (return (call-leaf handle-record tape out 1 -1 lo hi)))
+      (let* ((tlo i64 (/ packed 4294967296)) (tl i64 (- packed (* tlo 4294967296))))
+        (if (= (call-leaf list-has-span tape tlo tl list offs noffs) 0)
+          (return (call-leaf handle-record tape out 1 -1 lo hi)))
+        (let* ((d i64 (if (> tl 0) (call-leaf decode-cp tape tlo) 0)) (cp i64 (/ d 8)))
+          (if (or (= tl 0) (!= (bit-and d 7) tl))
+            (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+          (let* ((tl2 i64 (+ 2 (call-leaf dec-len cp))) (need i64 (+ 40 tl2)))
+            (if (> need (len out)) (return need))
+            (put-u64! out 0 1)
+            (put-u64! out 8 1)
+            (put-u64! out 16 tl2)
+            (put! out 24 2)
+            (let ((o i64 (call-leaf put-dec out 25 cp)))
+              (put! out o 3)
+              (put-u64! out (+ o 1) lo)
+              (put-u64! out (+ o 9) hi)
+              (return need))))))))
+
+;; Writes cp as UTF-8 at o and returns the new o. Callers exclude surrogates.
+(def- put-cp ((out (slice u8 mut)) (o i64) (cp i64)) -> i64
+  (cond
+    ((< cp 128)
+     (progn (put! out o cp) (return (+ o 1))))
+    ((< cp 2048)
+     (progn
+       (put! out o (bit-or 192 (shr cp 6)))
+       (put! out (+ o 1) (bit-or 128 (bit-and cp 63)))
+       (return (+ o 2))))
+    ((< cp 65536)
+     (progn
+       (put! out o (bit-or 224 (shr cp 12)))
+       (put! out (+ o 1) (bit-or 128 (bit-and (shr cp 6) 63)))
+       (put! out (+ o 2) (bit-or 128 (bit-and cp 63)))
+       (return (+ o 3))))
+    (t
+     (progn
+       (put! out o (bit-or 240 (shr cp 18)))
+       (put! out (+ o 1) (bit-or 128 (bit-and (shr cp 12) 63)))
+       (put! out (+ o 2) (bit-or 128 (bit-and (shr cp 6) 63)))
+       (put! out (+ o 3) (bit-or 128 (bit-and cp 63)))
+       (return (+ o 4))))))
+
+;; Wave 1: UnescapeTreeprocessor._unescape and the deprecated
+;; UnescapePostprocessor.unescape, chr(int(group 1)) on a host match.
+;; Unicode digits, surrogates, and values chr rejects go back to upstream.
+(def unescape_match ((tape (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((g i64 (call-leaf group-at tape 1)))
+    (if (< g 0) (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+    (let ((packed i64 (call-leaf group-text tape g)))
+      (if (< packed 0) (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+      (let* ((lo i64 (/ packed 4294967296)) (tl i64 (- packed (* lo 4294967296)))
+             (v i64 0) (j i64 0))
+        (if (= tl 0) (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+        (while (< j tl)
+          (let ((c i64 (at tape (+ lo j))))
+            (if (= (call-leaf dig-p c) 0)
+              (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+            (if (<= v 1114111) (set! v (+ (* v 10) (- c 48))))
+            (set! j (+ j 1))))
+        (if (or (> v 1114111) (and (>= v 55296) (<= v 57343)))
+          (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+        (if (> 44 (len out)) (return 44))
+        (put-u64! out 0 1)
+        (put-u64! out 8 1)
+        (let ((o i64 (call-leaf put-cp out 24 v)))
+          (put-u64! out 16 (- o 24))
+          (put-u64! out o -1)
+          (put-u64! out (+ o 8) -1)
+          (return (+ o 16)))))))
+
+;; Wave 1 codepoint node: InlineProcessor.__findPlaceholder. The shim runs
+;; the stored pattern from the codepoint index, so a replaced pattern still
+;; works, and the tape carries group 1 plus the codepoint end.
+(def find_placeholder ((tape (slice u8)) (index i64) (out (slice u8 mut))) -> i64
+  (if (= (call-leaf tape-word tape 0) 0)
+    (return (call-leaf handle-record tape out 1 -1 (+ index 1) -1)))
+  (let* ((g0 i64 (call-leaf group-at tape 0)) (g1 i64 (call-leaf group-at tape 1)))
+    (if (or (< g0 0) (< g1 0))
+      (return (call-leaf handle-record tape out 0 -1 -1 -1)))
+    (return (call-leaf handle-record tape out 1 (call-leaf group-text tape g1)
+                       (call-leaf tape-word tape (+ g0 8)) -1))))
+
+;; Wave 1 codepoint node: DelimiterProcessor.is_break over a substring range.
+;; The range is one placeholder, so Python slices a few codepoints rather
+;; than a document suffix, and the break ids cross as a string list.
+(def is_break ((src (slice u8)) (base i64) (hlen i64) (list (slice u8))
+               (offs (ptr i64)) (noffs i64)) -> i64
+  (let ((n i64 (len src)))
+    (if (or (< n 9) (!= (at src 0) 2) (!= (at src 1) 107) (!= (at src 2) 108)
+            (!= (at src 3) 122) (!= (at src 4) 122) (!= (at src 5) 119)
+            (!= (at src 6) 120) (!= (at src 7) 104) (!= (at src 8) 58))
+      (return 0))
+    (let ((hi i64 9))
+      (if (> hlen 10)
+        (let ((w i64 1))
+          (while (= (bit-and (at src (- n w)) 192) 128) (set! w (+ w 1)))
+          (set! hi (- n w))))
+      (return (call-leaf list-has-span src 9 (- hi 9) list offs noffs)))))
+
+;; Wave 0: InlineProcessor.__makePlaceholder as a pair. The type argument is
+;; unused upstream, and the shim supplies len(stashed_nodes).
+(def make_placeholder ((count i64) (out (slice u8 mut))) -> i64
+  (let* ((digits i64 (call-leaf dec-len count))
+         (idlen i64 (if (< digits 4) 4 digits))
+         (need i64 (+ 26 (* idlen 2))))
+    (if (> need (len out)) (return need))
+    (put-u64! out 0 (+ idlen 10))
+    (put-u64! out 8 idlen)
+    (put! out 16 2)
+    (call-leaf put-4 out 17 107 108 122 122)
+    (call-leaf put-4 out 21 119 120 104 58)
+    (let ((k i64 digits))
+      (while (< k idlen)
+        (put! out (+ 25 (- k digits)) 48)
+        (put! out (+ (+ 26 idlen) (- k digits)) 48)
+        (set! k (+ k 1))))
+    (call-leaf put-dec out (+ 25 (- idlen digits)) count)
+    (put! out (+ 25 idlen) 3)
+    (call-leaf put-dec out (+ (+ 26 idlen) (- idlen digits)) count)
     (return need)))

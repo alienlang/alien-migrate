@@ -31,6 +31,10 @@ value.
 - **One of those nodes now runs:** `NormalizeWhitespace.run` migrated through the new
   `str-list` ABI at **1.10x** end to end through Python. The whole converter still
   isn't faster, which the next section doesn't try to soften.
+- **The v0.8.0 rerun separates the boundary types.** Coarse native lists took
+  the extension workload to **1.01x**, record lists gave most of that back,
+  and a match tape per tiny call dropped the library to **0.83x** core and
+  **0.90x** with extensions. That section follows the v0.7.0 one below.
 
 ## What v0.7.0 Integration Changed
 
@@ -74,6 +78,170 @@ release only proves that one clean document transform crosses well. The
 unchanged-result signal and heap buffer for spilled signatures also landed, but
 the escapers below weren't reworked to use them, so their numbers haven't
 changed.
+
+## What the v0.8.0 Data Boundaries Changed
+
+Sixteen more Wave-0 and Wave-1 nodes now run in kernels, for 43 of 230, and
+the most useful result isn't the count. The same library came out ahead with
+coarse native boundaries, about even after record lists, and well behind
+once tiny calls each paid for a match tape, so I've kept those as stages 5,
+6, and 7 rather than averaging them into one number.
+
+### The whole library, beside v0.7.0
+
+v0.7.0 published the core converter at 0.98x (136.945 ms against 134.586 ms
+upstream, after NormalizeWhitespace recovered part of the escapers' cost) and
+the ten-extension run at 0.99x in its earlier stage-3 measurement. This run
+re-measured stage 4 in the same process, at 1.00x core and 0.98x with
+extensions, and that same-process stage is the fairer bridge to the new ones.
+
+- **Stage 5, coarse native boundaries:** **0.98x** core (137.234 ms against
+  134.731 ms) and **1.01x** with extensions (194.775 ms against 196.664 ms).
+  The extension gain is real but modest, and three full runs put it at 1.01x
+  to 1.03x. Core code doesn't run the table scanner, so it has almost
+  nothing to gain here.
+- **Stage 6, record lists added:** **0.98x** core and **1.00x** with
+  extensions (196.125 ms). List items and attribute records absorbed the
+  table scanner's gain rather than adding to it.
+- **Stage 7, chatty match and range nodes added:** **0.83x** core
+  (161.966 ms), **0.90x** with extensions (219.476 ms), and **0.68x** on the
+  delimiter-heavy document (246.513 ms against 168.547 ms). The library got
+  slower, plainly, and the crossing count below explains why.
+- **Correctness at stage 7:** 1,238 upstream tests passed and 52 skipped,
+  out of 1,290 total, with the suite unmodified. Direct comparisons against
+  the original functions rose to 171,485, and every stage produced output
+  identical to upstream before I timed it.
+
+The core and extension differences in stages 5 and 6 are close to the noise
+on this shared host, where coefficients of variation ran from 0.5% to 3.0%.
+I wouldn't claim the core converter moved at all. The stage-7 loss is far
+outside that band in every run.
+
+### Which nodes moved, and why they were grouped this way
+
+Stage 5 holds `BlockProcessor.detab` through a pair of strings and
+`TableProcessor._split` through a string list. Both types arrived in v0.7.0,
+and the blocker log already said the computation fit. A match tape wouldn't
+have helped the table scanner, because its internal `finditer` produces a
+token per pipe and backtick run, so the kernel writes that ASCII pattern out
+behind a shim that checks the pattern's identity. An internal regex doesn't
+become free because a tape exists. It either stays in the host loop, or
+someone writes it out for a fixed pattern and proves the copy.
+
+Stage 6 is where batching had its best chance with records.
+`get_attrs_and_remainder` absorbs `re.Scanner` and all four of its handlers
+into one crossing for the whole attribute string, and `OListProcessor.get_items`
+takes a whole list block at once. Neither was enough work. Replaying the
+inputs one core and one extension run actually produced, table splitting ran
+at **7.07x** and detab at **1.20x**, while list items ran at **0.37x** and
+attribute lists at **0.20x**. The generated Python data runtime walks every
+record field twice, once to validate the tape and once to build dicts, and
+then the shim turns dicts into the tuples or plain strings the library wants.
+An attribute string in the documentation averages 15 characters. There's no
+reading of those numbers where a record list is the right boundary for it.
+
+Stage 7 moves the text-returning match family and the two codepoint nodes
+that are really text plus indices. `SimpleTextInlineProcessor`,
+`EscapeInlineProcessor`, the deprecated simple-text pattern, and both
+unescape match consumers take a tape with the groups and spans, while the
+host still runs its own pattern. I didn't count the element-returning
+`handleMatch` methods as moved. A record can carry a tag and some text, but
+it still can't hold an element, its attributes as a tree, or the
+`AtomicString` and stash work around it, and abi.md already says a tape can
+carry text computation inside such a shim without moving the node itself.
+
+### Eight codepoint nodes became two
+
+Substring ranges and match spans made two of the eight straightforward, and
+the other six weren't really waiting on an index type.
+
+- **Moved:** `InlineProcessor.__findPlaceholder` runs the stored pattern in
+  the shim from the codepoint index and crosses with the match, so a replaced
+  pattern still works. `DelimiterProcessor.is_break` takes one placeholder as
+  a codepoint range, which is the shape ranges suit, since Python slices a
+  few codepoints instead of a suffix.
+- **Still host work:** the two `_HTMLParser` methods delegate to the standard
+  library and call `handle_data`. `HTMLExtractor.line_offset` and
+  `check_for_whole_start_tag` would each slice the rest of the document in
+  Python on every cache extension or tag check, and the tag check's
+  identity-keyed set of unclosed positions is what keeps it from going
+  quadratic. `find_code_spans` needs a mutable dict of run lists, and
+  `_isLinkScanned` is an identity cache by design.
+
+`__makePlaceholder` also moved through a pair, because it sits beside the
+placeholder search in the ledger. It's a useful control: 4,566 replayed calls
+ran at about upstream speed through the native pair bridge, which says the
+stage-7 problem is tape construction in Python rather than crossing as such.
+
+### The crossings account for the loss
+
+I counted crossings in a separate, untimed run of each workload, since a
+counter inside the bench would have taxed the chatty stages for measuring
+them. There were no fallbacks from the new kernels in either documentation
+run.
+
+- **Core documentation:** stage 5 made 102 new crossings, and stage 6 made
+  353. Stage 7 made 5,086, of which `__findPlaceholder` and
+  `__makePlaceholder` were 2,308 each, with 102 break checks and 15 other
+  match calls. The placeholder search replayed at **0.04x** (34.316 ms
+  against 1.437 ms for 4,566 captured calls), roughly 7 microseconds of
+  extra tape work per call even when the replay keeps everything hot.
+- **Ten extensions:** stage 5 made 1,617 crossings, mostly 1,407 table rows
+  that each repaid their crossing many times over. Stage 7 made 6,541, and
+  the extra 4,622 over stage 6 are again placeholder searches, placeholder
+  names, and break checks rather than table or list work.
+- **The break check didn't pay either.** Its replay ran at **0.16x**, because
+  the shim converts the receiver's set to a list and the wrapper slices and
+  encodes the range for a test that upstream does with `startswith` and a
+  set lookup. Escape handling has the same shape in miniature, since
+  `ESCAPED_CHARS` crosses as a string list on every call because extensions
+  append to it.
+
+The conclusion I'd carry forward is narrow. These types express nodes the
+old ABI couldn't, and the parity and upstream suites say the expressions are
+right. In Python, though, a record or a match should cross only when the
+kernel replaces a loop the host would otherwise run thousands of times, and
+Markdown's placeholder search isn't that loop. Collapsing
+`__processPlaceholders` would be, but that caller builds elements and sits
+in a recursion cycle, so the boundary that would make this fast is still the
+element protocol the pilot hasn't justified.
+
+### Gaps the kernels had to work around
+
+Three shapes in the record stage don't quite exist yet, and the pilot notes
+them rather than waiting for another lane's work. Attribute lists return a
+list of tuples beside a remainder, while ordered list items return a list
+beside `STARTSWITH`. A record can't hold a list, so the remainder rides as a
+final record with no key and the start number rides on the first item. The
+tuple record form is the shape attribute lists genuinely want, since upstream
+returns tuples from three handlers and a list from the fourth, a distinction
+the kernel now carries in a kind field. A tuple form would remove the dict
+conversion, although these numbers suggest it wouldn't rescue a 15-character
+attribute string unless decoding also left the Python runtime.
+
+Unicode stays where the interpreter's tables are. List markers return the
+block to upstream when a non-ASCII character sits where a digit could,
+unescape does the same for Unicode digits and surrogates, and
+`get_class_and_title` didn't move at all because `lower` and `capitalize` are
+the computation. Lone surrogates, replaced fixed patterns, subclasses, and
+arguments whose exceptions would change all keep upstream as well.
+
+### How the timing compares with v0.7.0
+
+The method is the v0.7.0 one where it can be: the same pinned upstream
+commit, 68 documentation files, ten extensions, and delimiter document, all
+stages in one process with the order reversed on alternate rounds, medians
+of seven rounds for the documentation runs, and output checked against
+upstream before timing. Python 3.14, Linux x86-64, Alien `-O2`, and
+`CC=/nonexistent/cc` also carry over, as does the shared, unpinned host.
+
+It isn't identical in two ways worth stating. Three more stages now interleave
+in that process, so cache and thermal conditions aren't the v0.7.0 conditions,
+and the published v0.7.0 absolutes came from an earlier run under different
+load. That's why stage 4 reruns here as the bridge. The node timings are also
+new: the harness captures the real inputs from one core and one extension run
+and replays them, with repeats noted in `bench.json`, instead of timing a
+synthetic row that could flatter either side.
 
 ## Choosing the Repository
 
@@ -281,7 +449,7 @@ CC=/nonexistent/cc "$ALIEN_DIR/build/alien-run" \
 ```
 
 Pass `--markdown-dir` to use a checkout you already have. The run prints the static scan,
-builds `markdown_kernels` (17,840 B object, 63,672 B `.abi3.so`), checks parity against
-the original functions, runs the upstream suite at stage 4, prints the
-NormalizeWhitespace number on its own, and writes
-`scan.json` and `bench.json` into the output directory.
+builds `markdown_kernels` (31,688 B object, 91,856 B `.abi3.so`), checks parity against
+the original functions, runs the upstream suite at stage 7, prints the
+NormalizeWhitespace number on its own, and writes stages 0 to 7, crossing
+counts, and replayed node timings into `bench.json` beside `scan.json`.

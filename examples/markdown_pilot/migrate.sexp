@@ -113,6 +113,50 @@
       (c-name "parse_bool")
       (params (src str) (fail i64) (preserve i64))
       (return i64))
+    (fn "block_detab"
+      (c-name "block_detab")
+      (params (src str) (width i64))
+      (return (pair str-out str-out)))
+    (fn "table_split"
+      (c-name "table_split")
+      (params (src str))
+      (return str-list-out))
+    (fn "get_items"
+      (c-name "get_items")
+      (params (src str) (tab i64) (ol i64))
+      (return (record-list Item (text str) (starts (optional str)))))
+    (fn "attrs_and_remainder"
+      (c-name "attrs_and_remainder")
+      (params (src str))
+      (return (record-list Attr (key (optional str)) (value (optional str)) (kind i64))))
+    (fn "simple_text_inline"
+      (c-name "simple_text_inline")
+      (params (m match))
+      (return (record Handle (ok bool) (text (optional str)) (start i64) (end i64))))
+    (fn "simple_text_pattern"
+      (c-name "simple_text_pattern")
+      (params (m match))
+      (return (record Handle (ok bool) (text (optional str)) (start i64) (end i64))))
+    (fn "escape_inline"
+      (c-name "escape_inline")
+      (params (m match) (chars str-list))
+      (return (record Handle (ok bool) (text (optional str)) (start i64) (end i64))))
+    (fn "unescape_match"
+      (c-name "unescape_match")
+      (params (m match))
+      (return (record Handle (ok bool) (text (optional str)) (start i64) (end i64))))
+    (fn "find_placeholder"
+      (c-name "find_placeholder")
+      (params (m match) (index i64))
+      (return (record Handle (ok bool) (text (optional str)) (start i64) (end i64))))
+    (fn "is_break"
+      (c-name "is_break")
+      (params (src substr) (breaks str-list))
+      (return bool))
+    (fn "make_placeholder"
+      (c-name "make_placeholder")
+      (params (count i64))
+      (return (pair str-out str-out)))
     (fn "normalize_whitespace"
       (c-name "normalize_whitespace")
       (params (lines str-list) (tab i64))
