@@ -12,13 +12,60 @@ migrated 26 of them, so this file accounts for the other 204. I've ordered the g
 how many nodes each gap blocks, and the two groups worth building first say so where
 they appear.
 
-This is the pilot's record, not a current ABI list. String lists and pairs
-have since landed, and `NormalizeWhitespace.run` now runs through them at 1.10x
-end to end through Python, as [the pilot report](pilot-markdown.md) describes.
-The other nodes in those two groups mostly need something else as well, so I
-haven't rewritten their reasons as if a type alone had unlocked them. The
-scanner also returns the whole graph now and separates `call_wave` from the
-conservative waves used here.
+## Current state after v0.8.0
+
+The groups below are still the pilot's record, with the first reason each node
+stopped at the time. This section is the only part I've updated, because
+rewriting those reasons would hide which gap actually mattered. Sixteen of the
+204 nodes have since moved in the v0.8.0 rerun, on top of
+`NormalizeWhitespace.run` in v0.7.0, which brings the pilot to 43 of 230.
+Moving a node didn't always help, and
+[the pilot report](pilot-markdown.md) keeps the slower stages in view.
+
+- **Codepoint indices, 2 of 8:** `InlineProcessor.__findPlaceholder` takes a
+  match tape from a pattern the shim runs at the codepoint index, and
+  `DelimiterProcessor.is_break` takes one placeholder as a substring range.
+  The two `_HTMLParser` methods still delegate to the standard library.
+  `line_offset` and `check_for_whole_start_tag` keep identity-keyed caches,
+  and a range would make Python slice the document suffix on each extension
+  or tag check. `find_code_spans` needs a mutable dict of run lists, while
+  `_isLinkScanned` is an identity cache by design.
+- **Match consumers, 5 of the 78-node object group:** the two simple-text
+  handlers, `EscapeInlineProcessor.handleMatch`, and both unescape match
+  consumers now take groups and spans. Element-returning handlers don't count
+  as moved, since a flat record still can't hold an element tree, and the
+  shifted-match accessors would re-encode the whole match on every read.
+  `get_class_and_title` needs Unicode case work, the smarty handler stores
+  through the stash, and footnote and wikilink handlers mutate receiver
+  state or call a configured builder.
+- **Lists, 3 more of 10:** `TableProcessor._split` and
+  `OListProcessor.get_items` moved, as did `_handle_key_value` inside the
+  attribute scanner. `is_block_level` isn't unlocked in any useful sense,
+  since its mutable list would cross on each of thousands of calls and
+  `lower` needs Unicode. Variable numeric lists, config dicts, nested
+  token lists, and the metadata dict account for the rest.
+- **Second returns, 6 of 10:** `BlockProcessor.detab`,
+  `InlineProcessor.__makePlaceholder`, the three remaining attribute
+  handlers, and `get_attrs_and_remainder` moved. The three `evalId` methods
+  still need Unicode lower, and `_getMeta` reads optional metadata that
+  callers can replace.
+
+Two shapes still don't exist, and the record stage had to work around both.
+A record can't hold a list beside a scalar, so an attribute remainder rides
+as a final record and an ordered list's start number rides on its first item.
+Attribute lists now use the tuple record form that landed later on
+2026-12-31, although the kind field stayed, because upstream returns tuples
+from three handlers and a list from the fourth and a tuple list can't say
+that on its own. With native encode and decode beside it, the node went from
+0.20x to 1.87x on captured inputs, and stage 6 reached 1.00x core and 1.02x
+with extensions. The placeholder search is still a bad crossing at 0.18x.
+
+The remaining groups haven't changed in substance. Mutable receivers,
+registry dispatch, element trees, general dicts and sets, the host's own
+work, and nodes with no computation still account for most of the log, and
+no data type in this release pretends to address them. The scanner also
+returns the whole graph now and separates `call_wave` from the conservative
+waves used here.
 
 
 ## No object or handle type: 78 nodes, 806 upstream lines
