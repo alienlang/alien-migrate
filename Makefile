@@ -20,7 +20,7 @@ PREFIX_SQ := $(subst ','\'',$(PREFIX))
 DESTDIR_SQ := $(subst ','\'',$(DESTDIR))
 CHECK_HEAD ?= HEAD
 
-.PHONY: build install uninstall clean install-hooks check test test-mcp
+.PHONY: build install uninstall clean install-hooks check test test-mcp test-host-versions
 
 # Compile the standalone native `build/alien-migrate` binary.
 build:
@@ -269,3 +269,14 @@ test-mcp: build
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" CC="$${CC:-cc}" \
 	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
 	  tests/test_mcp.aln
+
+# Run the bounded host-version probe with the hosts PYTHON3 and NODE name.
+# AM_HOST_PROBE selects node, python, or all (the default), and AM_EXPECT_NODE
+# plus AM_EXPECT_PYTHON make a leg fail when it was handed another version.
+test-host-versions: build
+	@set -eu; \
+	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" NODE="$${NODE:-node}" CC="$${CC:-cc}" \
+	AM_HOST_PROBE="$${AM_HOST_PROBE:-all}" \
+	AM_EXPECT_NODE="$${AM_EXPECT_NODE:-}" AM_EXPECT_PYTHON="$${AM_EXPECT_PYTHON:-}" \
+	  "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src \
+	  tests/test_host_versions.aln

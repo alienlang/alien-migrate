@@ -2,11 +2,19 @@
 
 ## At a Glance
 
-- Native Windows `.pyd` and `.node` builds do not ship yet, and the tool keeps failing closed for them. The pinned Alien compiler can cross-compile the kernel and several important bridge pieces to Win64 COFF, but it can't compile the generated Python or Node bridge as a whole.
+- Native Windows `.pyd` and `.node` builds do not ship yet, and the tool keeps failing closed for them. The pinned Alien compiler can cross-compile the kernel and several important bridge pieces to Win64 COFF, but it can't compile the generated Python or Node bridge as a whole. Upstream `main` at `7d86d29b43caa6daca13fdb2e2cfc35e7d191ab3` doesn't change that answer.
 - This isn't a linker problem that a `windows-latest` job could settle today. The bridge never becomes an object, so there's no `.pyd` or `.node` for Windows CI to load.
 - `--target wasm` and `pack --matrix` remain the supported paths for Windows users. The matrix path produces a verified Win64 COFF kernel object, not a loadable extension.
 
 The probe below used `alienlang/alien` at `4060d65450e1b006b1444548b70c2ed17afd9962`, which is the revision in `ALIEN_REV`. I built `examples/math_stats` and `examples/node_math` normally on Linux x86-64 first, because that gave me the exact generated bridges a user would get, then I compiled the kernel and each bridge for `x86-64-pc-windows-msvc` with the same compiler flags the build uses. Smaller probes then isolated each blocker that the first compiler error would otherwise have hidden. No Windows binary ran during this work, and nothing here claims otherwise.
+
+## Rechecked against upstream main
+
+I repeated the probe with a compiler built from `alienlang/alien` `main` at `7d86d29b43caa6daca13fdb2e2cfc35e7d191ab3`, rather than reading a feature list and hoping. The method was the one below: build `examples/math_stats` and `examples/node_math` normally on Linux x86-64 with the pinned toolchain, take the generated bridges a user actually gets, then compile the kernel and each bridge for `x86-64-pc-windows-msvc` with main's compiler and the flags `src/am_build.aln` uses. Smaller modules then isolated every blocker the first error would have hidden, and I ran each one against both compilers so the comparison didn't rely on memory.
+
+Nothing moved. Main refuses the Python bridge on the typed `PyBuffer` pointer in `PyObject_GetBuffer` and the Node bridge on the `u8` argument to `napi_create_boolean`, with the same messages the pinned compiler prints. Behind those first errors, `alloca-fixed`, a `:borrowed` parameter, static storage beside `extern-c`, `leaf-addr` as a value, and a mutable output pointer that isn't a `local-buf` all still refuse, and a second module still can't write through an `extern-data` address. The pieces that worked still work, and they didn't drift either: the kernel without `--hidden`, the `text_codec` library, a statics-only pointer table, a `__imp_` data load, and a `local-buf` output pointer each came out byte for byte identical to the pinned compiler's object. The generated bridges also kept the shape counted below, so this wasn't a smaller bridge passing a test the real one would fail.
+
+That settles the release question, and it doesn't earn a Windows-only emitter. I didn't recheck the link line, the import libraries, or a Windows runner, because there's still no bridge object for any of them to act on. The sections below describe the pinned probe and remain accurate for main, with the dates and package versions they name standing as they were when that probe checked them.
 
 ## What already works statically
 

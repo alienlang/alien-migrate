@@ -79,15 +79,31 @@ your repo today.
   original, and a bound, native, or evaluated JavaScript function have no
   definition site the driver can record. Neither does any JavaScript function
   when Node's inspector wouldn't open. A standalone `verify` still runs all
-  of them; `accept` won't guess which definition they were. That inspector
-  route has been tested on Node 22 only, so the Node 18+ prerequisite in the
-  README isn't a claim that JavaScript or Wasm acceptance was tested on Node
-  18, 20, or a later major. Definition sites also stop at line granularity,
-  because that's what a node's span knows. Definitions the scanner lists that
+  of them; `accept` won't guess which definition they were. Definition sites
+  also stop at line granularity, because that's what a node's span knows. Definitions the scanner lists that
   share a line refuse as ambiguous, but a same-line definition it doesn't
   list as a node can't trigger that refusal. A JavaScript function returned
   from inside a node's span and exported under that node's name can still look
   like the node itself.
+- **Host versions past the probe, and TypeScript acceptance on older
+  Node.** The proof path leans on host internals, so CI carries a bounded
+  version probe (`tests/test_host_versions.aln`) rather than trusting a green
+  build. On Linux x86-64 it runs plan, next, build, verify, bench, accept,
+  and status on Node 18, 20, and 22 for plain JavaScript and Wasm, including
+  the inspector definition site, an ES module callee that only V8 coverage
+  names, required JSON, a receiver, and a bound function that accept has to
+  refuse. Python gets 3.11, 3.12, 3.13, and 3.14, because code-object
+  identity starts at the 3.11 floor and startup modules and the bytecode
+  cache belong to each interpreter. That probe covers the proof path with a
+  small generated bridge, not every ABI shape on every version. It also
+  doesn't use TypeScript on older Node: a `.ts` file can only be its own
+  reference where Node strips types by default, which starts at 22.18, so
+  the full suite pins Node 22.18 or a later 22 across its three platforms.
+  Later Node majors, Python past 3.14, and the older hosts on AArch64 or
+  macOS aren't in the probe. The full suite keeps each runner's Python, so
+  don't read it as version evidence either. Free-threaded CPython still
+  fails closed at build time, since the bridge needs a GIL-enabled
+  interpreter.
 - **Several repos or several targets in one ledger.** One ledger describes
   one repo and one target (`python`, `node`, or `wasm`). Cross-repo calls
   are outside the static graph to begin with, and re-planning a ledger as a
