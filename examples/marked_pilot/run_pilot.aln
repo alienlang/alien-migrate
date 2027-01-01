@@ -1,13 +1,14 @@
 #!/usr/bin/env alien-run
-;;; examples/marked_pilot/run_pilot.aln -- Wave 0 and Wave 1 of markedjs/marked, end to end.
-;;; Fetches marked at a pinned commit, scans it with the static leaf-first scanner, builds the
-;;; generated Node-API slice, then stages baseline, Wave 0, chatty Wave 1, and collapsed trees
-;;; so upstream tests, spec parity, boundary crossings, and timings all compare like with like.
+;;; examples/marked_pilot/run_pilot.aln -- markedjs/marked through the data ABI, end to end.
+;;; Fetches marked at a pinned commit, scans and plans it with the ledger, builds the generated
+;;; Node-API slice, then stages baseline through ranges and data trees so upstream tests, spec
+;;; parity, boundary crossings, and timings all compare like with like.
 (import str :as s)
 (import sh :as sh)
 (import sjson :as j)
 (import am_build :as bld)
 (import am_scan :as scn)
+(import am_ledger :as led)
 
 ;; Parses --flag value pairs from argv into a string map.
 (def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
@@ -21,7 +22,7 @@
 (def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
   (if (has m k) (get m k) dflt))
 
-;; First half of the generated Node driver that stages and patches the four trees.
+;; Generated Node driver that stages, patches, tests, and times the trees, part 1 of 5.
 (def- driver-script-p1 () -> str
   (cat
     "'use strict';\n"
@@ -38,14 +39,52 @@
     "// the TypeScript wrapper that keeps the upstream signature. The original\n"
     "// JavaScript body stays in the tree as __js_<name>, so every wrapper that takes\n"
     "// a string can fall back to exactly what upstream did on a lone surrogate.\n"
-    "// String-returning wrappers test first, because they have always paid for that\n"
-    "// scan and the published timings include it. The numeric helpers take the other\n"
-    "// route: the bridge refuses lone surrogates loudly, so they call native code and\n"
-    "// catch only that refusal. An ordinary call therefore scans nothing extra, and\n"
-    "// a TypeError or any other RangeError still reaches the caller unchanged.\n"
+    "// The early string-returning wrappers test first, because they have always\n"
+    "// paid for that scan and their historical timings include it. Everything the\n"
+    "// data stages added takes the other route: the bridge refuses a lone surrogate\n"
+    "// in what it was actually sent, so the wrapper catches only that refusal and\n"
+    "// an ordinary call scans nothing extra in JavaScript.\n"
     "const GUARD = String.raw`const __loneSurrogate = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;`;\n"
-    "const REFUSAL = \"function __isLoneSurrogateRefusal(e: unknown) { return e instanceof RangeError && \" +\n"
-    "  \"e.message.startsWith('lone UTF-16 surrogate in string argument'); }\";\n"
+    "const SHIM = `\n"
+    "function __isLoneSurrogateRefusal(e: unknown) {\n"
+    "  return e instanceof RangeError &&\n"
+    "    (e.message.startsWith('lone UTF-16 surrogate in ') ||\n"
+    "     e.message.includes(': lone UTF-16 surrogate in '));\n"
+    "}\n"
+    "function __splitAt(src: string, at: number) {\n"
+    "  if (at <= 0 || at >= src.length) return false;\n"
+    "  const a = src.charCodeAt(at - 1), b = src.charCodeAt(at);\n"
+    "  return a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff;\n"
+    "}\n"
+    "function __window(src: string, start: number, size: number) {\n"
+    "  let end = Math.min(src.length, start + size);\n"
+    "  if (end < src.length && __splitAt(src, end)) end--;\n"
+    "  return end;\n"
+    "}\n"
+    "// A match tape needs the d flag for group spans, and marked's rules do not\n"
+    "// carry it. The clone comes from the current rule, so a replaced rule still\n"
+    "// decides the match, and the WeakMap keeps one clone per rule object. A\n"
+    "// stand-in with only an exec method, a subclass override, and a global or\n"
+    "// sticky rule whose lastIndex is state all return undefined here, which the\n"
+    "// wrappers read as \"run the upstream body instead\".\n"
+    "const __dRules = new WeakMap<object, RegExp>();\n"
+    "function __execD(rule: RegExp, src: string) {\n"
+    "  if (!(rule instanceof RegExp) || rule.exec !== RegExp.prototype.exec ||\n"
+    "      rule.global || rule.sticky) return undefined;\n"
+    "  let d = __dRules.get(rule);\n"
+    "  if (!d) {\n"
+    "    d = rule.flags.includes('d') ? rule : new RegExp(rule.source, rule.flags + 'd');\n"
+    "    __dRules.set(rule, d);\n"
+    "  }\n"
+    "  return d.exec(src);\n"
+    "}\n"
+    "// Auxiliary rules a kernel folded in as ASCII logic. Identity stays on the\n"
+    "// host: if a caller swapped one, the wrapper runs the upstream body rather\n"
+    "// than quietly using the rule the kernel was written against.\n"
+    "const __snap = { tableContent: __defaultOther.tableContent, slashPipe: __defaultOther.slashPipe,\n"
+    "  newLineCharGlobal: __defaultOther.newLineCharGlobal, nonSpaceChar: __defaultOther.nonSpaceChar,\n"
+    "  startingSpaceChar: __defaultOther.startingSpaceChar, endingSpaceChar: __defaultOther.endingSpaceChar };\n"
+    "`;\n"
     "const NODES = [\n"
     "  ['helpers.ts', 'isAsciiAlphanumeric', 'wave0',\n"
     "    'function isAsciiAlphanumeric(code: number) { return __native.is_ascii_alphanumeric(code); }'],\n"
@@ -78,9 +117,226 @@
     "  // crosses Node-API for every bracket count and entity character.\n"
     "  ['helpers.ts', 'findAutolinkEnd', 'final',\n"
     "    'export function findAutolinkEnd(link: string) { try { return __native.find_autolink_end(link); } catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_findAutolinkEnd(link); } }'],\n"
+    "  // Ranges replace three wrappers in place and add findCodeCloser beside\n"
+    "  // them. A window is the honest shape here: the kernel cannot find a\n"
+    "  // newline the shim did not send, so the shim sends a bounded prefix and\n"
+    "  // widens it only when the kernel says the answer may be past the end.\n"
+    "  ['helpers.ts', 'countUnmatchedClosing', 'ranges', `function countUnmatchedClosing(link: string, end: number, opening: string, closing: string) {\n"
+    "  if (!Number.isSafeInteger(end) || opening.length !== 1 || closing.length !== 1 ||\n"
+    "      opening.charCodeAt(0) > 127 || closing.charCodeAt(0) > 127) {\n"
+    "    return __js_countUnmatchedClosing(link, end, opening, closing);\n"))
+
+;; Generated Node driver that stages, patches, tests, and times the trees, part 2 of 5.
+(def- driver-script-p2 () -> str
+  (cat
+    "  }\n"
+    "  let hi = Math.max(0, Math.min(link.length, end));\n"
+    "  if (__splitAt(link, hi)) hi--;\n"
+    "  try { return __native.count_unmatched_range(link, 0, hi, opening, closing); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_countUnmatchedClosing(link, end, opening, closing); }\n"
+    "}`],\n"
+    "  ['helpers.ts', 'backtickRunLength', 'ranges', `export function backtickRunLength(src: string, pos: number): number {\n"
+    "  if (!Number.isSafeInteger(pos)) return __native.backtick_run_length(src, pos);\n"
+    "  if (pos < 0 || pos >= src.length || __splitAt(src, pos)) return 0;\n"
+    "  let size = 32;\n"
+    "  for (;;) {\n"
+    "    const end = __window(src, pos, size);\n"
+    "    let run;\n"
+    "    try { run = __native.backtick_run_range(src, pos, end, end >= src.length); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_backtickRunLength(src, pos); }\n"
+    "    if (run >= 0) return run;\n"
+    "    size *= 4;\n"
+    "  }\n"
+    "}`],\n"
+    "  ['helpers.ts', 'findCodeCloser', 'ranges', `export function findCodeCloser(src: string, pos: number, length: number): number {\n"
+    "  if (!Number.isSafeInteger(pos) || !Number.isSafeInteger(length) || length < 1) {\n"
+    "    return __js_findCodeCloser(src, pos, length);\n"
+    "  }\n"
+    "  let start = Math.max(0, Math.min(src.length, pos));\n"
+    "  if (__splitAt(src, start)) start++;\n"
+    "  if (start >= src.length) return -1;\n"
+    "  let size = 512;\n"
+    "  for (;;) {\n"
+    "    const end = __window(src, start, size);\n"
+    "    const complete = end >= src.length;\n"
+    "    let at;\n"
+    "    try { at = __native.find_code_closer_range(src, start, end, length, complete); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_findCodeCloser(src, pos, length); }\n"
+    "    if (at >= 0 || complete) return at;\n"
+    "    size *= 4;\n"
+    "  }\n"
+    "}`],\n"
+    "  ['Tokenizer.ts', 'firstLine', 'ranges', `function firstLine(src: string) {\n"
+    "  let size = 256;\n"
+    "  for (;;) {\n"
+    "    const end = __window(src, 0, size);\n"
+    "    let line;\n"
+    "    try { line = __native.first_line_range(src, 0, end, end >= src.length); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_firstLine(src); }\n"
+    "    if (line !== null) return line;\n"
+    "    size *= 4;\n"
+    "  }\n"
+    "}`],\n"
+    "  // Rule consumers keep the regex on the host. The shim runs the current\n"
+    "  // rule with the d flag and sends only the match, so a caller who replaced\n"
+    "  // the rule still decides what matches; a stand-in or a global rule falls\n"
+    "  // back to the upstream body, because its lastIndex is real state.\n"
+    "  ['helpers.ts', 'closesFence', 'data', `export function closesFence(line: string, fence: string, rules: typeof other) {\n"
+    "  const cap = __execD(rules.blockquoteFenceClose, line);\n"
+    "  if (cap === undefined || cap?.[1] === '' || (cap?.[1] && cap[1].charCodeAt(0) > 127) ||\n"
+    "      fence.charCodeAt(0) > 127) return __js_closesFence(line, fence, rules);\n"
+    "  try { const r = __native.closes_fence(cap, fence); return r === null ? undefined : r; }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_closesFence(line, fence, rules); }\n"
+    "}`],\n"
+    "  ['Tokenizer.ts', 'isListText', 'data', `function isListText(text: string, other: Rules['other'], lazyTable?: boolean) {\n"
+    "  if (lazyTable !== undefined && typeof lazyTable !== 'boolean') return __js_isListText(text, other, lazyTable);\n"
+    "  const cap = __execD(other.listTextInterrupt, text);\n"
+    "  if (cap === undefined) return __js_isListText(text, other, lazyTable);\n"
+    "  try { const r = __native.is_list_text(cap, lazyTable); return r === null ? undefined : r; }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_isListText(text, other, lazyTable); }\n"
+    "}`],\n"
+    "  ['Tokenizer.ts', 'isOrderedText', 'data', `function isOrderedText(line: string, other: Rules['other']) {\n"
+    "  const a = __execD(other.orderedListText, line);\n"
+    "  const b = a ? __execD(other.listInterruptsParagraph, line) : null;\n"
+    "  if (a === undefined || b === undefined) return __js_isOrderedText(line, other);\n"
+    "  try { return __native.is_ordered_text(a, b); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_isOrderedText(line, other); }\n"
+    "}`],\n"
+    "  ['Tokenizer.ts', 'expandIndent', 'data', `function expandIndent(line: string, column: number, other: Rules['other']) {\n"
+    "  if (!line.includes('\\\\t')) return line;\n"
+    "  if (!Number.isSafeInteger(column)) return __js_expandIndent(line, column, other);\n"
+    "  const cap = __execD(other.leadingSpaceTab, line);\n"
+    "  if (cap === undefined) return __js_expandIndent(line, column, other);\n"
+    "  try { return __native.expand_indent(cap, line, column); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_expandIndent(line, column, other); }\n"
+    "}`],\n"
+    "  ['Tokenizer.ts', 'tokenizeText', 'data', `export function tokenizeText(src: string, rule: RegExp, escaped: boolean) {\n"
+    "  const cap = __execD(rule, src);\n"
+    "  if (cap === undefined) return __js_tokenizeText(src, rule, escaped);\n"
+    "  try { const t = __native.text_token(cap, escaped); return t === null ? undefined : t; }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_tokenizeText(src, rule, escaped); }\n"
+    "}`],\n"
+    "  ['helpers.ts', 'splitCells', 'data', `export function splitCells(tableRow: string, count?: number) {\n"
+    "  if ((count !== undefined && (!Number.isSafeInteger(count) || count < 0)) ||\n"
+    "      other.tableContent !== __snap.tableContent || other.slashPipe !== __snap.slashPipe) {\n"
+    "    return __js_splitCells(tableRow, count);\n"
+    "  }\n"
+    "  try { return __native.split_cells(tableRow, count); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_splitCells(tableRow, count); }\n"
+    "}`],\n"
+    "  ['helpers.ts', 'scanLastPossibleEmStrongDelClosers', 'data', `function scanLastPossibleEmStrongDelClosers(src: string) {\n"
+    "  let c;\n"
+    "  try { c = __native.scan_closers(src); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_scanLastPossibleEmStrongDelClosers(src); }\n"
+    "  // The frame keeps the source itself, because later WeakMap lookups compare\n"))
+
+;; Generated Node driver that stages, patches, tests, and times the trees, part 3 of 5.
+(def- driver-script-p3 () -> str
+  (cat
+    "  // it against the pass they belong to. Only the indices crossed back.\n"
+    "  return { maskedSrc: src,\n"
+    "    lastPossibleEmStrongCloserIndex: { '*': c.star, _: c.under },\n"
+    "    lastPossibleDelCloserIndex: c.del };\n"
+    "}`],\n"
+    "  ['helpers.ts', 'buildCloserRunIndex', 'data', `function buildCloserRunIndex(src: string) {\n"
+    "  let runs;\n"
+    "  try { runs = __native.closer_runs(src); }\n"
+    "  catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return __js_buildCloserRunIndex(src); }\n"
+    "  const starts: { '*': number[], _: number[] } = { '*': [], _: [] };\n"
+    "  const suffix: { '*': number[], _: number[] } = { '*': [], _: [] };\n"
+    "  for (const run of runs) {\n"
+    "    const k = run.delim === 42 ? '*' : '_';\n"
+    "    starts[k].push(run.start);\n"
+    "    suffix[k].push(run.suffix);\n"
+    "  }\n"
+    "  return { closerRunStarts: starts, closerCharSuffix: suffix };\n"
+    "}`],\n"
     "];\n"
-    "const STAGES = ['baseline', 'wave0', 'chatty', 'final'];\n"
-    "const stageIndex = s => STAGES.indexOf(s);\n"
+    "// Methods carry their wrappers inside the class, because marked snapshots\n"
+    "// prototype identity to decide whether its default fast paths are safe. A\n"
+    "// wrapper bolted on after the class would look like a custom tokenizer.\n"
+    "const METHODS = [\n"
+    "  ['Tokenizer.ts', 'space', 'data', `  space(src: string) {\n"
+    "    const cap = __execD(this.rules.block.newline, src);\n"
+    "    if (cap === undefined) return this.__js_space(src);\n"
+    "    try { const t = __native.space_token(cap); return t === null ? undefined : t; }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_space(src); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Tokenizer.ts', 'hr', 'data', `  hr(src: string) {\n"
+    "    const cap = __execD(this.rules.block.hr, src);\n"
+    "    if (cap === undefined) return this.__js_hr(src);\n"
+    "    try { const t = __native.hr_token(cap); return t === null ? undefined : t; }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_hr(src); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Tokenizer.ts', 'escape', 'data', `  escape(src: string) {\n"
+    "    if (src.charCodeAt(0) !== 92) return;\n"
+    "    const cap = __execD(this.rules.inline.escape, src);\n"
+    "    if (cap === undefined) return this.__js_escape(src);\n"
+    "    try {\n"
+    "      const t: any = __native.escape_token(cap);\n"
+    "      if (t && t.text === null) t.text = undefined;\n"
+    "      return t === null ? undefined : t;\n"
+    "    } catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_escape(src); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Tokenizer.ts', 'br', 'data', `  br(src: string) {\n"
+    "    const first = src.charCodeAt(0);\n"
+    "    if (first !== 32 && first !== 92 && first !== 10) return;\n"
+    "    const cap = __execD(this.rules.inline.br, src);\n"
+    "    if (cap === undefined) return this.__js_br(src);\n"
+    "    try { const t = __native.br_token(cap); return t === null ? undefined : t; }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_br(src); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Tokenizer.ts', 'codespan', 'data', `  codespan(src: string) {\n"
+    "    if (src.charCodeAt(0) !== 96) return;\n"
+    "    const other = this.rules.other;\n"
+    "    if (other.newLineCharGlobal !== __snap.newLineCharGlobal ||\n"
+    "        other.nonSpaceChar !== __snap.nonSpaceChar ||\n"
+    "        other.startingSpaceChar !== __snap.startingSpaceChar ||\n"
+    "        other.endingSpaceChar !== __snap.endingSpaceChar) return this.__js_codespan(src);\n"
+    "    // WeakMap closer state and the default-rule identity check stay here,\n"
+    "    // because the kernel can see neither the tokenizer nor the rule object.\n"
+    "    const frame = this.rules.inline.code === defaultInlineCode ? activeCodeCloserHintFrame(this, src) : undefined;\n"
+    "    const runLength = frame ? backtickRunLength(src, 0) : 0;\n"
+    "    if (frame?.unclosed?.has(runLength)) return;\n"
+    "    const cap = __execD(this.rules.inline.code, src);\n"
+    "    if (cap === undefined || (cap && cap[2] === undefined)) return this.__js_codespan(src);\n"
+    "    if (!cap) {\n"
+    "      if (frame) (frame.unclosed ??= new Set()).add(runLength);\n"
+    "      return;\n"
+    "    }\n"
+    "    try { const t = __native.codespan_token(cap); return t === null ? undefined : t; }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_codespan(src); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Renderer.ts', 'checkbox', 'data', `  checkbox(token: Tokens.Checkbox) {\n"
+    "    if (typeof token?.checked !== 'boolean') return this.__js_checkbox(token);\n"
+    "    try { return __native.render_checkbox(token); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_checkbox(token); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Renderer.ts', 'tablerow', 'data', `  tablerow(token: Tokens.TableRow<ParserOutput>) {\n"
+    "    if (typeof token?.text !== 'string') return this.__js_tablerow(token);\n"
+    "    try { return __native.render_tablerow(token); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_tablerow(token); }\n"
+    "  }\n"
+    "`],\n"
+    "  ['Renderer.ts', 'codespan', 'data', `  codespan(token: Tokens.Codespan) {\n"
+    "    if (typeof token?.text !== 'string') return this.__js_codespan(token);\n"
+    "    try { return __native.render_codespan(token); }\n"
+    "    catch (e) { if (!__isLoneSurrogateRefusal(e)) throw e; return this.__js_codespan(token); }\n"
+    "  }\n"
+    "`],\n"
+    "];\n"
+    "const STAGES = ['baseline', 'wave0', 'chatty', 'final', 'ranges', 'data'];\n"
+    "const stageIndex = s => STAGES.indexOf(s);\n"))
+
+;; Generated Node driver that stages, patches, tests, and times the trees, part 4 of 5.
+(def- driver-script-p4 () -> str
+  (cat
     "\n"
     "function stageTree(stage) {\n"
     "  const tree = path.join(work, stage);\n"
@@ -100,30 +356,43 @@
     "    }\n"
     "  }\n"
     "  const byFile = new Map();\n"
+    "  const add = (file, entry) => {\n"
+    "    if (!byFile.has(file)) byFile.set(file, []);\n"
+    "    byFile.get(file).push(entry);\n"
+    "  };\n"
+    "  // A later stage may replace a wrapper in place, so the newest entry at or\n"
+    "  // before this stage wins and the declaration is renamed exactly once.\n"
+    "  const chosen = new Map();\n"
     "  for (const [file, name, first, wrapper] of NODES) {\n"
     "    if (stageIndex(first) > stageIndex(stage)) continue;\n"
-    "    if (!byFile.has(file)) byFile.set(file, []);\n"
-    "    byFile.get(file).push([name, wrapper]);\n"
+    "    chosen.set(file + ':' + name, [file, name, wrapper, false]);\n"
+    "  }\n"
+    "  for (const [file, name, wrapper, method] of chosen.values()) add(file, [name, wrapper, method]);\n"
+    "  for (const [file, name, first, wrapper] of METHODS) {\n"
+    "    if (stageIndex(first) <= stageIndex(stage)) add(file, [name, wrapper, true]);\n"
     "  }\n"
     "  for (const [file, nodes] of byFile) {\n"
     "    const fp = path.join(tree, 'src', file);\n"
     "    let text = fs.readFileSync(fp, 'utf8');\n"
-    "    for (const [name] of nodes) {\n"
-    "      const decl = new RegExp('(^|\\\\n)(export function|function) ' + name + '\\\\(');\n"
-    "      if (!decl.test(text)) throw new Error('declaration not found: ' + file + ' ' + name);\n"
-    "      text = text.replace(decl, '$1function __js_' + name + '(');\n"
+    "    for (const [name, wrapper, method] of nodes) {\n"
+    "      if (method) {\n"
+    "        const decl = new RegExp('(^|\\n)(  )' + name + '\\\\(');\n"
+    "        if (!decl.test(text)) throw new Error('method not found: ' + file + ' ' + name);\n"
+    "        text = text.replace(decl, (m, a, b) => a + wrapper + b + '__js_' + name + '(');\n"
+    "      } else {\n"
+    "        const decl = new RegExp('(^|\\n)(export function|function) ' + name + '\\\\(');\n"
+    "        if (!decl.test(text)) throw new Error('declaration not found: ' + file + ' ' + name);\n"
+    "        text = text.replace(decl, '$1function __js_' + name + '(');\n"
+    "      }\n"
     "    }\n"
-    "    const head = \"import * as __native from '../lib/native/marked_native.mjs';\\n\" + GUARD + '\\n' + REFUSAL + '\\n';\n"
+    "    const head = \"import * as __native from '../lib/native/marked_native.mjs';\\n\" +\n"
+    "      \"import { other as __defaultOther } from './rules.ts';\\n\" + GUARD + '\\n' + SHIM + '\\n';\n"
     "    const tail = '\\n// alien-migrate pilot wrappers (see docs/pilot-marked.md)\\n' +\n"
-    "      nodes.map(n => n[1]).join('\\n') + '\\n';\n"
+    "      nodes.filter(n => !n[2]).map(n => n[1]).join('\\n') + '\\n';\n"
     "    fs.writeFileSync(fp, head + text + tail);\n"
     "  }\n"
     "  return tree;\n"
-    "}\n"))
-
-;; Second half of the generated Node driver: tests, parity, crossings, and timing.
-(def- driver-script-p2 () -> str
-  (cat
+    "}\n"
     "function run(args, cwd) {\n"
     "  const r = spawnSync(node, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });\n"
     "  return r;\n"
@@ -138,7 +407,7 @@
     "// two files this pilot cannot run here, and the doc says so plainly.\n"
     "const UNIT = ['test/unit/Hooks.test.js', 'test/unit/instance.test.js', 'test/unit/Lexer.test.js',\n"
     "  'test/unit/marked.test.js', 'test/unit/demo.test.js'];\n"
-    "for (const stage of ['baseline', 'wave0', 'chatty', 'final']) {\n"
+    "for (const stage of STAGES) {\n"
     "  const r = run(['--test', '--test-reporter=tap', ...UNIT], trees[stage]);\n"
     "  const line = (r.stdout.match(/^# (?:tests|pass|fail) .*$/gm) || []).join('  ');\n"
     "  console.log('unit ' + stage + ': exit=' + r.status + '  ' + line.replaceAll('# ', ''));\n"
@@ -149,28 +418,40 @@
     "  }\n"
     "}\n"
     "\n"
-    "const parity = run([path.join(scriptDir, 'parity.mjs'), trees.baseline, trees.final,\n"
-    "  path.join(trees.final, 'lib', 'native', 'marked_native.mjs')], work);\n"
-    "process.stdout.write(parity.stdout);\n"
-    "if (parity.status !== 0) { console.log(parity.stderr); process.exit(1); }\n"
+    "// Spec parity runs on the ranges tree and again on the data tree, because\n"
+    "// a range that widened wrongly and a token that lost a field are different\n"
+    "// mistakes and one run at the end would not say which stage made it. The\n"
+    "// kernel differentials ride along in the same child.\n"
+    "for (const stage of ['ranges', 'data']) {\n"
+    "  console.log('parity ' + stage + ':');\n"
+    "  const parity = run([path.join(scriptDir, 'parity.mjs'), trees.baseline, trees[stage],\n"
+    "    path.join(trees[stage], 'lib', 'native', 'marked_native.mjs'), stage], work);\n"
+    "  process.stdout.write(parity.stdout);\n"
+    "  if (parity.status !== 0) { console.log(parity.stderr); process.exit(1); }\n"
+    "}\n"
     "\n"
     "\n"
     "// Instrumented copies count how often each wrapper crosses Node-API. The\n"
     "// timed trees stay clean, because a counter in the hot path would be one\n"
     "// more thing the numbers had to explain.\n"
-    "for (const stage of ['chatty', 'final']) {\n"
+    "for (const stage of ['chatty', 'final', 'ranges', 'data']) {\n"
     "  const tree = path.join(work, 'count-' + stage);\n"
-    "  fs.rmSync(tree, { recursive: true, force: true });\n"
+    "  fs.rmSync(tree, { recursive: true, force: true });\n"))
+
+;; Generated Node driver that stages, patches, tests, and times the trees, part 5 of 5.
+(def- driver-script-p5 () -> str
+  (cat
     "  fs.cpSync(trees[stage], tree, { recursive: true });\n"
     "  for (const f of fs.readdirSync(path.join(tree, 'src'))) {\n"
     "    if (!f.endsWith('.ts')) continue;\n"
     "    const fp = path.join(tree, 'src', f);\n"
     "    const text = fs.readFileSync(fp, 'utf8');\n"
-    "    const at = text.indexOf('// alien-migrate pilot wrappers');\n"
-    "    if (at < 0) continue;\n"
-    "    const tail = text.slice(at).replace(/__native\\.(\\w+)\\(/g,\n"
+    "    if (!text.includes('// alien-migrate pilot wrappers')) continue;\n"
+    "    // Method wrappers live inside their class, so the whole file counts.\n"
+    "    // A widened window is another crossing, and it shows up as one.\n"
+    "    const counted = text.replace(/__native\\.(\\w+)\\(/g,\n"
     "      '(globalThis.__c.$1 = (globalThis.__c.$1 || 0) + 1, __native.$1)(');\n"
-    "    fs.writeFileSync(fp, 'globalThis.__c = globalThis.__c || {};\\n' + text.slice(0, at) + tail);\n"
+    "    fs.writeFileSync(fp, 'globalThis.__c = globalThis.__c || {};\\n' + counted);\n"
     "  }\n"
     "  console.log('crossings ' + stage + ':');\n"
     "  const r = run([path.join(scriptDir, 'count.mjs'), tree, scriptDir], work);\n"
@@ -212,8 +493,11 @@
     "  console.log('timings written to ' + path.join(work, 'timings.json'));\n"
     "}\n"))
 
-;; Generated timing child, measuring one staged tree end to end through Node.
-(def- bench-script () -> str
+;; Generated Node driver that stages, patches, tests, and times the trees, whole.
+(def- driver-script () -> str
+  (cat (driver-script-p1) (driver-script-p2) (driver-script-p3) (driver-script-p4) (driver-script-p5)))
+;; Generated timing child, measuring one staged tree end to end through Node, part 1 of 1.
+(def- bench-script-p1 () -> str
   (cat
     "// One timing process for one staged tree. Everything is measured end to\n"
     "// end through Node, so string copying across Node-API and the shim guard\n"
@@ -255,6 +539,20 @@
     "  urls.push('https://example.com/' + 'a('.repeat(30) + i + ')))...');\n"
     "}\n"
     "\n"
+    "// New in this run, so neither has a v0.7.0 number to compare against: a\n"
+    "// long inline run whose code closers the range stage searches, and a\n"
+    "// document of the blocks the data stage tokenizes and renders.\n"
+    "let codeSrc = '';\n"
+    "for (let i = 0; i < 300; i++) {\n"
+    "  codeSrc += 'plain *emphasis* `code ' + i + '` and `` wider `` text \\\\` escaped words here. ';\n"
+    "}\n"
+    "const codePos = [];\n"
+    "for (let at = codeSrc.indexOf('`'), i = 0; at !== -1; at = codeSrc.indexOf('`', at + 1), i++) if (i % 7 === 0) codePos.push(at);\n"
+    "let tables = '';\n"
+    "for (let i = 0; i < 200; i++) {\n"
+    "  tables += '- [x] done ' + i + '\\n- [ ] open \\\\! item\\n\\n| A | B | C |\\n| --- | :-: | ---: |\\n' +\n"
+    "    '| x ' + i + ' | `c < d` | a \\\\| b |\\n| e | f &#169; | g |\\n\\n---\\n\\nline one  \\nline two\\n\\n';\n"
+    "}\n"
     "const bigEscape = '<p class=\"lead\">Welcome & enjoy \"marked\" in <b>Node.js</b>: x < y && y > z, entities &#169; &copy;!</p>\\n'.repeat(700);\n"
     "const bigDecode = 'Text &#169; &#x48;&#105; &copy; & bare &#x1F600; &#0; ordinary words here. '.repeat(900);\n"
     "function time(fn, iterations) {\n"
@@ -275,6 +573,8 @@
     "  escapes43k: [() => marked.parse(esc).length, 25],\n"
     "  findAutolinkEnd400: [() => urls.reduce((a, u) => a + helpers.findAutolinkEnd(u), 0), 400],\n"
     "  escapeBig: [() => helpers.escapeHtmlEntities(bigEscape, true).length, 200],\n"
+    "  tablesLists: [() => marked.parse(tables).length, 25],\n"
+    "  codeCloser: [() => codePos.reduce((a, p) => a + helpers.findCodeCloser(codeSrc, p + 1, 1), 0), 50],\n"
     "  decodeBig: [() => helpers.decodeNumericCharacterReferences(bigDecode).length, 200],\n"
     "};\n"
     "for (const [fn, n] of Object.values(jobs)) for (let i = 0; i < 25; i++) fn();\n"
@@ -282,8 +582,11 @@
     "for (const [name, [fn, n]] of Object.entries(jobs)) out[name] = time(fn, n);\n"
     "console.log(JSON.stringify(out));\n"))
 
-;; Generated parity child covering upstream spec inputs and kernel differentials.
-(def- parity-script () -> str
+;; Generated timing child, measuring one staged tree end to end through Node, whole.
+(def- bench-script () -> str
+  (cat (bench-script-p1)))
+;; Generated parity child covering upstream spec inputs and kernel differentials, part 1 of 3.
+(def- parity-script-p1 () -> str
   (cat
     "// Parity that the unit tests do not reach: every upstream spec input parsed\n"
     "// by both trees, plus seeded differential checks of the kernels themselves.\n"
@@ -362,6 +665,147 @@
     "    eq('backtickRunLength', h.backtickRunLength(t, p), n.backtick_run_length(t, p));\n"
     "  }\n"
     "}\n"
+    "// Ranges and data, against the upstream bodies rather than a restatement.\n"
+    "// Long lines and long runs force windows to widen, astral characters sit\n"
+    "// on window edges, and a run cut by a window must not pass as exact.\n"
+    "const stage = process.argv[5] || 'data';\n"
+    "const longStrs = ['x'.repeat(3000) + '\\nnext', '\\u{1F600}'.repeat(200) + '\\nn',\n"
+    "  '`'.repeat(200) + 'x', 'a'.repeat(1500) + ' `` ' + 'b'.repeat(1500) + ' `` end',\n"
+    "  'a'.repeat(510) + '`x`', '\\u00e9'.repeat(300) + '\\nn', '('.repeat(400) + ')'.repeat(300)];\n"
+    "for (const t of [...strs, ...longStrs]) {\n"
+    "  const e = t.indexOf('\\n');\n"
+    "  eq('firstLineRange', e < 0 ? t : t.slice(0, e), n.first_line_range(t, 0, t.length, true));\n"
+    "  for (const p of [0, 1, 3, 255, 256, 511, t.length - 1, t.length, -1]) {\n"
+    "    eq('backtickRange', h.backtickRunLength(t, p), fh.backtickRunLength(t, p));\n"
+    "    for (const len of [1, 2, 3]) {\n"
+    "      eq('findCodeCloser', h.findCodeCloser(t, p, len), fh.findCodeCloser(t, p, len));\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "eq('findCodeCloserFractional', h.findCodeCloser('a `x`', 1.5, 1), fh.findCodeCloser('a `x`', 1.5, 1));\n"
+    "eq('findCodeCloserAstral', h.findCodeCloser('\\u{1F600}`x`', 1, 1), fh.findCodeCloser('\\u{1F600}`x`', 1, 1));\n"
+    "if (stage === 'data') {\n"
+    "  const rulesB = await import(path.join(baseline, 'src', 'rules.ts'));\n"
+    "  const rows = ['', '|', '| a | b |', 'a|b\\\\|c|d', '|  | x |  |', 'x'.repeat(500) + '|' + 'y'.repeat(500),\n"
+    "    '| \\\\u00a0 | \\u{1F600} |', 'a\\\\\\\\|b', 'a\\\\\\\\\\\\|b', '\\t a \\t| b'];\n"))
+
+;; Generated parity child covering upstream spec inputs and kernel differentials, part 2 of 3.
+(def- parity-script-p2 () -> str
+  (cat
+    "  for (let i = 0; i < 600; i++) {\n"
+    "    let r = '';\n"
+    "    const k = Math.floor(rnd() * 10);\n"
+    "    for (let j = 0; j < k; j++) r += ['a', ' | ', '\\\\|', '\\\\\\\\|', '  ', '\\t', 'x y', '\\u00e9', ''][Math.floor(rnd() * 9)];\n"
+    "    rows.push(r);\n"
+    "  }\n"
+    "  for (const r of rows) {\n"
+    "    for (const c of [undefined, 0, 1, 2, 5]) {\n"
+    "      eq('splitCells', JSON.stringify(h.splitCells(r, c)), JSON.stringify(fh.splitCells(r, c)));\n"
+    "    }\n"
+    "  }\n"
+    "  for (const t of strs) {\n"
+    "    for (const f of ['```', '~~~', '`````']) {\n"
+    "      eq('closesFence', String(h.closesFence(t, f, rulesB.other)),\n"
+    "        String(fh.closesFence(t, f, rulesB.other)));\n"
+    "    }\n"
+    "  }\n"
+    "  // Internal rule consumers, through the current rules with the d flag the\n"
+    "  // shim adds. The expected side is the upstream expression on the same\n"
+    "  // match, which is what catches a tape read at the wrong offset.\n"
+    "  const D = r => new RegExp(r.source, r.flags.includes('d') ? r.flags : r.flags + 'd');\n"
+    "  for (const t of strs) {\n"
+    "    const cap = D(rulesB.other.listTextInterrupt).exec(t);\n"
+    "    for (const lazy of [undefined, false, true]) {\n"
+    "      const want = !cap || (lazy && cap[0] === '|');\n"
+    "      const got = n.is_list_text(cap, lazy);\n"
+    "      eq('isListText', String(want), String(got === null ? undefined : got));\n"
+    "    }\n"
+    "    eq('isOrderedText', String(rulesB.other.orderedListText.test(t) &&\n"
+    "        !rulesB.other.listInterruptsParagraph.test(t)),\n"
+    "      String(n.is_ordered_text(D(rulesB.other.orderedListText).exec(t),\n"
+    "        D(rulesB.other.listInterruptsParagraph).exec(t))));\n"
+    "    if (t.includes('\\t')) {\n"
+    "      for (const col of [0, 1, 3]) {\n"
+    "        eq('expandIndent', t.replace(rulesB.other.leadingSpaceTab, ws => h.expandTabs(ws, col)),\n"
+    "          n.expand_indent(D(rulesB.other.leadingSpaceTab).exec(t), t, col));\n"
+    "      }\n"
+    "    }\n"
+    "    // Closer indices are checked for shape here and for meaning by the\n"
+    "    // delimiter documents below, because the scan itself is not exported.\n"
+    "    const runs = n.closer_runs(t);\n"
+    "    eq('closerRunsSorted', 'true', String(runs.every((r, i) =>\n"
+    "      i === 0 || runs[i - 1].delim < r.delim || runs[i - 1].start < r.start)));\n"
+    "  }\n"
+    "  eq('scanClosers', JSON.stringify({ star: 4, under: 8, del: 13 }),\n"
+    "    JSON.stringify(n.scan_closers('a *b* _c_ ~~d~~')));\n"
+    "  eq('closerRuns', JSON.stringify([{ delim: 42, start: 1, suffix: 3 },\n"
+    "      { delim: 42, start: 4, suffix: 2 }, { delim: 95, start: 8, suffix: 3 },\n"
+    "      { delim: 95, start: 11, suffix: 2 }]),\n"
+    "    JSON.stringify(n.closer_runs('a* b** c_ d__')));\n"
+    "  // Token methods and custom rules through real lexers from both trees.\n"
+    "  // Replaced rules, a stand-in exec object, and a global rule must all\n"
+    "  // answer as upstream does, because only the first may cross.\n"
+    "  const LexerB = (await import(path.join(baseline, 'src', 'Lexer.ts')))._Lexer;\n"
+    "  const LexerA = (await import(path.join(final, 'src', 'Lexer.ts')))._Lexer;\n"
+    "  const RendererB = (await import(path.join(baseline, 'src', 'Renderer.ts')))._Renderer;\n"
+    "  const RendererA = (await import(path.join(final, 'src', 'Renderer.ts')))._Renderer;\n"
+    "  const tokenCases = [\n"
+    "    ['space', '\\n\\n  \\nx'], ['space', 'x'], ['hr', '---\\n\\nx'], ['hr', '***\\n'],\n"
+    "    ['escape', '\\\\!x'], ['escape', 'x'], ['br', '  \\nx'], ['br', '\\\\\\nx'],\n"
+    "    ['codespan', '` x\\n y `z'], ['codespan', '``a ` b``'], ['codespan', '`  `'],\n"
+    "  ];\n"
+    "  for (const [m, src] of tokenCases) {\n"
+    "    eq('token-' + m, JSON.stringify(new LexerB().tokenizer[m](src)),\n"
+    "      JSON.stringify(new LexerA().tokenizer[m](src)));\n"
+    "  }\n"
+    "  for (const src of ['text &#169; more', 'plain', '<b>x']) {\n"
+    "    eq('inlineText', JSON.stringify(new LexerB().tokenizer.inlineText(src)),\n"
+    "      JSON.stringify(new LexerA().tokenizer.inlineText(src)));\n"
+    "  }\n"
+    "  const custom = [\n"
+    "    ['block', 'newline', /^(?:;+\\n?)+/, ';;\\n'],\n"
+    "    ['block', 'hr', /^(===+)(\\n+|$)/, '====\\n\\n'],\n"
+    "    ['inline', 'escape', /^\\\\(.)/, '\\\\q'],\n"
+    "    ['inline', 'escape', /^\\\\x/, '\\\\x'],\n"
+    "    ['inline', 'code', /^(`+)([^`]+)\\1/, '`custom`'],\n"
+    "    ['inline', 'text', /^[a-z ]+/, 'abc 123'],\n"
+    "  ];\n"
+    "  for (const [kind, name, rule, src] of custom) {\n"
+    "    for (const [label, make] of [['replaced', r => r],\n"
+    "        ['standin', r => ({ exec: s => r.exec(s) })],\n"
+    "        ['global', r => new RegExp(r.source, r.flags + 'g')]]) {\n"
+    "      const a = new LexerB(), b = new LexerA();\n"
+    "      a.tokenizer.rules = { ...a.tokenizer.rules,\n"
+    "        [kind]: { ...a.tokenizer.rules[kind], [name]: make(rule) } };\n"
+    "      b.tokenizer.rules = { ...b.tokenizer.rules,\n"
+    "        [kind]: { ...b.tokenizer.rules[kind], [name]: make(rule) } };\n"
+    "      const method = { newline: 'space', hr: 'hr', escape: 'escape', code: 'codespan', text: 'inlineText' }[name];\n"
+    "      eq('custom-' + label + '-' + name, JSON.stringify(a.tokenizer[method](src)),\n"
+    "        JSON.stringify(b.tokenizer[method](src)));\n"
+    "    }\n"
+    "  }\n"
+    "  eq('renderCodespan', new RendererB().codespan({ type: 'codespan', raw: '`a<b`', text: 'a<b & \"c\"' }),\n"
+    "    new RendererA().codespan({ type: 'codespan', raw: '`a<b`', text: 'a<b & \"c\"' }));\n"
+    "  eq('renderCheckbox', new RendererB().checkbox({ checked: true }), new RendererA().checkbox({ checked: true }));\n"
+    "  eq('renderCheckboxOff', new RendererB().checkbox({ checked: false }), new RendererA().checkbox({ checked: false }));\n"
+    "  eq('renderTablerow', new RendererB().tablerow({ text: '<td>x</td>\\n' }),\n"
+    "    new RendererA().tablerow({ text: '<td>x</td>\\n' }));\n"
+    "  // Delimiters, tables with escaped pipes, task lists, and lazy list lines\n"
+    "  // at document level, where the closer index and rule consumers live.\n"))
+
+;; Generated parity child covering upstream spec inputs and kernel differentials, part 3 of 3.
+(def- parity-script-p3 () -> str
+  (cat
+    "  for (const md of ['*a **b* c** _d __e_ f__ ~~g~~ ' + '*'.repeat(40) + 'x' + '*'.repeat(17),\n"
+    "      '- a\\n  continued | pipe\\n1. ordered\\n2. next\\n\\n> ```\\n> code\\n> ```\\n',\n"
+    "      '| a | b |\\n| - | - |\\n| x \\\\| y | z |\\n\\n- [x] done\\n- [ ] open\\n\\n---\\n',\n"
+    "      'a\\t- tabbed\\n\\t- nested\\titem\\n\\n1.\\tordered tab\\n']) {\n"
+    "    eq('dataDoc', new before().parse(md), new after().parse(md));\n"
+    "    eq('dataDocPedantic', new before({ pedantic: true }).parse(md),\n"
+    "      new after({ pedantic: true }).parse(md));\n"
+    "    eq('dataDocNoGfm', new before({ gfm: false }).parse(md), new after({ gfm: false }).parse(md));\n"
+    "  }\n"
+    "}\n"
     "// The crossing itself, shown rather than asserted. The generated bridge now\n"
     "// refuses a lone surrogate instead of replacing it, so the guard is what keeps\n"
     "// exact upstream behavior rather than what prevents silent corruption.\n"
@@ -372,7 +816,7 @@
     "if (!loneNative.startsWith('RangeError:')) { console.log('unguarded native accepted a lone surrogate: ' + loneNative); process.exit(1); }\n"
     "console.log('lone surrogate, JS escape ' + JSON.stringify(h.escapeHtmlEntities(lone, true)) +\n"
     "  ' vs unguarded native ' + loneNative);\n"
-    "console.log('lone surrogate, guarded final tree ' +\n"
+    "console.log('lone surrogate, guarded ' + stage + ' tree ' +\n"
     "  JSON.stringify(new after().parse('a\\uD800< b\\n')) + ' vs baseline ' +\n"
     "  JSON.stringify(new before().parse('a\\uD800< b\\n')));\n"
     "// Every string-taking wrapper owes upstream an answer here, not just the\n"
@@ -406,6 +850,21 @@
     "  () => fh.findAutolinkEnd('www.example.com/a\\uD800)'));\n"
     "surrogateEq('findAutolinkEnd-bracket', h.findAutolinkEnd('www.example.com/a\\uD800]'),\n"
     "  () => fh.findAutolinkEnd('www.example.com/a\\uD800]'));\n"
+    "// A surrogate past the first line, inside a token, and in a table cell.\n"
+    "// The range stage never sends the first one, while the match and record\n"
+    "// stages get refused and fall back to the upstream body.\n"
+    "for (const [label, md] of [['past-first-line', '- item\\n- next a\\uD800 b\\n'],\n"
+    "    ['long-line', '- ' + 'x'.repeat(600) + '\\uD800\\n- next\\n'],\n"
+    "    ['codespan', 'a `x\\uD800y` b'], ['table', '| a\\uD800 | b |\\n| - | - |\\n| x | y |\\n'],\n"
+    "    ['delimiters', '*a\\uD800b* and ~~c\\uD800~~'], ['task', '- [x] a\\uD800\\n']]) {\n"
+    "  surrogateEq(label, new before().parse(md), () => new after().parse(md));\n"
+    "}\n"
+    "surrogateEq('findCodeCloser', h.findCodeCloser('a\\uD800 `x`', 0, 1),\n"
+    "  () => fh.findCodeCloser('a\\uD800 `x`', 0, 1));\n"
+    "if (stage === 'data') {\n"
+    "  surrogateEq('splitCells', JSON.stringify(h.splitCells('| a\\uD800 | b |')),\n"
+    "    () => JSON.stringify(fh.splitCells('| a\\uD800 | b |')));\n"
+    "}\n"
     "// The numeric wrappers catch the bridge's refusal and nothing else, so a\n"
     "// fractional index still raises instead of quietly taking the JavaScript path.\n"
     "surrogateChecks++;\n"
@@ -417,8 +876,11 @@
     "console.log('kernel differential: ' + checks + ' checks, ' + bad + ' mismatches');\n"
     "if (mismatches || bad || surrogateBad) process.exit(1);\n"))
 
-;; Generated child that counts Node-API crossings in an instrumented tree.
-(def- count-script () -> str
+;; Generated parity child covering upstream spec inputs and kernel differentials, whole.
+(def- parity-script () -> str
+  (cat (parity-script-p1) (parity-script-p2) (parity-script-p3)))
+;; Generated child that counts Node-API crossings in an instrumented tree, part 1 of 1.
+(def- count-script-p1 () -> str
   (cat
     "// Counts boundary crossings in an instrumented tree, reusing the exact\n"
     "// workloads the timing child defines so the two cannot drift apart.\n"
@@ -429,8 +891,8 @@
     "const helpers = await import(path.join(tree, 'src', 'helpers.ts'));\n"
     "let src = fs.readFileSync(path.join(scriptDir, 'bench.mjs'), 'utf8');\n"
     "src = src.slice(src.indexOf('function section'), src.indexOf('function time'));\n"
-    "const w = new Function(src + '; return { doc, auto, esc, urls };')();\n"
-    "for (const k of ['doc', 'auto', 'esc']) {\n"
+    "const w = new Function(src + '; return { doc, auto, esc, urls, tables, codeSrc, codePos };')();\n"
+    "for (const k of ['doc', 'auto', 'esc', 'tables']) {\n"
     "  globalThis.__c = {};\n"
     "  marked.parse(w[k]);\n"
     "  const total = Object.values(globalThis.__c).reduce((a, b) => a + b, 0);\n"
@@ -439,8 +901,16 @@
     "globalThis.__c = {};\n"
     "for (const u of w.urls) helpers.findAutolinkEnd(u);\n"
     "console.log('  urls400: ' + Object.values(globalThis.__c).reduce((a, b) => a + b, 0) +\n"
+    "  ' crossings ' + JSON.stringify(globalThis.__c));\n"
+    "\n"
+    "globalThis.__c = {};\n"
+    "for (const p of w.codePos) helpers.findCodeCloser(w.codeSrc, p + 1, 1);\n"
+    "console.log('  codeCloser: ' + Object.values(globalThis.__c).reduce((a, b) => a + b, 0) +\n"
     "  ' crossings ' + JSON.stringify(globalThis.__c));\n"))
 
+;; Generated child that counts Node-API crossings in an instrumented tree, whole.
+(def- count-script () -> str
+  (cat (count-script-p1)))
 
 ;; Clones markedjs/marked at the pinned pilot commit, reusing an existing
 ;; checkout under the output directory so repeat runs stay offline.
@@ -477,6 +947,66 @@
                (str (j/jget-int d "skipped_files" 0)) " skipped\n"))
         0))))
 
+;; Nodes the ranges and data stages take, plus two the blocker list keeps on
+;; the host, so the ledger packets below show both halves of the decision.
+(def- ledger-nodes () -> (list str)
+  (list "src/Tokenizer.ts:firstLine" "src/helpers.ts:backtickRunLength"
+        "src/helpers.ts:findCodeCloser" "src/helpers.ts:countUnmatchedClosing"
+        "src/helpers.ts:closesFence" "src/Tokenizer.ts:isListText"
+        "src/Tokenizer.ts:isOrderedText" "src/Tokenizer.ts:expandIndent"
+        "src/Tokenizer.ts:skipNestedMarkers" "src/Tokenizer.ts:_Tokenizer.space"
+        "src/Tokenizer.ts:_Tokenizer.hr" "src/Tokenizer.ts:_Tokenizer.escape"
+        "src/Tokenizer.ts:_Tokenizer.br" "src/Tokenizer.ts:_Tokenizer.codespan"
+        "src/Tokenizer.ts:tokenizeText" "src/Renderer.ts:_Renderer.codespan"
+        "src/Renderer.ts:_Renderer.checkbox" "src/Renderer.ts:_Renderer.tablerow"
+        "src/Renderer.ts:_Renderer.paragraph" "src/helpers.ts:splitCells"
+        "src/helpers.ts:scanLastPossibleEmStrongDelClosers"
+        "src/helpers.ts:buildCloserRunIndex"))
+
+;; Prints one ledger packet headline per node, in the order given.
+(def- report-packets ((nd str) (repo str) (path str) (ids (list str))) -> i64
+    (!io !fs-ro !fs !exec !try)
+  (if (null ids)
+    0
+    (let ((r (led/next-work "python3" nd repo path (car ids))))
+      (if (not (at r 0))
+        (progn (print-err (cat "ledger packet failed: " (at r 1))) 1)
+        (let* ((d (at r 2))
+               (n (j/jget-map d "node" (make-map)))
+               (draft (j/jget-map d "draft" (make-map))))
+          (write-stdout
+            (cat "  packet " (car ids) ": call wave "
+                 (str (j/jget-int n "call_wave" 0)) " ("
+                 (j/jget-str n "wave_reason" "unknown") "), draft "
+                 (if (j/jget-bool draft "complete" nil) "complete" "incomplete") "\n"))
+          (report-packets nd repo path (cdr ids)))))))
+
+;; Plans the whole repository in the output directory, reads the packets the
+;; stage selection came from, and checks the frozen graph for drift. Nothing
+;; is accepted here: verify refuses a match export, and a method's receiver
+;; cannot cross, so the ledger tracks these nodes without recording proof it
+;; does not have.
+(def- report-ledger ((nd str) (repo str) (out-dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((path (sh/path-join out-dir "migration.sexp"))
+         (r (led/plan-ledger "node" "python3" nd repo path t nil)))
+    (if (not (at r 0))
+      (progn (print-err (cat "ledger plan failed: " (at r 1))) 1)
+      (let ((d (at r 2)))
+        (write-stdout
+          (cat "ledger: " (str (j/jget-int d "nodes" 0)) " nodes ("
+               (str (j/jget-int d "code_nodes" 0)) " code, "
+               (str (j/jget-int d "test_nodes" 0)) " test) across "
+               (str (j/jget-int d "call_waves" 0)) " call waves, at " path "\n"))
+        (let ((p (report-packets nd repo path (ledger-nodes))))
+          (if (not (fx= p 0))
+            p
+            (let ((st (led/status-ledger "python3" nd repo path)))
+              (if (not (at st 0))
+                (progn (print-err (cat "ledger status failed: " (at st 1))) 1)
+                (progn
+                  (write-stdout "ledger status: no drift, and no node accepted (see docs/pilot-marked.md)\n")
+                  0)))))))))
+
 ;; Builds the slice, writes the generated harnesses, and runs the driver.
 (def- build-and-run ((upstream str) (out-dir str) (adir str) (nd str)
                      (pilot-dir str) (rounds str)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -488,7 +1018,7 @@
       (let* ((info (at b 2))
              (_mk (sh/mkdir-p scripts))
              (_w1 (sh/write-atomic (sh/path-join scripts "driver.cjs")
-                                   (cat (driver-script-p1) (driver-script-p2)) nil))
+                                   (driver-script) nil))
              (_w2 (sh/write-atomic (sh/path-join scripts "bench.mjs") (bench-script) nil))
              (_w3 (sh/write-atomic (sh/path-join scripts "parity.mjs") (parity-script) nil))
              (_w4 (sh/write-atomic (sh/path-join scripts "count.mjs") (count-script) nil))
@@ -519,9 +1049,12 @@
         (if (not (fx= fc 0))
           fc
           (let ((sc (report-scan nd upstream)))
-            (if (fx= sc 0)
-              (build-and-run upstream out-dir adir nd pilot-dir rounds)
-              sc)))))))
+            (if (not (fx= sc 0))
+              sc
+              (let ((lg (report-ledger nd upstream out-dir)))
+                (if (fx= lg 0)
+                  (build-and-run upstream out-dir adir nd pilot-dir rounds)
+                  lg)))))))))
 
 ;; CLI entrypoint returning main's exit code.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)

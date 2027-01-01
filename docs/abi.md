@@ -559,9 +559,9 @@ didn't come out the same way.
   in scratch builds changed the token list by only about 1%, so neither was
   hiding a different answer. Every shape did work cleanly in the addon, but
   uniformity wasn't worth a 4x regression on tokens, so those numbers are now
-  the evidence for the routing below rather than the shipped result. Marked
-  hasn't been rerun, and its earlier 0.10x data stage shouldn't be updated by
-  guessing from these shapes.
+  the evidence for the routing below rather than the shipped result. Marked has since been rerun on the shipped combination, where its data
+  stage reached 0.22x beside the dated 0.10x first-codec result in
+  `docs/pilot-marked.md`, so nobody has to update it by guessing from these shapes.
 - **The shipped Node combination keeps the wins without paying for the rest.**
   I checked the close shapes on their own first. Substrings were roughly even
   for a 60-unit range and fell to 0.45x native speed at 60,000 units, so they

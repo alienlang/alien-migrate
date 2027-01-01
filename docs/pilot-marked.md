@@ -1,20 +1,28 @@
-# Pilot: markedjs/marked through Wave 1
+# Pilot: markedjs/marked through the data ABI
 
 This pilot took a real public TypeScript library,
 [markedjs/marked](https://github.com/markedjs/marked) at commit
 `91c6660ed7171f2170a164c160dc848feb71411a` (version 18.4.5, MIT), through
-Wave 0 and Wave 1 with the tool as it exists in v0.6.0. It lives in
-`examples/marked_pilot/`, and the runner fetches the upstream tree at that
+Wave 0 and Wave 1 with the tool as it exists in v0.6.0, and then ran it again
+through substring ranges, flat records, optionals, and host-run matches.
+It lives in `examples/marked_pilot/`, and the runner fetches the upstream tree at that
 exact commit rather than vendoring it.
 
 The short version is uncomfortable and useful in equal measure. Correctness
 was never the hard part, because every stage passed the same unmodified
-upstream tests. The hard part is that the generated Node ABI can express
-only a small slice of an ordinary library, and the slice it can express
-crosses the boundary so often, copying a string each time, that the
-migrated library runs slower than the JavaScript it replaced.
+upstream tests. The hard part hasn't changed as the ABI grew. More of the library can
+cross than before, tokens and matches included, but it crosses so often
+that the migrated library still runs slower than the JavaScript it
+replaced, and the newest stage runs slowest of all.
 
 ## At a Glance
+
+- **The data ABI, measured in place:** on the shipped codec, ranges ran at
+  **0.59x** on the 79 KB document and the full data stage at **0.22x**,
+  beside **0.50x** for v0.7.0. The 2026-12-31 first-host-codec run had put
+  those stages at **0.44x** and **0.10x**, and both sets stay below with
+  their crossing counts. Thirty-one nodes cross exactly, and I'd still keep
+  nearly all of them in TypeScript for speed.
 
 - **Seam collapse, measured on its own:** joining `findAutolinkEnd` to its
   already-migrated leaves made that seam **1.43x faster** (`0.324 ms` to
@@ -91,6 +99,292 @@ marked node was re-migrated through them here. `splitEscapedCells` looks like
 the obvious candidate, and the timing evidence below still says a borrowed
 string view would matter more. I didn't measure either claim in this lane, so
 the 0.50x whole-library result stands.
+
+## What the Data ABI Changed When Marked Ran Again (2026-12-31, First Host Codec)
+
+The promise from the last section was a measurement, and the measurement
+is worse than the one it replaced. I re-ran `firstLine` and its neighbours
+in place through substring ranges first, on their own stage, and only then
+moved the tokens and rule consumers the ledger and the blocker list said
+didn't need a callback. Ranges took the 79 KB document from **0.48x to
+0.44x** in this run. The data stage then took it to **0.10x**, beside the
+**0.50x** v0.7.0 published for the same document. Expressibility wasn't
+the problem this time. The generated data wrapper costs more per crossing
+than the string copy it saves, and marked crosses thousands of times.
+
+### At a glance for this run
+
+- **Whole library:** the 79 KB document ran at **0.10x** on the data
+  stage (`5.443 ms` to `53.768 ms`), autolinks at **0.11x**, escapes at
+  **0.11x**, and a new 29 KB tables-and-lists document at **0.06x**. The
+  ranges stage alone was **0.44x**, **0.50x**, **0.84x**, and **0.31x** on
+  those four, so neither stage is a speed recommendation for this library.
+- **The one large range win is against our own native strings.**
+  `findCodeCloser` over a 21 KB inline run got **8.9x faster** than the
+  previous stage, where JavaScript asked a native backtick helper to copy
+  the whole remaining source for every run. It still took about 240 times
+  as long as the JavaScript original, because V8's `indexOf` wasn't copying
+  anything in the first place.
+- **How much moved:** 31 nodes now cross, up from 14. Sixteen arrived with
+  the data stage and one with ranges, although three of them keep real work
+  in the shim, as described below. Constants and identity methods aren't in
+  that count.
+- **Correctness didn't move:** all six stages passed the same 452 unmodified
+  upstream unit tests. The ranges and data trees each matched baseline HTML
+  on all 2,228 upstream spec inputs, and the data tree passed 322,152
+  seeded differential and custom-rule checks plus 19 lone-surrogate checks.
+
+### Ranges first, because that was the promised measurement
+
+A substring range can't find a newline the shim didn't send. That's the
+first thing the in-place version teaches, and the synthetic measurement in
+`docs/abi.md` could choose a 60-unit range because it already knew where
+the line ended. The pilot shim therefore sends a bounded window in UTF-16
+units, 256 for `firstLine`, 32 for `backtickRunLength`, and 512 for the
+newly migrated `findCodeCloser`. The kernel says when the answer may be
+past the window, and only then does the shim widen it by four.
+`countUnmatchedClosing` needed no window at all, since its caller already
+has the end offset and the range is exactly the text the body reads.
+
+The window rules matter at the edges. A boundary between the halves of a
+surrogate pair backs off by one unit, a backtick run that fills a window
+isn't trusted, and a run touching the end of a `findCodeCloser` window
+can't pass as an exact-length closer. None of the measured documents needed
+a widening, which the crossing counts show: `firstLine` crossed 840 times
+on both the old and range stages for the 79 KB document, and 1,000 times
+on each for tables and lists. Long lines, long runs, and astral characters
+on window edges live in the differential checks instead.
+
+Not copying the remaining document still lost. The 79 KB document went
+from `11.292 ms` to `12.288 ms`, and tables and lists went from `6.728 ms`
+to `10.375 ms` for the same 1,000 `firstLine` crossings, which is roughly
+3.6 microseconds of added cost per call on that document. The old plain
+string crossing let Node-API copy the suffix in native code. A range makes
+generated JavaScript slice and encode the window, build a tape, and then
+validate and decode an optional result, and for the suffixes marked
+actually has, that fixed cost is larger than the copy. Autolinks and
+escapes barely changed, because they don't call `firstLine` at all.
+
+### The ledger chose the packets, and the blocker list chose among them
+
+The runner now plans the whole repository in its output directory, reads a
+packet for every candidate plus two nodes that stay on the host, and checks
+the frozen graph for drift. The ledger finds 332 nodes (257 code and 75
+test) across seven call waves, and every packet's draft contract comes back
+incomplete. That's useful rather than disappointing: the packets name
+call waves, unresolved calls, receivers, named tokens, and returned
+`undefined` before any kernel exists, while the blocker list below says
+which of those shapes the data ABI actually covers.
+
+Nothing here is accepted in the ledger, and the runner says so. `verify`
+refuses a match export because it doesn't know the caller's regex, a
+method's receiver can't cross, and the remaining private helpers would
+need an exported reference plus verify and bench receipts. This pilot's
+domain harness isn't such a receipt. The ledger tracks the selection and
+the graph, but it doesn't get to claim proof it doesn't have.
+
+Four of the eight rule consumers moved, because each one needs one or two
+regex runs and then computes. `closesFence`, `isListText`, and
+`isOrderedText` keep their three-state answers where upstream has them,
+with an optional boolean turning back into `undefined` in the shim.
+`expandIndent` fuses the tab expansion into the same crossing. The other
+four run a regex inside a loop over lines or markers, and a match tape
+carries only the match the host already found, so `indentCodeCompensation`,
+`skipNestedMarkers`, `expandNestedListMarkerTabs`, and `hasTabbedTable`
+stay where they are. A kernel that can't re-run the regex can't own that
+loop.
+
+### Tokens that don't call back
+
+Token producers for space, hr, escape, br, code spans, and plain text now
+return an optional flat record from the match the host ran. `tokenizeText`
+decodes numeric references in the crossing that builds the token, which
+removes the separate decode crossing the old stage made. On the render
+side, code spans escape in their own crossing, while checkbox and table
+row read flat records. `splitCells` crosses once per row with its escaped
+cells included, the closer scan returns a record of indices, and the closer
+run index comes back as a record list the shim turns into upstream's arrays.
+
+Three of those aren't whole-node moves, and I don't want the count to imply
+otherwise. The code-span tokenizer keeps its WeakMap frame and default-rule
+identity check in the shim, the closer scan leaves the source string in
+JavaScript because later lookups compare the frame against their own pass,
+and the run index needs host arrays built from the records. The computation
+crossed; host-owned state and containers didn't.
+
+Batching across tokens wasn't safely available. The batches that exist are
+inside nodes: one row of cells, one list of closer runs, and fused decode,
+escape, and tab work. A record list of rendered tokens would mean moving
+the parser or lexer dispatch loop, including extensions, custom methods,
+and state changes in upstream order, and renderers that call
+`this.parser.parseInline` are blocked for exactly that reason. The trivial
+record kernel earlier in this release was already far slower than the host
+loop, so the honest expectation was a loss, and that's what the documents
+show.
+
+Marked's rules also don't carry JavaScript's `d` flag, which the match tape
+needs for group spans. The shim clones the current rule with `d` added and
+caches the clone in a WeakMap keyed by the rule object, so a caller who
+replaced a rule still decides what matches. A stand-in object with only an
+`exec` method, a subclass override, and a global or sticky rule whose
+`lastIndex` is real state all fall back to the untouched upstream body.
+Auxiliary rules that a kernel folded in as ASCII logic get the same
+treatment by identity. Method wrappers live inside their class for a
+related reason: marked snapshots prototype identity to decide whether its
+default fast paths are safe, and a wrapper added afterwards would look
+like a custom tokenizer.
+
+### Numbers, crossings, and what isn't comparable
+
+This run used five whole passes, one fresh process per stage per pass, with
+each child reporting its own median after warmup. The machine wasn't quiet.
+Spans across passes, measured as `(max - min) / median`, ran from 0.4 to
+21.2 percent, and 28 of 48 exceeded 3 percent. Small differences between
+neighbouring stages therefore don't mean much here. Gaps of three to ten
+times do.
+
+- **79 KB document:** baseline `5.443 ms`, the old collapsed tree
+  `11.292 ms` (0.48x), ranges `12.288 ms` (0.44x), data `53.768 ms` (0.10x).
+- **50 KB of autolinks:** `2.115 ms`, `4.246 ms` (0.50x), `4.267 ms`
+  (0.50x), and `19.986 ms` (0.11x).
+- **43 KB of escapes:** `2.155 ms`, `2.588 ms` (0.83x), `2.552 ms` (0.84x),
+  and `20.326 ms` (0.11x).
+- **29 KB of tables and lists, new here:** `3.190 ms`, `6.728 ms` (0.47x),
+  `10.375 ms` (0.31x), and `57.680 ms` (0.06x).
+- **Code closers and coarse calls:** ranges cut `findCodeCloser` from
+  `10.677 ms` to `1.201 ms` against a `0.005 ms` JavaScript baseline. One
+  coarse 73 KB escape still ran at **1.32x**, because one crossing doing
+  real work was never the problem.
+
+The 79 KB document crossed 8,764 times on both the old and range stages,
+then 11,405 times on the data stage. That net increase hides the change in
+kind: 2,401 decode crossings became 2,401 text-token crossings, 360
+code-span renders replaced 360 escapes, and space, hr, code-span, table-row,
+cell, and closer work added thousands of record and match tapes. Tables and
+lists went from 7,600 to 11,200 crossings. A few thousand generated data
+wrappers at several microseconds each explain the whole result without
+needing a kernel profile.
+
+Two things changed since the v0.7.0 timings, and the runner doesn't pretend
+otherwise. First, the old stages in this run include the bridge's
+lone-surrogate refusal and the numeric fallback, which the published
+v0.6.0 timings predated, and the run adds two workloads and two stages to
+the interleaving. The old documents, process shape, and medians stayed the
+same. Second, the new wrappers don't scan for lone surrogates in JavaScript.
+A range refuses one inside the window it was sent and never looks past it,
+so a surrogate after a late newline may not be seen at all, while one after
+an early newline but inside the window still causes a fallback to upstream.
+Match groups and declared record fields work the same way. The early
+string-returning wrappers keep their regex guard, because changing them
+would have made the old stage a different tree from the one already
+published.
+
+### What stays on the host, and why
+
+Renderers that call `this.parser.parseInline` or `parse` remain blocked,
+including paragraph, heading, table cell, emphasis, strong, del, link,
+image, blockquote, and list item, along with the text renderer's recursive
+methods. Identity and WeakMap state stay put too: default-block and
+default-rule checks, `getParagraphRule`, `getEmailRules`, closer frames,
+and lookahead budgets all ask questions a value snapshot can't answer.
+Token producers that call the lexer, mutate its state, or return nested
+token lists don't become flat records by wishing, so list, blockquote,
+table, heading, paragraph, tag, autolink, url, and the delimiter tokenizers
+stay in TypeScript.
+
+Some nodes could cross and still shouldn't. Space, hr, and br renderers
+return constants, HTML and text renderers often return a field unchanged,
+and counting those would flatter the migration while making it slower.
+`cleanUrl` needs `encodeURI`, `normalizeLabel` and the code renderer need
+Unicode casing or trimming, and recursive nested tokens, arbitrary link
+dicts, promises, hooks, and constructors remain outside the supported
+scope in `docs/abi.md`.
+
+The conclusion is narrower than "data types don't work." They do the job
+they claimed: flat tokens, optionals, row lists, and host-run matches now
+cross exactly, including replaced rules and unmodified upstream tests. On
+marked, though, the work per token is tiny and the generated JavaScript
+tape is not. I'd keep these nodes in TypeScript for speed, and I'd use the
+data boundary where one coarse crossing replaces real computation rather
+than thousands of small decisions.
+
+## The Shipped Codec, Rerun Without Retuning Anything
+
+The shipped combination recovered a lot of that loss, and marked still
+doesn't beat upstream. I reran exactly the same six stages, kernels,
+wrappers, documents, and crossing counts later on 2026-12-31, after the
+generator learned to write the JavaScript codec per schema and route each
+Node shape to whichever side had measured faster. Nothing in the migration
+changed to flatter it.
+
+Ranges now do the job they were supposed to do against native strings.
+They took the 79 KB document to **0.59x**, up from **0.44x** in the
+2026-12-31 first-host-codec run above and ahead of the old collapsed tree's
+**0.49x** in this rerun. Tables and lists reached **0.50x** rather than
+**0.31x**, and code closers got another **2.8x faster**. The data stage
+improved more in absolute terms, by **2.2x** on the main document, but it
+started too far behind: **0.22x** now, beside **0.10x** in the first-codec
+run and **0.50x** in v0.7.0.
+
+- **79 KB document:** baseline `5.486 ms`, Wave 0 `5.658 ms` (0.97x),
+  chatty `11.324 ms` (0.48x), collapsed `11.186 ms` (0.49x), ranges
+  `9.310 ms` (0.59x), and data `24.519 ms` (0.22x). The first codec had put
+  ranges at `12.288 ms` and data at `53.768 ms` on 2026-12-31.
+- **Autolinks, escapes, and tables:** data reached **0.20x**, **0.24x**, and
+  **0.14x**, against 0.11x, 0.11x, and 0.06x before. Ranges didn't move
+  autolinks or escapes, which makes sense because neither document calls
+  `firstLine`.
+- **Code closers and coarse work:** ranges cut the closer search to
+  `0.432 ms` from `10.676 ms` for native strings, although JavaScript still
+  needs only `0.005 ms`. One coarse 73 KB escape remains the clear win at
+  **1.41x**, while a coarse decode stays at **0.91x**.
+
+This rerun wasn't especially quiet either. Pass spans ran from 0.7 to 13.8
+percent, and 24 of 48 exceeded 3 percent, so I'd still ignore small
+neighbouring differences. Crossing counts didn't change at all, though:
+8,764 on the main document through ranges and 11,405 on data, with 7,600 and
+11,200 for tables and lists. That's what makes the comparison useful. The
+codec changed the price of the same crossings, and the shape of the answer
+didn't move.
+
+Node's routing explains why the recovery wasn't uniform. The addon kept
+optional scalars, strings, and bytes, flat tuples, and optionals around
+them, so a `firstLine` range taped in JavaScript can return through the
+native optional-string path, and `splitCells` crosses natively whole.
+Records, lists, nested tuples, ranges, and matches stayed in JavaScript,
+but that JavaScript is now written per schema instead of interpreting one.
+Token producers and renderers therefore got much cheaper without becoming
+cheap enough.
+
+### What a team should simply not migrate here
+
+Don't migrate marked's token producers or token renderers for speed. Space,
+hr, escape, br, code-span, and text tokens mostly rearrange a match the host
+already found, while checkbox, table row, and code-span rendering do a few
+string operations V8 handles directly. The escape document shows that
+cleanly, since adding those crossings took a stage that ranges hadn't changed
+from 0.82x to 0.24x. The same advice covers `closesFence`, `isListText`, and
+`isOrderedText`, whose whole computation is a comparison after a host regex,
+along with the closer scan and run index on ordinary inline text and
+`splitCells` on ordinary rows. A row is a batch in shape, but it isn't enough
+work to pay for it.
+
+Ranges need the narrower claim too. Use them when a native seam already
+exists and a large suffix is crossing, because that's where they recovered
+real time in this rerun. Don't move `firstLine`, `backtickRunLength`, or
+`findCodeCloser` out of JavaScript just to use one, since `indexOf` and a
+short character loop weren't copying anything. The only node here I'd
+recommend for speed without qualification is a coarse escape over a large
+string, and even that recommendation depends on the size the caller actually
+has.
+
+Correctness stayed boring, which is what I wanted. Every stage passed the
+same 452 unmodified upstream tests, ranges and data matched baseline on all
+2,228 spec inputs, and the data tree passed the same 322,152 differential
+and custom-rule checks plus 19 lone-surrogate checks. The data boundary is
+therefore a real expressibility tool with a much better codec than it had
+earlier that day. It just isn't a reason to move thousands of tiny decisions out
+of a JIT.
 
 ## Choosing the Repository on Evidence
 
@@ -239,9 +533,9 @@ ablation, and removing escape and decode together took it to `9.03 ms`.
 A borrowed string view, or even a substring parameter, would change this
 picture more than any kernel tuning.
 
-## Every Wave-0 and Wave-1 Node That Didn't Migrate
+## Every Wave-0 and Wave-1 Node That Didn't Migrate Then
 
-Eighty-five of 99 nodes stayed in TypeScript. Each appears once below under
+Eighty-five of 99 nodes stayed in TypeScript in the v0.6.0 run. The data section above says which of them moved later and which still can't, while the list below stays as the evidence that shaped the ABI. Each appears once below under
 its primary blocker, and the groups are ranked by how many nodes that gap
 blocks, because that ranking is what should drive ABI work. Secondary
 blockers are common and noted where they'd mislead otherwise.
@@ -352,7 +646,7 @@ timings say strings, and strings are far cheaper to fix.
 
 ## Tests, Abandoned Work, and Manual Steps
 
-The runner stages four trees and compares them like with like. Baseline,
+The runner now stages six trees and compares them like with like, as the data section above describes. In the original run, baseline,
 Wave 0, chatty Wave 1, and the collapsed final tree each passed all 452
 tests in `Hooks`, `instance`, `Lexer`, `marked`, and `demo`, unmodified.
 Because the upstream spec runner needs a dev dependency, the pilot instead
@@ -394,15 +688,15 @@ work:
   generated wrapper doesn't warn that `str` is lossy, and a user who trusts
   it on markdown from the wild would corrupt input silently.
 - **Measuring.** The pilot writes its own multi-process harness, because it
-  needs four staged ESM TypeScript trees plus crossing counts, which the
+  needs six staged ESM TypeScript trees plus crossing counts, which the
   single-setup `bench` command doesn't cover.
 
 ## Reproducing It
 
 Build the tool, then run the pilot. It fetches marked at the pinned commit
-into the output directory, scans the whole repo, builds the slice with
-`CC=/nonexistent/cc` quite happily, and prints tests, parity, crossings,
-and timings.
+into the output directory, scans and plans the whole repo, builds the slice
+with `CC=/nonexistent/cc` quite happily, and prints ledger packets, tests,
+parity, crossings, and timings.
 
 ```sh
 make ALIEN_DIR=/path/to/alien build

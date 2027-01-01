@@ -8,6 +8,10 @@ All notable changes to `alien-migrate` are documented in this file by date (`Ame
   - The scanner now knows the data CPython itself puts on a plain module, a package, and a namespace package, checked against the importlib bootstrap and empty modules and packages on 3.12 and 3.14 instead of listed from memory. A package adds `__path__`, while a namespace package has neither `__builtins__` nor `__cached__`, and `__annotate__` stays out because the list doesn't move with the interpreter running the scan. Literal data a module writes itself, including `__all__` and ordinary constants, resolves as a value through the same import and attribute spellings.
   - Knowing a value exists still doesn't make it callable. Calls, callbacks, class bases, and attributes on module data keep their diagnostics, and names a module `__getattr__` invents stay unresolved in [docs/support.md](docs/support.md) rather than getting chased. A real-project Python corpus in the config corpus's style prints its own aggregate, with one runtime-invented import kept unresolved on purpose.
 
+- Marked's shipped-codec rerun recovered ranges to **0.59x** and the data stage to **0.22x** on the 79 KB document, beside the dated **0.44x** and **0.10x** first-host-codec numbers below. The report now names the token, match, and small-row nodes a team shouldn't migrate for speed, because thousands of tiny crossings still don't pay in a JIT.
+
+- Marked ran again through the data ABI, and it got slower. Substring ranges took the 79 KB document to **0.44x**, while flat tokens, optionals, record lists, and host-run matches took the whole library to **0.10x**, beside **0.50x** in v0.7.0. All six stages passed the same 452 unmodified upstream tests, because correctness wasn't the problem; thousands of tiny tapes cost more than the string copies they replaced. See `docs/pilot-marked.md`.
+
 ## 2026-12-31
 
 - **v0.7.0 -- Whole call graphs, a migration ledger, string lists and pairs, and real repositories that didn't get faster:**
