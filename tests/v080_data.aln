@@ -1,4 +1,4 @@
-;;; tests/v080_data.aln -- Substring, flat record, optional, and match-tape ABI tests.
+;;; tests/v080_data.aln -- Substring, record, tuple, optional, and match-tape ABI tests.
 ;;; One kernel source builds for Python, Node, and Wasm, using the marked token
 ;;; and options shapes and the Markdown handleMatch shapes the pilots logged.
 (module v080_data
@@ -146,6 +146,10 @@
       "(def maybe_count ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
       "  (return (call-leaf copy-out tape out)))\n"
       "\n"
+      ";; Optional bytes echo, which is a shape Node's addon still handles itself.\n"
+      "(def maybe_bytes ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
       ";; Frame with a substring field: base, host length, and byte length, packed.\n"
       "(def frame_score ((tape (slice u8))) -> i64\n"
       "  (let* ((base i64 (call-leaf word tape 0))\n"
@@ -272,6 +276,26 @@
       "    ((= mode 5)\n"
       "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
       "            (put-u64! out 17 3) (return 25)))\n"
+      "    ((= mode 7) ;; a boolean whose high half is set is not 1, whatever its low half says\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 4294967297)\n"
+      "            (put-u64! out 17 0) (return 25)))\n"
+      "    ((= mode 8) ;; the same trick in an optional tag\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 4294967297) (return 25)))\n"
+      "    ((= mode 9) ;; a length past what a double names exactly still has to look too long\n"
+      "     (progn (put-u64! out 0 9007199254740993) (return 8)))\n"
+      "    ((= mode 10) ;; fixed-size fields that simply run out of buffer\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1) (return 17)))\n"
+      "    ((= mode 11) ;; invalid UTF-8 at the end of a string too long for an ASCII scan\n"
+      "     (let ((i i64 0))\n"
+      "       (put-u64! out 0 70)\n"
+      "       (while (< i 70) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
+      "       (put! out 77 255) (put-u64! out 78 1) (put-u64! out 86 0) (return 94)))\n"
+      "    ((= mode 12) ;; and valid non-ASCII past that length, which must still cross\n"
+      "     (let ((i i64 0))\n"
+      "       (put-u64! out 0 71)\n"
+      "       (while (< i 69) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
+      "       (put! out 77 195) (put! out 78 169) (put-u64! out 79 1) (put-u64! out 87 0) (return 95)))\n"
       "    (t\n"
       "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
       "            (put-u64! out 17 1) (put-u64! out 25 2) (put! out 33 98)\n"
@@ -285,9 +309,67 @@
       "    (slice-memcpy! out 0 src 0 i)\n"
       "    (return i)))\n"))
 
+  ;; Shared data test kernels, part 4. Every echo copies one tape, whichever host
+  ;; form the manifest declared, which is the point the checks below measure.
+  (def- kernel-p4 () -> str
+    (cat
+      "\n"
+      ";; Returns a diff list tape unchanged.\n"
+      "(def diffs_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Returns one diff tape unchanged.\n"
+      "(def diff_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Returns an entry tape unchanged, as the manifest's tuple form.\n"
+      "(def entry_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Returns an entry tape unchanged, as the manifest's record form.\n"
+      "(def entry_dict_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Hands the tuple entry's tape back as bytes, so a check can compare tapes.\n"
+      "(def entry_tape ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Hands the record entry's tape back as bytes, for the same comparison.\n"
+      "(def dict_tape ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Returns an optional diff unchanged, absent case included.\n"
+      "(def maybe_diff ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Frame score again, reading the same layout from a tuple manifest.\n"
+      "(def frame_tuple_score ((tape (slice u8))) -> i64\n"
+      "  (let* ((base i64 (call-leaf word tape 0))\n"
+      "         (hlen i64 (call-leaf word tape 8))\n"
+      "         (blen i64 (call-leaf word tape 16))\n"
+      "         (depth i64 (call-leaf word tape (+ 24 blen))))\n"
+      "    (return (+ (+ (+ (* base 1000) (* hlen 100)) (* blen 10)) depth))))\n"
+      "\n"
+      ";; Malformed bytes fields the wrapper must refuse whole, chosen by mode.\n"
+      "(def bad_entry ((mode i64) (out (slice u8 mut))) -> i64\n"
+      "  (cond\n"
+      "    ((= mode 0) (progn (put-u64! out 0 9999) (return 8)))\n"
+      "    ((= mode 1) (progn (put-u64! out 0 -1) (return 8)))\n"
+      "    ((= mode 2) (progn (put-u64! out 0 1) (put! out 8 255) (put! out 9 33) (return 10)))\n"
+      "    (t (progn (put-u64! out 0 2) (put! out 8 0) (put! out 9 255) (return 10)))))\n"
+      "\n"
+      ";; A token list whose count the buffer can't possibly hold, chosen by mode. The\n"
+      ";; checking pass has to refuse these without building a single token.\n"
+      "(def bad_list ((mode i64) (out (slice u8 mut))) -> i64\n"
+      "  (cond\n"
+      "    ((= mode 0) (progn (put-u64! out 0 16777216) (return 8)))\n"
+      "    ((= mode 1) (progn (put-u64! out 0 -1) (return 8)))\n"
+      "    ((= mode 2) (progn (put-u64! out 0 9007199254740993) (return 8)))\n"
+      "    (t (progn (put-u64! out 0 1) (put-u64! out 8 0) (return 16)))))\n"))
+
   ;; Shared data test kernels, whole.
   (def- kernel () -> str
-    (cat (kernel-p1) (kernel-p2) (kernel-p3)))
+    (cat (kernel-p1) (kernel-p2) (kernel-p3) (kernel-p4)))
 
   ;; Python data checks, part 1.
   (def- py-checks-p1 () -> str
@@ -375,6 +457,7 @@
       "assert same[0] == same[1] and same[0] is not same[1]  # identity does not cross\n"
       "assert m.clean_value(None) is None and m.clean_value(\"a b\") is None and m.clean_value(\"ab\") == \"ab\"\n"
       "assert m.maybe_count(None) is None and m.maybe_count(-7) == -7\n"
+      "assert m.maybe_bytes(None) is None and m.maybe_bytes(bytearray(b\"\\x00\\xff\")) == b\"\\x00\\xff\"\n"
       "assert m.space_token(\"x  \\n y\", 1, 4)[\"span\"] == {\"lo\": 1, \"hi\": 4}\n"
       "assert m.space_token(\"xy\", 0, 2) is None and m.space_token(\"\", 0, 0) is None\n"
       "assert m.frame_score({\"src\": (\"a\\U0001f680b\", 1, 2), \"depth\": 3}) == 1143\n"
@@ -403,12 +486,153 @@
       "assert raises(lambda: m.match_info(re.compile(rb\"(a)\").search(b\"a\")), TypeError)\n"
       "assert raises(lambda: m.match_info(\"ab\"), TypeError)\n"
       "\n"
+      "\n"
+      "# Tuples by position, dicts by name, and one tape under both spellings.\n"
+      "def raises_msg(fn, needle):\n"
+      "    try:\n"
+      "        fn()\n"
+      "    except Exception as e:\n"
+      "        return needle in str(e)\n"
+      "    return False\n"
+      "diffs = [(-1, \"old\"), (0, \"same cafe\\u00e9\"), (1, \"new\\nline\")]\n"
+      "out = m.diffs_echo(diffs)\n"
+      "assert out == diffs and type(out) is list and all(type(d) is tuple for d in out), out\n"
+      "assert m.diffs_echo([]) == [] and m.diff_echo((-1, \"x\")) == (-1, \"x\")\n"
+      "from collections import namedtuple\n"
+      "DiffNT = namedtuple(\"DiffNT\", \"op text\")\n"
+      "got = m.diff_echo(DiffNT(1, \"named\"))\n"
+      "assert got == (1, \"named\") and type(got) is tuple  # the class does not cross\n"
+      "class Lying(tuple):\n"
+      "    def __len__(self):\n"
+      "        return 99\n"
+      "    def __getitem__(self, i):\n"
+      "        return \"wrong\"\n"
+      "assert m.diff_echo(Lying((0, \"real\"))) == (0, \"real\")\n"
+      "entry = (1, b\"\\x00\\xff\\xfe a\", {\"lo\": 2, \"hi\": 5}, True, 1.5, \"kept\")\n"
+      "assert m.entry_echo(entry) == entry, m.entry_echo(entry)\n"
+      "assert m.entry_echo((1, bytearray(b\"\\xff\"), {\"lo\": 2, \"hi\": 5}, False, 0.0, None)) == (1, b\"\\xff\", {\"lo\": 2, \"hi\": 5}, False, 0.0, None)\n"
+      "class LyingBytes(bytes):\n"
+      "    def __bytes__(self):\n"
+      "        return b\"wrong\"\n"
+      "assert m.entry_echo((1, LyingBytes(b\"real\"), {\"lo\": 0, \"hi\": 1}, True, 0.0, None))[1] == b\"real\"\n"
+      "entryd = {\"op\": 1, \"raw\": b\"\\x00\\xff\\xfe a\", \"span\": (2, 5),\n"
+      "          \"ok\": True, \"score\": 1.5, \"text\": \"kept\"}\n"
+      "assert m.entry_dict_echo(entryd) == entryd\n"
+      "assert m.entry_dict_echo({k: v for k, v in entryd.items() if k != \"text\"})[\"text\"] is None\n"
+      "assert m.entry_tape(entry) == m.dict_tape(entryd)  # kernel tape, byte for byte\n"
+      "assert m.maybe_diff(None) is None and m.maybe_diff((0, \"x\")) == (0, \"x\")\n"
+      "assert m.frame_tuple_score(((\"a\\U0001f680b\", 1, 2), 3)) == 1143\n"
+      "# Wrong arity fails loudly, a trailing optional included, and so do wrong types.\n"
+      "assert raises_msg(lambda: m.diff_echo((1,)), \"diff: expected a tuple of 2 fields for diff, got 1\")\n"
+      "assert raises_msg(lambda: m.diff_echo((1, \"x\", \"y\")), \"got 3\")\n"
+      "assert raises_msg(lambda: m.entry_echo(entry[:5]), \"expected a tuple of 6 fields\")\n"
+      "assert raises_msg(lambda: m.diffs_echo([(0, \"a\"), (1,)]), \"diffs[1]: expected a tuple of 2 fields\")\n"
+      "for bad in [{\"op\": 1, \"text\": \"x\"}, [1, \"x\"], \"ab\", None, (\"1\", \"x\"), (True, \"x\"),\n"
+      "            (1, 3), (1, None), (1, \"\\ud800\")]:\n"
+      "    assert raises(lambda bad=bad: m.diff_echo(bad), (TypeError, UnicodeEncodeError)), bad\n"
+      "for bad in [(1, \"text\", (2, 5), True, 1.5, None), (1, memoryview(b\"x\"), (2, 5), True, 1.5, None),\n"
+      "            (1, 123, (2, 5), True, 1.5, None), (1, b\"x\", (2, 5), True, 1.5, None),\n"
+      "            (1, b\"x\", (2,), True, 1.5, None), (1, b\"x\", (2, 5), 1, 1.5, None)]:\n"
+      "    assert raises(lambda bad=bad: m.entry_echo(bad), TypeError), bad\n"
+      "assert raises_msg(lambda: m.diffs_echo(((-1, \"x\"),)), \"expected list\")\n"
+      "for mode in range(3):\n"
+      "    assert raises(lambda mode=mode: m.bad_entry(mode), RuntimeError), mode\n"
+      "assert m.bad_entry(3) == (b\"\\x00\\xff\",)\n"
+      "# The frozen speed-test pair diffs into 2,187 tuples holding 16,278 characters,\n"
+      "# the longest of them 589, so the large list here is that size rather than a round one.\n"
+      "big_diffs = [((i % 3) - 1, \"x\" * 589 if i == 0 else \"line %d cafe\\u00e9 %s\" % (i, \"x\" * (i % 17)))\n"
+      "             for i in range(2187)]\n"
+      "assert sum(len(d[1]) for d in big_diffs) >= 16278 and max(len(d[1]) for d in big_diffs) == 589\n"
+      "assert m.diffs_echo(big_diffs) == big_diffs\n"
       "# Malformed tapes fail whole, and a spilled signature still grows its buffer.\n"
       "for mode in range(6):\n"
       "    assert raises(lambda mode=mode: m.bad_data(mode), (RuntimeError, UnicodeDecodeError)), mode\n"
       "assert m.bad_data(6) == {\"name\": \"a\", \"ok\": True, \"maybe\": \"bc\"}\n"
+      "# The checking pass builds nothing, which doesn't mean it believes more: high\n"
+      "# halves, lengths a double can't name, and long invalid strings all still fail.\n"
+      "for mode in (7, 8, 9, 10, 11):\n"
+      "    assert raises(lambda mode=mode: m.bad_data(mode), (RuntimeError, UnicodeDecodeError)), mode\n"
+      "assert m.bad_data(12)[\"name\"] == \"x\" * 69 + \"\\u00e9\"\n"
+      "for mode in range(4):\n"
+      "    assert raises(lambda mode=mode: m.bad_list(mode), RuntimeError), mode\n"
+      "# Error names are built on the error path alone, and they're still the whole path.\n"
+      "bad_toks = [dict(TOK), dict(TOK, span={\"lo\": \"x\", \"hi\": 1})]\n"
+      "assert raises_msg(lambda: m.tokens_bump(bad_toks, 1), \"toks[1].span.lo: expected int\")\n"
+      "assert raises_msg(lambda: m.tokens_bump([dict(TOK), {k: v for k, v in TOK.items() if k != \"raw\"}], 1), \"toks[1].raw: missing field\")\n"
+      "# An int subclass that lies about comparisons can't talk its way past the packer.\n"
+      "class LyingInt(int):\n"
+      "    def __lt__(self, x):\n"
+      "        return False\n"
+      "    def __ge__(self, x):\n"
+      "        return False\n"
+      "assert raises(lambda: m.token_bump(dict(TOK, depth=LyingInt(1 << 70)), 0), OverflowError)\n"
+      "assert m.token_bump(dict(TOK, depth=LyingInt(3)), 0)[\"depth\"] == 3\n"
+      "# Group names belong to the pattern, so alternating patterns can't borrow each\n"
+      "# other's names from the one-pattern cache, and returning to one still works.\n"
+      "pa = re.compile(r\"(?P<tag>[a-z]+)(?P<num>[0-9]+)?\")\n"
+      "pb = re.compile(r\"(?P<word>[A-Z]+)-(?P<tail>[0-9]+)\")\n"
+      "for _ in range(3):\n"
+      "    assert m.match_name(pa.search(\"ab12\"), 1) == \"tag\"\n"
+      "    assert m.match_name(pb.search(\"AB-9\"), 1) == \"word\"\n"
+      "    assert m.match_name(pa.search(\"ab\"), 2) == \"num\"  # unmatched, still named\n"
+      "    assert m.match_group(re.compile(r\"([a-z]+)\").search(\"ab\"), 1) == \"ab\"\n"
       "big = dict(TOK, raw=\"x\" * 5000)\n"
       "assert m.spilled(\"abcd\", 0, 2, big, \"--\", 5) == bumped(big, 9)\n"
+))
+
+  ;; Python native-codec checks and the fallback subprocess.
+  (def- py-checks-p3 () -> str
+    (cat
+      "# Native codec: caller exceptions survive, mutation can't free a field early, and\n"
+      "# reference counts come back exactly where they started on success and error alike.\n"
+      "class Boom(Exception):\n"
+      "    pass\n"
+      "class Raising(dict):\n"
+      "    def __getitem__(self, k):\n"
+      "        if k == \"raw\":\n"
+      "            raise Boom(\"raw\")\n"
+      "        return super().__getitem__(k)\n"
+      "assert raises(lambda: m.token_bump(Raising(TOK), 1), Boom)\n"
+      "exact = [None, dict(TOK)]\n"
+      "class Clearing(dict):\n"
+      "    def __getitem__(self, k):\n"
+      "        v = super().__getitem__(k)\n"
+      "        if k == \"type\":\n"
+      "            exact.clear()\n"
+      "        return v\n"
+      "exact[0] = Clearing(TOK)\n"
+      "assert raises(lambda: m.tokens_bump(exact, 0), IndexError)\n"
+      "vals = [dict(TOK), [dict(TOK)], entry, mm]\n"
+      "def native_calls():\n"
+      "    m.token_bump(vals[0], 1); m.tokens_bump(vals[1], 1)\n"
+      "    m.entry_echo(vals[2]); m.match_group(vals[3], 1)\n"
+      "    m.spilled(\"abcd\", 0, 2, big, \"--\", 5)\n"
+      "    for bad in [lambda: m.token_bump(dict(TOK, span={\"lo\": \"x\", \"hi\": 1}), 1),\n"
+      "                lambda: m.bad_data(0), lambda: m.diff_echo((1,)),\n"
+      "                lambda: m.first_line(\"a\\ud800\", 0, 2)]:\n"
+      "        try:\n"
+      "            bad()\n"
+      "        except Exception:\n"
+      "            pass\n"
+      "import gc, threading\n"
+      "native_calls(); gc.collect()\n"
+      "watched = vals + [vals[0][\"span\"], vals[2][1]]\n"
+      "before_refs = [sys.getrefcount(x) for x in watched]\n"
+      "for _ in range(200):\n"
+      "    native_calls()\n"
+      "gc.collect()\n"
+      "assert [sys.getrefcount(x) for x in watched] == before_refs\n"
+      "seen = []\n"
+      "def threaded(n):\n"
+      "    seen.append([m.token_bump(TOK, n)[\"depth\"] for _ in range(200)][0])\n"
+      "threads = [threading.Thread(target=threaded, args=(i,)) for i in range(8)]\n"
+      "for t in threads:\n"
+      "    t.start()\n"
+      "for t in threads:\n"
+      "    t.join()\n"
+      "assert sorted(seen) == list(range(2, 10))\n"
+      "import importlib\n"
+      "assert importlib.reload(m).token_bump(TOK, 1)[\"depth\"] == 3\n"
       "import os, subprocess\n"
       "r = subprocess.run([sys.executable, \"-c\",\n"
       "    \"import sys; sys.path.insert(0, sys.argv[1]); import data_py as m; \"\n"
@@ -420,7 +644,7 @@
 
   ;; Python data checks, whole.
   (def- py-checks () -> str
-    (cat (py-checks-p1) (py-checks-p2)))
+    (cat (py-checks-p1) (py-checks-p2) (py-checks-p3)))
 
   ;; Node and Wasm data checks, part 1.
   (def- js-checks-p1 () -> str
@@ -487,6 +711,8 @@
       "  assert.strictEqual(m.clean_value(\"a b\"), null);\n"
       "  assert.strictEqual(m.clean_value(\"ab\"), \"ab\");\n"
       "  assert.strictEqual(m.maybe_count(undefined), null);\n"
+      "  assert.strictEqual(m.maybe_bytes(null), null);\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(Uint8Array.from([0, 255])), Uint8Array.from([0, 255]));\n"
       "  assert.deepStrictEqual(m.space_token(\"x  \\n y\", 1, 4).span, {lo: 1, hi: 4});\n"
       "  assert.strictEqual(m.space_token(\"xy\", 0, 2), null);\n"
       "  assert.strictEqual(m.frame_score({src: [\"a\\u{1f680}b\", 1, 3], depth: 3}), 1243);\n"
@@ -519,8 +745,97 @@
   ;; Node and Wasm data checks, part 2.
   (def- js-checks-p2 () -> str
     (cat
+      "  // Tuples arrive as plain arrays of exactly the declared length, and the tape\n"
+      "  // under them is the record tape, so the kernel cannot tell the forms apart.\n"
+      "  const diffs = [[-1, \"old\"], [0, \"same cafe\\u00e9\"], [1, \"new\\nline\"]];\n"
+      "  assert.deepStrictEqual(m.diffs_echo(diffs), diffs, label);\n"
+      "  assert.deepStrictEqual(m.diffs_echo([]), []);\n"
+      "  assert.deepStrictEqual(m.diff_echo([-1, \"x\"]), [-1, \"x\"]);\n"
+      "  assert.strictEqual(Object.getPrototypeOf(m.diff_echo([0, \"x\"])), Array.prototype);\n"
+      "  const entry = [1, Uint8Array.from([0, 255, 254, 32, 97]), {lo: 2, hi: 5}, true, 1.5, \"kept\"];\n"
+      "  assert.deepStrictEqual(m.entry_echo(entry), entry);\n"
+      "  const noTextE = [1, Buffer.from([255]), {lo: 2, hi: 5}, false, 0, undefined];\n"
+      "  const gotE = m.entry_echo(noTextE);\n"
+      "  assert.deepStrictEqual(gotE, [1, Uint8Array.from([255]), {lo: 2, hi: 5}, false, 0, null]);\n"
+      "  assert.ok(gotE[1] instanceof Uint8Array && !Buffer.isBuffer(gotE[1])); // plain, both targets\n"
+      "  assert.deepStrictEqual(m.entry_echo([1, Int8Array.from([-1, 0]), {lo: 0, hi: 1}, true, 0, null])[1],\n"
+      "                         Uint8Array.from([255, 0]));\n"
+      "  const entryd = {op: 1, raw: Uint8Array.from([0, 255, 254, 32, 97]), span: [2, 5],\n"
+      "                  ok: true, score: 1.5, text: \"kept\"};\n"
+      "  assert.deepStrictEqual(m.entry_dict_echo(entryd), entryd);\n"
+      "  const noTextD = {...entryd}; delete noTextD.text;\n"
+      "  assert.strictEqual(m.entry_dict_echo(noTextD).text, null);\n"
+      "  assert.deepStrictEqual(Array.from(m.entry_tape(entry)), Array.from(m.dict_tape(entryd)));\n"
+      "  assert.strictEqual(m.maybe_diff(null), null);\n"
+      "  assert.deepStrictEqual(m.maybe_diff([0, \"x\"]), [0, \"x\"]);\n"
+      "  assert.strictEqual(m.frame_tuple_score([[\"a\\u{1f680}b\", 1, 3], 3]), 1243);\n"
+      "  // A tuple element getter is read once, like a record field and a list element.\n"
+      "  const trickyT = [0, \"first\"]; let tReads = 0;\n"
+      "  Object.defineProperty(trickyT, \"1\", {get() { tReads++; return tReads === 1 ? \"first\" : \"second\"; }});\n"
+      "  assert.deepStrictEqual(m.diff_echo(trickyT), [0, \"first\"]);\n"
+      "  assert.strictEqual(tReads, 1);\n"
+      "  const sparse = [1, Uint8Array.from([1]), {lo: 0, hi: 1}, true, 0, null]; delete sparse[5];\n"
+      "  assert.strictEqual(sparse.length, 6);\n"
+      "  assert.strictEqual(m.entry_echo(sparse)[5], null); // a hole keeps its position\n"
+      "  assert.throws(() => m.diff_echo([1]), /diff: expected an array of 2 fields for diff, got 1/);\n"
+      "  assert.throws(() => m.diff_echo([1, \"x\", \"y\"]), /got 3/);\n"
+      "  assert.throws(() => m.entry_echo(entry.slice(0, 5)), /expected an array of 6 fields/);\n"
+      "  assert.throws(() => m.diffs_echo([[0, \"a\"], [1]]), /diffs\\[1\\]: expected an array of 2 fields/);\n"
+      "  for (const bad of [{op: 1, text: \"x\"}, \"ab\", null, [\"1\", \"x\"], [true, \"x\"], [1, 3], [1, null]])\n"
+      "    assert.throws(() => m.diff_echo(bad), TypeError);\n"
+      "  for (const bad of [[1, \"text\", [2, 5], true, 1.5, null],\n"
+      "                     [1, new DataView(new ArrayBuffer(2)), [2, 5], true, 1.5, null],\n"
+      "                     [1, new Uint16Array([513]), [2, 5], true, 1.5, null],\n"
+      "                     [1, Uint8Array.from([1]), [2, 5], true, 1.5, null],\n"
+      "                     [1, Uint8Array.from([1]), [2], true, 1.5, null]])\n"
+      "    assert.throws(() => m.entry_echo(bad), TypeError);\n"
+      "  for (let mode = 0; mode < 3; mode++) assert.throws(() => m.bad_entry(mode), /malformed data tape/);\n"
+      "  assert.deepStrictEqual(m.bad_entry(3), [Uint8Array.from([0, 255])]);\n"
+      "  // The same real diff size the Python check uses: 2,187 tuples, longest text 589.\n"
+      "  const bigDiffs = Array.from({length: 2187}, (_, i) =>\n"
+      "    [(i % 3) - 1, i === 0 ? \"x\".repeat(589) : \"line \" + i + \" cafe\\u00e9 \" + \"x\".repeat(i % 17)]);\n"
+      "  assert.ok(bigDiffs.reduce((a, d) => a + d[1].length, 0) >= 16278);\n"
+      "  assert.deepStrictEqual(m.diffs_echo(bigDiffs), bigDiffs);\n"
       "  for (let mode = 0; mode < 6; mode++) assert.throws(() => m.bad_data(mode), /malformed data tape/);\n"
       "  assert.deepStrictEqual(m.bad_data(6), {name: \"a\", ok: true, maybe: \"bc\"});\n"
+      "  // Layout words travel as numbers, so high halves and lengths a double can't\n"
+      "  // name exactly are precisely the cases that need pinning down here.\n"
+      "  for (const mode of [7, 8, 9, 10, 11]) assert.throws(() => m.bad_data(mode), /malformed data tape/);\n"
+      "  assert.strictEqual(m.bad_data(12).name, \"x\".repeat(69) + \"\\u00e9\");\n"
+      "  for (let mode = 0; mode < 4; mode++) assert.throws(() => m.bad_list(mode), /malformed data tape/);\n"
+      "  // The i64 boundary itself: the last safe integers stay numbers, and the first\n"
+      "  // values past them come back as the bigints they have to be.\n"
+      "  for (const v of [9007199254740991, -9007199254740991, 0, -1, 4294967296, -4294967297])\n"
+      "    assert.strictEqual(m.diff_echo([v, \"x\"])[0], v);\n"
+      "  for (const v of [9007199254740992n, -9007199254740992n, (1n << 63n) - 1n, -(1n << 63n)])\n"
+      "    assert.strictEqual(m.diff_echo([v, \"x\"])[0], v);\n"
+      "  assert.throws(() => m.diff_echo([(1n << 63n), \"x\"]), RangeError);\n"
+      "  assert.throws(() => m.tokens_bump([{...TOK}, {...TOK, span: {lo: \"x\", hi: 1}}], 1),\n"
+      "                /toks\\[1\\]\\.span\\.lo: expected safe integer or bigint/);\n"
+      "  // An own byteLength can't lie about a view, because the copy knows the real one.\n"
+      "  const lying = Uint8Array.from([1, 2, 3]);\n"
+      "  Object.defineProperty(lying, \"byteLength\", {value: 99});\n"
+      "  assert.deepStrictEqual(m.entry_echo([1, lying, {lo: 0, hi: 1}, true, 0, null])[1], Uint8Array.from([1, 2, 3]));\n"
+      "  // The native addon and Wasm share the contract here: a getter's own error\n"
+      "  // survives, a list can shrink under its snapshot, and a revoked proxy\n"
+      "  // keeps the engine's TypeError where a property read raises it.\n"
+      "  const raising = {...TOK};\n"
+      "  Object.defineProperty(raising, \"raw\", {get() { throw new RangeError(\"raw!\"); }});\n"
+      "  assert.throws(() => m.token_bump(raising, 1), /raw!/);\n"
+      "  const shrinking = [{...TOK}, {...TOK}];\n"
+      "  Object.defineProperty(shrinking, \"0\", {get() { shrinking.length = 0; return {...TOK}; }});\n"
+      "  assert.throws(() => m.tokens_bump(shrinking, 0), TypeError);\n"
+      "  const revokedList = Proxy.revocable([], {}); revokedList.revoke();\n"
+      "  assert.throws(() => m.tokens_bump(revokedList.proxy, 1), TypeError);\n"
+      "  const revokedRec = Proxy.revocable({}, {}); revokedRec.revoke();\n"
+      "  assert.throws(() => m.token_bump(revokedRec.proxy, 1), /revoked/);\n"
+      "  // A detached view has no bytes left to cross, and one detached after its\n"
+      "  // field was read keeps the copy the codec already made.\n"
+      "  const ab = new ArrayBuffer(4); const view = new Uint8Array(ab); view.set([1, 2, 3, 4]);\n"
+      "  const detaching = {op: 1, raw: view, ok: true, score: 0, text: null};\n"
+      "  Object.defineProperty(detaching, \"span\",\n"
+      "    {get() { structuredClone(ab, {transfer: [ab]}); return [0, 1]; }});\n"
+      "  assert.deepStrictEqual(m.entry_dict_echo(detaching).raw, Uint8Array.from([1, 2, 3, 4]));\n"
       "  const big = {...TOK, raw: \"x\".repeat(5000)};\n"
       "  assert.deepStrictEqual(m.spilled(\"abcd\", 0, 2, big, \"--\", 5), bumped(big, 9));\n"
       "}\n"
@@ -531,12 +846,69 @@
       "  \"const m = require(process.argv[1]); if (m.BACKEND !== 'js-fallback') process.exit(2); if (m.first_line('ab\\\\ncd', 0, 5) !== 'fallback:ab') process.exit(3);\",\n"
       "  process.argv[2]], {env: {...process.env, DATA_FALLBACK: \"1\"}, encoding: \"utf8\"});\n"
       "assert.strictEqual(r.status, 0, r.stderr);\n"
+      "// Node-API reports a detached view as zero bytes; Wasm's codec lets the\n"
+      "// engine throw instead, so this part deliberately isn't shared.\n"
+      "const nodeM = require(process.argv[2]);\n"
+      "const dab = new ArrayBuffer(4); const dview = new Uint8Array(dab);\n"
+      "structuredClone(dab, {transfer: [dab]});\n"
+      "assert.deepStrictEqual(nodeM.maybe_bytes(dview), new Uint8Array(0));\n"
+      "// Node's mixed routing and Wasm's whole JavaScript codec must agree where a\n"
+      "// shape exists in both, including the exact error a caller can catch.\n"
+      "const wasmM = require(process.argv[3]);\n"
+      "const plain = (v) => JSON.stringify(v, (k, x) =>\n"
+      "  typeof x === \"bigint\" ? String(x) + \"n\" : x instanceof Uint8Array ? Array.from(x) : x);\n"
+      "const outcome = (fn) => {\n"
+      "  try { return [\"ok\", plain(fn())]; } catch (e) { return [e.constructor.name, e.message]; }\n"
+      "};\n"
+      "const agreeTok = {type: \"heading\", raw: \"# T\\u00e9\", depth: 2, text: \"T\\u00e9\",\n"
+      "                  span: {lo: 0, hi: 4}, ordered: false, score: 1.5};\n"
+      "const agreeMatch = /(?<tag>[a-z]+)(?<num>[0-9]+)?/d.exec(\"zzab12\");\n"
+      "const agreeCases = [\n"
+      "  (m) => m.clean_value(\"https://example.test/x\"), (m) => m.clean_value(null),\n"
+      "  (m) => m.clean_value(\"\\ud800\"), (m) => m.maybe_count(9007199254740993n),\n"
+      "  (m) => m.maybe_count(\"x\"), (m) => m.maybe_bytes(Uint8Array.from([0, 255, 3])),\n"
+      "  (m) => m.maybe_bytes(\"x\"), (m) => m.diff_echo([1, \"cafe\\u00e9\"]),\n"
+      "  (m) => m.diff_echo([1]), (m) => m.diff_echo([true, \"x\"]),\n"
+      "  (m) => m.diff_echo([1, \"\\ud800\"]), (m) => m.maybe_diff(null),\n"
+      "  (m) => m.maybe_diff([0, \"x\"]), (m) => m.bad_entry(0), (m) => m.bad_entry(3),\n"
+      "  (m) => m.token_bump(agreeTok, 1),\n"
+      "  (m) => m.tokens_bump([agreeTok, {...agreeTok, span: {lo: \"x\", hi: 1}}], 1),\n"
+      "  (m) => m.match_group(agreeMatch, 1), (m) => m.match_info(agreeMatch),\n"
+      "  (m) => m.first_line(\"a\\u{1f680}b\", 1, 2), (m) => m.first_line(\"a\\ud800b\", 0, 3),\n"
+      "  (m) => m.space_token(\"x  \\n y\", 1, 4), (m) => m.bad_data(0),\n"
+      "  (m) => m.entry_echo([1, Uint8Array.from([1]), {lo: 0, hi: 1}, true, 0, null]),\n"
+      "  (m) => m.diffs_echo([[0, \"a\"], [1]]),\n"
+      "];\n"
+      "for (const fn of agreeCases)\n"
+      "  assert.deepStrictEqual(outcome(() => fn(nodeM)), outcome(() => fn(wasmM)));\n"
+      "// Node alone: a worker gets its own addon environment, and repeated large\n"
+      "// spilled calls plus errors don't keep their tapes or output buffers.\n"
+      "const mem = cp.spawnSync(process.execPath, [\"--expose-gc\", \"-e\",\n"
+      "  \"const m=require(process.argv[1]);\" +\n"
+      "  \"const t={type:'x',raw:'x'.repeat(500000),depth:1,span:{lo:0,hi:1},ordered:false,score:0};\" +\n"
+      "  \"const run=()=>{m.spilled('abcd',0,2,t,'--',5);try{m.bad_data(0)}catch{}try{m.diff_echo([1])}catch{}};\" +\n"
+      "  \"for(let i=0;i<30;i++)run();global.gc();const a=process.memoryUsage().rss;\" +\n"
+      "  \"for(let i=0;i<300;i++)run();global.gc();const b=process.memoryUsage().rss;\" +\n"
+      "  \"if(b-a>64*1048576){console.error('rss grew '+(b-a));process.exit(4)}\",\n"
+      "  process.argv[2]], {encoding: \"utf8\"});\n"
+      "assert.strictEqual(mem.status, 0, mem.stderr);\n"
+      "const {Worker} = require(\"worker_threads\");\n"
+      "const worker = new Worker(\n"
+      "  \"const {parentPort, workerData} = require('worker_threads');\" +\n"
+      "  \"const m = require(workerData);\" +\n"
+      "  \"parentPort.postMessage(m.token_bump({type:'x',raw:'y',depth:1,span:{lo:0,hi:1},\" +\n"
+      "  \"ordered:false,score:0}, 2).depth);\",\n"
+      "  {eval: true, workerData: process.argv[2]});\n"
+      "const workerDepth = new Promise((resolve, reject) => {\n"
+      "  worker.once(\"message\", resolve); worker.once(\"error\", reject);\n"
+      "});\n"
       "import(process.argv[4]).then(async (esm) => {\n"
       "  const tok = {type: \"x\", raw: \"y\", depth: 1, span: {lo: 0, hi: 1}, ordered: false, score: 0};\n"
       "  assert.strictEqual(esm.token_bump(tok, 2).depth, 3);\n"
       "  assert.strictEqual(esm.first_line(\"ab\\ncd\", 0, 5), \"ab\");\n"
       "  const wm = await import(process.argv[5]);\n"
       "  assert.strictEqual(wm.token_bump(tok, 2).depth, 3);\n"
+      "  assert.strictEqual(await workerDepth, 3);\n"
       "  console.log(\"DATA_JS_OK\");\n"
       "});\n"))
 
@@ -564,7 +936,13 @@
       "    if not r or r.strip(\" \\n\\t\"):\n"
       "        return None\n"
       "    return {\"type\": \"space\", \"raw\": r, \"depth\": 0, \"text\": None,\n"
-      "            \"span\": {\"lo\": lo, \"hi\": hi}, \"ordered\": False, \"score\": 0.0}\n"))
+      "            \"span\": {\"lo\": lo, \"hi\": hi}, \"ordered\": False, \"score\": 0.0}\n"
+      "def diffs_echo(diffs):\n"
+      "    return [tuple(d) for d in diffs]\n"
+      "def entry_echo(v):\n"
+      "    return v\n"
+      "def maybe_diff(v):\n"
+      "    return v\n"))
 
   ;; Python verify reference, whole.
   (def- py-ref () -> str
@@ -587,7 +965,10 @@
       "  if (!r || r.replace(/[ \\n\\t]/g, \"\")) return null;\n"
       "  return {type: \"space\", raw: r, depth: 0, text: null, span: {lo, hi}, ordered: false, score: 0};\n"
       "}\n"
-      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token};\n"))
+      "function diffs_echo(diffs) { return diffs.map((d) => d.slice()); }\n"
+      "function entry_echo(v) { return v; }\n"
+      "function maybe_diff(v) { return v; }\n"
+      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token, diffs_echo, entry_echo, maybe_diff};\n"))
 
   ;; JavaScript verify reference, whole.
   (def- js-ref () -> str
@@ -601,9 +982,22 @@
   (def- tokens-schema () -> str
     "(record-list Token (type str) (raw str) (depth i64) (text (optional str)) (span (record Span (lo i64) (hi i64))) (ordered bool) (score f64))")
 
+  ;; The diff-match-patch shape: an operation and its text, by position.
+  (def- diff-schema () -> str
+    "(tuple Diff (op i64) (text str))")
+
+  ;; An entry with bytes, a nested record, and a trailing optional, so arity stays honest.
+  (def- entry-schema () -> str
+    "(tuple Entry (op i64) (raw bytes) (span (record Span (lo i64) (hi i64))) (ok bool) (score f64) (text (optional str)))")
+
+  ;; The same entry by name, which must write the same tape byte for byte.
+  (def- entry-dict-schema () -> str
+    "(record Entry (op i64) (raw bytes) (span (tuple Span (lo i64) (hi i64))) (ok bool) (score f64) (text (optional str)))")
+
   ;; Manifest for the shared data kernels, with a fallback on the native targets.
   (def- spec-text ((name str) (tgt str)) -> str
-    (let ((tok (token-schema)) (toks (tokens-schema)))
+    (let ((tok (token-schema)) (toks (tokens-schema)) (diff (diff-schema))
+          (entry (entry-schema)) (entryd (entry-dict-schema)))
       (cat "(migrate-slice\n"
            "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
            "  (host-module \"" name "\")\n"
@@ -629,11 +1023,22 @@
            "    (fn \"match_name\" (params (m match) (idx i64)) (return str-out))\n"
            "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))\n"
            "    (fn \"spilled\" (params (src substr) (tok " tok ") (sep str) (n i64)) (return " tok "))\n"
-           "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))))\n")))
+           "    (fn \"diffs_echo\" (params (diffs (tuple-list Diff (op i64) (text str)))) (return (tuple-list Diff (op i64) (text str))))\n"
+           "    (fn \"diff_echo\" (params (diff " diff ")) (return " diff "))\n"
+           "    (fn \"entry_echo\" (params (v " entry ")) (return " entry "))\n"
+           "    (fn \"entry_dict_echo\" (params (v " entryd ")) (return " entryd "))\n"
+           "    (fn \"entry_tape\" (params (v " entry ")) (return bytes-out))\n"
+           "    (fn \"dict_tape\" (params (v " entryd ")) (return bytes-out))\n"
+           "    (fn \"maybe_diff\" (params (v (optional " diff "))) (return (optional " diff ")))\n"
+           "    (fn \"frame_tuple_score\" (params (fr (tuple Frame (src substr) (depth i64)))) (return i64))\n"
+           "    (fn \"bad_entry\" (params (mode i64)) (return (tuple Raw (raw bytes))))\n"
+           "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))\n"
+           "    (fn \"bad_list\" (params (mode i64)) (return " toks "))\n"
+           "    (fn \"maybe_bytes\" (params (v (optional bytes))) (return (optional bytes)))))\n")))
 
   ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
   (def- verify-spec-text ((name str) (tgt str)) -> str
-    (let ((tok (token-schema)) (toks (tokens-schema)))
+    (let ((tok (token-schema)) (toks (tokens-schema)) (diff (diff-schema)) (entry (entry-schema)))
       (cat "(migrate-slice\n"
            "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
            "  (host-module \"" name "\")\n"
@@ -645,6 +1050,9 @@
            "    (fn \"clean_value\" (params (v (optional str))) (return (optional str)))\n"
            "    (fn \"maybe_count\" (params (v (optional i64))) (return (optional i64)))\n"
            "    (fn \"options_score\" (params (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return i64))\n"
+           "    (fn \"diffs_echo\" (params (diffs (tuple-list Diff (op i64) (text str)))) (return (tuple-list Diff (op i64) (text str))))\n"
+           "    (fn \"entry_echo\" (params (v " entry ")) (return " entry "))\n"
+           "    (fn \"maybe_diff\" (params (v (optional " diff "))) (return (optional " diff ")))\n"
            "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))))\n")))
 
   ;; A fallback that answers in the public signature, so the wrapper must not touch it.
@@ -653,7 +1061,9 @@
          "def _none(*a):\n    return None\n"
          "first_line_str = newline_codepoint = newline_utf16 = range_span = token_bump = _none\n"
          "options_score = tokens_bump = clean_value = maybe_count = frame_score = _none\n"
-         "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"))
+         "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"
+         "diffs_echo = diff_echo = entry_echo = entry_dict_echo = entry_tape = dict_tape = _none\n"
+         "maybe_diff = frame_tuple_score = bad_entry = bad_list = maybe_bytes = _none\n"))
 
   ;; The Node fallback, in the same public signature.
   (def- fallback-js () -> str
@@ -662,7 +1072,9 @@
          "  first_line_str: none, newline_codepoint: none, newline_utf16: none, range_span: none,\n"
          "  token_bump: none, options_score: none, tokens_bump: none, clean_value: none,\n"
          "  maybe_count: none, frame_score: none, match_info: none, match_group: none,\n"
-         "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none};\n"))
+         "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none,\n"
+         "  diffs_echo: none, diff_echo: none, entry_echo: none, entry_dict_echo: none,\n"
+         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none, maybe_bytes: none};\n"))
 
   ;; Parser checks: the data forms parse, and everything past the scope fails by name.
   (def- spec-checks () -> bool (!io !try)
@@ -690,6 +1102,27 @@
            (cust (sp/parse-slice-spec
                    (cat "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") "
                         "(als-extra \"y.als\") (exports (fn \"f\" (params (s substr)) (return i64) (custom-als \"g\"))))")))
+           (tup (sp/parse-slice-spec
+                  (cat head "(fn \"f\" (params (diffs (tuple-list Diff (op i64) (text str)))) "
+                       "(return (optional (tuple Entry (raw bytes) (src (optional bytes))))))))")))
+           (rec (sp/parse-slice-spec
+                  (cat head "(fn \"f\" (params (diffs (record-list Diff (op i64) (text str)))) "
+                       "(return (optional (record Entry (raw bytes) (src (optional bytes))))))))")))
+           (bare-tuple (sp/parse-slice-spec (cat head "(fn \"f\" (params (t tuple)) (return i64))))")))
+           (list-in-tuple (sp/parse-slice-spec
+                            (cat head "(fn \"f\" (params (t (tuple T (kids (tuple-list T (x i64)))))) (return i64))))")))
+           (lines (sp/parse-slice-spec
+                    (cat head "(fn \"f\" (params (t (tuple T (lines (str-list))))) (return i64))))")))
+           (lines-atom (sp/parse-slice-spec
+                         (cat head "(fn \"f\" (params (t (record T (lines str-list)))) (return i64))))")))
+           (opt-list (sp/parse-slice-spec
+                       (cat head "(fn \"f\" (params (t (optional (tuple-list T (x i64))))) (return i64))))")))
+           (empty-tuple (sp/parse-slice-spec (cat head "(fn \"f\" (params (t (tuple T))) (return i64))))")))
+           (tuple-sub-ret (sp/parse-slice-spec
+                            (cat head "(fn \"f\" (params) (return (tuple T (src substr))))))")))
+           (tup-fp (if (at tup 0) (sp/spec-abi-fingerprint (at tup 1)) ""))
+           (rec-fp (if (at rec 0) (sp/spec-abi-fingerprint (at rec 1)) ""))
+           (tup-fn (if (at tup 0) (car (sp/slicespec-exports (at tup 1))) nil))
            (mixed (sp/parse-slice-spec
                     (cat head "(fn \"f\" (params (o (record O (\"baseUrl\" (optional str)) (class str)))) (return i64))))"))))
       (and (chk (at good 0) "data spec: substr, records, optionals, lists, and match parse")
@@ -703,7 +1136,19 @@
            (chk (and (not (at proto 0)) (not (at dup 0)) (not (at collide 0))
                      (not (at bare 0)) (not (at mut 0)) (not (at lib 0)) (not (at cust 0)))
                 "data spec: unsafe fields, collisions, mutable buffers, alien-lib, and custom-als fail")
-           (chk (at mixed 0) "data spec: quoted mixed-case and keyword field names parse"))))
+           (chk (at mixed 0) "data spec: quoted mixed-case and keyword field names parse")
+           (chk (and (at tup 0) (at rec 0)
+                     (equal (sp/paramspec-ty (car (sp/fnspec-params tup-fn))) "record-list")
+                     (equal (sp/fnspec-ret tup-fn) "optional"))
+                "data spec: tuples and bytes fields parse as the record tape the bridge already carries")
+           (chk (and (s/starts-with tup-fp "v6|") (s/starts-with rec-fp "v6|")
+                     (not (equal tup-fp rec-fp)))
+                "data spec: bytes fields moved the fingerprint version, and a tuple schema still differs from its dict twin")
+           (chk (and (not (at bare-tuple 0)) (not (at list-in-tuple 0))
+                     (s/contains (at list-in-tuple 2) "records are flat")
+                     (not (at lines 0)) (not (at lines-atom 0)) (not (at opt-list 0))
+                     (not (at empty-tuple 0)) (not (at tuple-sub-ret 0)))
+                "data spec: bare tuples, lists inside records, optional lists, and returned ranges fail by name"))))
 
   ;; Builds the shared kernels everywhere, then runs host checks, verify, stubs, and cross-compiles.
   (def test-v080-data ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
@@ -752,26 +1197,28 @@
                (pyi (sh/read-file-or (sh/path-join py-out "data_py.pyi") ""))
                (dts (sh/read-file-or (sh/path-join nd-out "data_nd.d.ts") ""))
                (wdts (sh/read-file-or (sh/path-join wm-out "data_wm.d.ts") ""))
+               (ndjs (sh/read-file-or (sh/path-join nd-out "data_nd.js") ""))
+               (ndals (sh/read-file-or (sh/path-join nd-out "data_nd_nodebridge.als") ""))
                (abin (at (bld/resolve-alien-tools adir) 1))
                (xa (sh/exec-cmd
                      (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
-                           "--allow-extern-c" "--allow-static-mut"
+                           "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
                            "--file" (sh/path-join py-out "data_py_pybridge.als")
                            "--out-obj" (sh/path-join d "py_a64.o")) ""))
                (xb (sh/exec-cmd
                      (list abin "--alien-s" "--target" "aarch64-apple-darwin" "-O2"
-                           "--allow-extern-c" "--allow-static-mut"
+                           "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd"
                            "--file" (sh/path-join nd-out "data_nd_nodebridge.als")
                            "--out-obj" (sh/path-join d "nd_mac.o")) "")))
           (and (spec-checks)
                (chk (and (fx= (at r-py 0) 0) (s/contains (at r-py 1) "DATA_PY_OK"))
-                    (cat "data python: codepoint ranges, tokens, options, handleMatch, accessor tricks, "
+                    (cat "data python: codepoint ranges, tokens, diff tuples at real size, bytes, handleMatch, accessor tricks, "
                          "malformed tapes, spilled buffers, fallback " (at r-py 2)))
                (chk (and (fx= (at r-js 0) 0) (s/contains (at r-js 1) "DATA_JS_OK"))
-                    (cat "data node+wasm+esm: UTF-16 ranges, split pairs, getters read once, "
+                    (cat "data node+wasm+esm: UTF-16 ranges, tuple arrays at real size, bytes, getters read once, "
                          "matches with indices, malformed tapes, fallback " (at r-js 2)))
                (chk (and (at v-py 0) (at v-nd 0) (at v-wm 0))
-                    (cat "data verify: fuzzers draw ranges, records, and optionals from their schemas "
+                    (cat "data verify: fuzzers draw ranges, records, tuples, bytes, and optionals from their schemas "
                          (at v-py 1) " / " (at v-nd 1) " / " (at v-wm 1)))
                (chk (and (not (at v-match 0)) (s/contains (at v-match 1) "does not know the caller's regex"))
                     "data verify: a match export is refused by name, since its regex is the caller's")
@@ -780,8 +1227,22 @@
                          (s/contains dts "text?: string | null | undefined")
                          (s/contains dts "text: string | null")
                          (s/contains dts "RegExpExecArray | null")
-                         (s/contains wdts "Array<{ type: string"))
-                    "data stubs: ranges, matches, and record fields are spelled out")
+                         (s/contains wdts "Array<{ type: string")
+                         (s/contains pyi "list[tuple[int, str]]")
+                         (s/contains pyi "tuple[int, bytes | bytearray, dict[str, object], bool, float, str | None]")
+                         (s/contains pyi "-> tuple[int, bytes, dict[str, object], bool, float, str | None]")
+                         (s/contains dts "Array<[number | bigint, string]>")
+                         (s/contains dts "[number | bigint, Uint8Array | Int8Array, { lo: number | bigint; hi: number | bigint }, boolean, number, string | null | undefined]")
+                         (s/contains wdts "): [number | bigint, Uint8Array,"))
+                    "data stubs: ranges, matches, record fields, exact tuples, and bytes are spelled out")
+               (chk (and (s/contains ndjs "// token_bump:") (s/contains ndjs "// match_group:")
+                         (s/contains ndjs "// first_line:")
+                         (not (s/contains ndjs "// clean_value:"))
+                         (not (s/contains ndjs "// diff_echo:"))
+                         (s/contains ndals "am-d-e-bytes")
+                         (not (s/contains ndals "am-d-enc-match"))
+                         (not (s/contains ndals "am-d-enc-substr")))
+                    "data routing: Node sends records, matches, and ranges to JavaScript, and flat shapes to the addon")
                (chk (and (fx= (at xa 0) 0) (fx= (at xb 0) 0))
                     "data bridges: python and node bridges cross-compile to AArch64 Linux and Darwin"))))))
 )

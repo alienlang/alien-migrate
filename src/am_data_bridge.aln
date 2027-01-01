@@ -1,12 +1,13 @@
-;;; src/am_data_bridge.aln -- Generated data-boundary runtimes (substr, records, optionals, match).
-;;; The host wrapper owns snapshots because only the host can slice its own string, read an
-;;; accessor once, and run its own regex; kernels see the tape layouts docs/abi.md defines.
+;;; src/am_data_bridge.aln -- Data-boundary types for stubs, plus the JavaScript codec.
+;;; Wasm uses this codec for every shape, since it has no native bridge. Node uses it for
+;;; the shapes where JIT-compiled JavaScript beat public Node-API, with the generator
+;;; choosing per parameter and return from the manifest rather than at runtime.
 (module am_data_bridge
-  (export spec-has-data-p fn-params-literal fn-ret-literal py-data-runtime js-data-runtime
-    py-schema-type ts-schema-type)
+  (export spec-has-data-p js-data-runtime node-js-data-runtime py-schema-type ts-schema-type)
   (import str :as s)
   (import sjson :as j)
   (import am_spec :as sp)
+  (import am_data_als :as da)
 
   ;; True when any export in fs uses a data-boundary parameter or return.
   (def- exports-have-data-p ((fs (list sp/FnSpec))) -> bool
@@ -18,26 +19,6 @@
   ;; True when spec needs the data runtime in its generated wrapper.
   (def spec-has-data-p ((spec sp/SliceSpec)) -> bool
     (exports-have-data-p (sp/slicespec-exports spec)))
-
-  ;; Formats parameters as a JSON-shaped literal, which Python and JavaScript both read as written.
-  (def- params-literal-loop ((ps (list sp/ParamSpec)) (acc (list str))) -> str
-    (if (null ps)
-      (cat "[" (s/join-nonempty (reverse acc) ",") "]")
-      (let* ((p (car ps))
-             (d (sp/paramspec-detail p)))
-        (params-literal-loop (cdr ps)
-          (cons (cat "[\"" (sp/paramspec-name p) "\",\"" (sp/paramspec-ty p) "\","
-                     (if (fx> (len d) 0) d "[]") "]")
-                acc)))))
-
-  ;; Parameter descriptor literal for f's generated wrapper call.
-  (def fn-params-literal ((f sp/FnSpec)) -> str
-    (params-literal-loop (sp/fnspec-params f) nil))
-
-  ;; Return schema literal for f, or [] when the native return needs no decoding.
-  (def fn-ret-literal ((f sp/FnSpec)) -> str
-    (let ((d (sp/fnspec-ret-detail f)))
-      (if (fx> (len d) 0) d "[]")))
 
   ;; Decodes a schema literal the manifest parser already validated.
   (def- decode-schema ((detail str)) -> any
@@ -55,6 +36,14 @@
         (ts-fields-loop fs (fx+ i 1) in-ret
           (cons (cat nm (if opt "?" "") ": " (schema-type "ts" sch in-ret)) acc)))))
 
+  ;; Formats tuple field types in declaration order, with no names and no optional
+  ;; element marker, because a tuple always carries every declared position.
+  (def- tuple-fields-loop ((target str) (fs any) (i i64) (in-ret bool) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) ", ")
+      (tuple-fields-loop target fs (fx+ i 1) in-ret
+        (cons (schema-type target (at (at fs i) 1) in-ret) acc))))
+
   ;; Maps one decoded schema to a Python or TypeScript type. Optional inputs also accept a
   ;; missing value, while optional outputs are always present as None or null.
   (def- schema-type ((target str) (sch any) (in-ret bool)) -> str
@@ -64,6 +53,12 @@
         ((equal k "bool") (if (equal target "py") "bool" "boolean"))
         ((equal k "f64") (if (equal target "py") "float" "number"))
         ((equal k "str") (if (equal target "py") "str" "string"))
+        ((equal k "bytes")
+         (cond
+           ((and (equal target "py") in-ret) "bytes")
+           ((equal target "py") "bytes | bytearray")
+           (in-ret "Uint8Array")
+           (t "Uint8Array | Int8Array")))
         ((equal k "substr")
          (if (equal target "py") "tuple[str, int, int]" "[string, number, number]"))
         ((equal k "optional")
@@ -76,6 +71,10 @@
          (if (equal target "py")
            "dict[str, object]"
            (cat "{ " (ts-fields-loop (at sch 2) 0 in-ret nil) " }")))
+        ((equal k "tuple")
+         (if (equal target "py")
+           (cat "tuple[" (tuple-fields-loop target (at sch 2) 0 in-ret nil) "]")
+           (cat "[" (tuple-fields-loop target (at sch 2) 0 in-ret nil) "]")))
         ((equal k "record-list")
          (if (equal target "py")
            (cat "list[" (schema-type target (at sch 1) in-ret) "]")
@@ -90,248 +89,353 @@
   (def ts-schema-type ((detail str) (in-ret bool)) -> str
     (schema-type "ts" (decode-schema detail) in-ret))
 
-  ;; Generated Python data runtime, part 1.
-  (def- py-data-runtime-p1 () -> str
-    (cat
-      "# Data-boundary runtime: substring ranges, flat records, optionals, match tapes.\n"
-      "# The manifest schema is the contract; this code snapshots declared data once,\n"
-      "# and it validates a whole returned tape before building any host value.\n"
-      "import re as _am_re\n"
-      "import struct as _am_struct\n"
-      "_AM_CAP = 268435456\n"
-      "_AM_COUNT = 16777216\n"
-      "_AM_MISSING = object()\n"
-      "def _am_bad(msg):\n"
-      "    raise TypeError(msg)\n"
-      "def _am_put(out, bs):\n"
-      "    if len(out) + len(bs) > _AM_CAP:\n"
-      "        raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-      "    out.extend(bs)\n"
-      "def _am_word(out, v):\n"
-      "    out.extend(v.to_bytes(8, \"little\", signed=True))\n"
-      "def _am_str_bytes(v, where):\n"
-      "    if not isinstance(v, str):\n"
-      "        _am_bad(where + \": expected str\")\n"
-      "    return str.encode(v, \"utf-8\")\n"
-      "def _am_put_str(out, v, where):\n"
-      "    bs = _am_str_bytes(v, where)\n"
-      "    _am_word(out, len(bs)); _am_put(out, bs)\n"
-      "def _am_substr(v, lo, hi, where):\n"
-      "    if not isinstance(v, str):\n"
-      "        _am_bad(where + \": expected str\")\n"
-      "    for x in (lo, hi):\n"
-      "        if isinstance(x, bool) or not isinstance(x, int):\n"
-      "            _am_bad(where + \": substring offsets must be int codepoint indices\")\n"
-      "    n = str.__len__(v)\n"
-      "    if lo < 0 or hi < lo or hi > n:\n"
-      "        raise IndexError(where + \": substring range [\" + str(lo) + \", \" + str(hi) + \") is outside a string of \" + str(n) + \" codepoints (offsets are codepoints, negative indices are not accepted, and ranges are not clamped)\")\n"
-      "    # str.__getitem__ keeps a subclass from redefining slicing; a lone\n"
-      "    # surrogate inside the range raises UnicodeEncodeError here, while one\n"
-      "    # outside the range is never looked at.\n"
-      "    return lo, hi - lo, str.encode(str.__getitem__(v, slice(lo, hi)), \"utf-8\")\n"
-      "def _am_encode(out, schema, v, where):\n"
-      "    k = schema[0]\n"
-      "    if k == \"i64\":\n"
-      "        if isinstance(v, bool) or not isinstance(v, int):\n"
-      "            _am_bad(where + \": expected int\")\n"
-      "        if v < -(1 << 63) or v >= (1 << 63):\n"
-      "            raise OverflowError(where + \": int is outside the i64 range\")\n"
-      "        _am_word(out, v)\n"
-      "    elif k == \"bool\":\n"
-      "        if type(v) is not bool:\n"
-      "            _am_bad(where + \": expected bool\")\n"
-      "        _am_word(out, 1 if v else 0)\n"
-      "    elif k == \"f64\":\n"
-      "        if isinstance(v, bool) or not isinstance(v, (int, float)):\n"
-      "            _am_bad(where + \": expected float\")\n"
-      "        _am_put(out, _am_struct.pack(\"<d\", float(v)))\n"
-      "    elif k == \"str\":\n"
-      "        _am_put_str(out, v, where)\n"
-      "    elif k == \"substr\":\n"
-      "        if type(v) is not tuple or len(v) != 3:\n"
-      "            _am_bad(where + \": expected a (string, start, end) tuple\")\n"
-      "        base, hlen, bs = _am_substr(v[0], v[1], v[2], where)\n"
-      "        _am_word(out, base); _am_word(out, hlen); _am_word(out, len(bs)); _am_put(out, bs)\n"
-      "    elif k == \"optional\":\n"
-      "        if v is _AM_MISSING or v is None:\n"
-      "            _am_word(out, 0)\n"
-      "        else:\n"
-      "            _am_word(out, 1); _am_encode(out, schema[1], v, where)\n"
-      "    elif k == \"record\":\n"
-      "        if not isinstance(v, dict):\n"
-      "            _am_bad(where + \": expected dict for record \" + schema[1])\n"
-      "        for fname, fschema in schema[2]:\n"
-      "            try:\n"
-      "                fv = v[fname]  # the one read of this field, accessors included\n"
-      "            except KeyError:\n"
-      "                fv = _AM_MISSING\n"
-      "            if fv is _AM_MISSING and fschema[0] != \"optional\":\n"
-      "                _am_bad(where + \".\" + fname + \": missing field\")\n"
-      "            _am_encode(out, fschema, fv, where + \".\" + fname)\n"
-      "    elif k == \"record-list\":\n"
-      "        if not isinstance(v, list):\n"
-      "            _am_bad(where + \": expected list for record-list\")\n"
-      "        n = len(v)  # length snapshot; elements are read once each below\n"
-      "        if n > _AM_COUNT:\n"
-      "            raise OverflowError(where + \": record-list exceeds ABI cap (16777216 records)\")\n"
-      "        _am_word(out, n)\n"
-      "        for i in range(n):\n"
-      "            _am_encode(out, schema[1], v[i], where + \"[\" + str(i) + \"]\")\n"
-      "    else:\n"
-      "        _am_bad(where + \": unknown data schema\")\n"
-      "def _am_tape(schema, v, where):\n"
-      "    out = bytearray(); _am_encode(out, schema, v, where)\n"
-      "    if len(out) > _AM_CAP:\n"
-      "        raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"))
+  ;; Joins reversed generated-code fragments, which is how every loop below accumulates.
+  (def- join-rev ((acc (list str))) -> str
+    (s/join-nonempty (reverse acc) ""))
 
-  ;; Generated Python data runtime, part 2.
-  (def- py-data-runtime-p2 () -> str
-    (cat
-      "    return bytes(out)\n"
-      "def _am_match_tape(v, where):\n"
-      "    out = bytearray()\n"
-      "    if v is None:\n"
-      "        _am_word(out, 0); return bytes(out)\n"
-      "    if not isinstance(v, _am_re.Match):\n"
-      "        _am_bad(where + \": expected re.Match or None (run the host regex first)\")\n"
-      "    regs = v.regs; subject = v.string; pos = v.pos; endpos = v.endpos\n"
-      "    names = {}\n"
-      "    for nm, i in v.re.groupindex.items():\n"
-      "        names[i] = nm\n"
-      "    if not isinstance(subject, str):\n"
-      "        _am_bad(where + \": match subject must be str, not bytes\")\n"
-      "    _am_word(out, 1); _am_word(out, pos); _am_word(out, endpos); _am_word(out, len(regs))\n"
-      "    for i in range(len(regs)):\n"
-      "        lo, hi = regs[i]\n"
-      "        _am_word(out, lo); _am_word(out, hi)\n"
-      "        _am_put_str(out, names.get(i, \"\"), where)\n"
-      "        if lo < 0:\n"
-      "            _am_word(out, -1)\n"
-      "        else:\n"
-      "            bs = str.encode(str.__getitem__(subject, slice(lo, hi)), \"utf-8\")\n"
-      "            _am_word(out, len(bs)); _am_put(out, bs)\n"
-      "    return bytes(out)\n"
-      "def _am_layout():\n"
-      "    raise RuntimeError(\"kernel returned a malformed data tape\")\n"
-      "def _am_read_word(buf, pos):\n"
-      "    p = pos[0]\n"
-      "    if p + 8 > len(buf):\n"
-      "        _am_layout()\n"
-      "    pos[0] = p + 8\n"
-      "    return _am_struct.unpack_from(\"<q\", buf, p)[0]\n"
-      "def _am_decode(buf, pos, schema, build):\n"
-      "    k = schema[0]\n"
-      "    if k == \"i64\":\n"
-      "        return _am_read_word(buf, pos)\n"
-      "    if k == \"bool\":\n"
-      "        v = _am_read_word(buf, pos)\n"
-      "        if v not in (0, 1):\n"
-      "            _am_layout()\n"
-      "        return v == 1\n"
-      "    if k == \"f64\":\n"
-      "        if pos[0] + 8 > len(buf):\n"
-      "            _am_layout()\n"
-      "        v = _am_struct.unpack(\"<d\", buf[pos[0]:pos[0] + 8])[0]; pos[0] += 8; return v\n"
-      "    if k == \"str\":\n"
-      "        n = _am_read_word(buf, pos)\n"
-      "        if n < 0 or n > len(buf) - pos[0]:\n"
-      "            _am_layout()\n"
-      "        bs = buf[pos[0]:pos[0] + n]; pos[0] += n\n"
-      "        return bs.decode(\"utf-8\")  # strict: never replacement characters\n"
-      "    if k == \"optional\":\n"
-      "        tag = _am_read_word(buf, pos)\n"
-      "        if tag == 0:\n"
-      "            return None\n"
-      "        if tag != 1:\n"
-      "            _am_layout()\n"
-      "        return _am_decode(buf, pos, schema[1], build)\n"
-      "    if k == \"record\":\n"
-      "        out = {}\n"
-      "        for fname, fschema in schema[2]:\n"
-      "            fv = _am_decode(buf, pos, fschema, build)\n"
-      "            if build:\n"
-      "                out[fname] = fv\n"
-      "        return out\n"
-      "    if k == \"record-list\":\n"
-      "        n = _am_read_word(buf, pos)\n"
-      "        if n < 0 or n > _AM_COUNT:\n"
-      "            _am_layout()\n"
-      "        out = []\n"
-      "        for _i in range(n):\n"
-      "            rv = _am_decode(buf, pos, schema[1], build)\n"
-      "            if build:\n"
-      "                out.append(rv)\n"
-      "        return out\n"
-      "    _am_layout()\n"
-      "def _am_from_tape(buf, schema):\n"
-      "    pos = [0]\n"
-      "    _am_decode(buf, pos, schema, False)\n"
-      "    if pos[0] != len(buf):\n"
-      "        _am_layout()\n"
-      "    return _am_decode(buf, [0], schema, True)\n"
-      "def _am_data_call(fn, name, params, ret, args):\n"
-      "    want = sum(3 if p[1] == \"substr\" else 1 for p in params)\n"
-      "    if len(args) != want:\n"
-      "        raise TypeError(name + \"() takes exactly \" + str(want) + \" argument(s), got \" + str(len(args)))\n"
-      "    native = []; at = 0\n"
-      "    for pname, ty, schema in params:\n"
-      "        if ty == \"substr\":\n"
-      "            base, hlen, bs = _am_substr(args[at], args[at + 1], args[at + 2], pname); at += 3\n"))
+  ;; Host arguments ps takes, counting a substring range as the three it is.
+  (def- arg-count ((ps (list sp/ParamSpec)) (n i64)) -> i64
+    (if (null ps)
+      n
+      (arg-count (cdr ps) (fx+ n (if (equal (sp/paramspec-ty (car ps)) "substr") 3 1)))))
 
-  ;; Generated Python data runtime, part 3.
-  (def- py-data-runtime-p3 () -> str
-    (cat
-      "            if len(bs) + 16 > _AM_CAP:\n"
-      "                raise OverflowError(pname + \": substring exceeds ABI cap (256 MiB)\")\n"
-      "            native.append(base.to_bytes(8, \"little\", signed=True) + hlen.to_bytes(8, \"little\", signed=True) + bs)\n"
-      "        elif ty == \"match\":\n"
-      "            native.append(_am_match_tape(args[at], pname)); at += 1\n"
-      "        elif schema:\n"
-      "            native.append(_am_tape(schema, args[at], pname)); at += 1\n"
-      "        else:\n"
-      "            native.append(args[at]); at += 1\n"
-      "    out = fn(*native)\n"
-      "    return _am_from_tape(out, ret) if ret else out\n"
-      "def _am_wrap(fn, name, params, ret):\n"
-      "    def _wrapped(*args):\n"
-      "        return _am_data_call(fn, name, params, ret, args)\n"
-      "    _wrapped.__name__ = name\n"
-      "    return _wrapped\n"))
+  ;; True when a decoded schema is an optional, whose field may simply be absent.
+  (def- optional-p ((sch any)) -> bool
+    (equal (str (at sch 0)) "optional"))
 
-  ;; Generated Python data runtime, whole.
-  (def py-data-runtime () -> str
-    (cat (py-data-runtime-p1) (py-data-runtime-p2) (py-data-runtime-p3) "\n"))
 
-  ;; Generated JavaScript data runtime, part 1.
-  (def- js-data-runtime-p1 () -> str
+  ;; Entries mapping data export names to their generated wrappers.
+  (def- wrap-entries ((fs (list sp/FnSpec)) (i i64) (prefix str) (node-p bool) (acc (list str))) -> str
+    (if (null fs)
+      (s/join-nonempty (reverse acc) ", ")
+      (wrap-entries (cdr fs) (fx+ i 1) prefix node-p
+        (if (if node-p (da/node-js-fn-p (car fs)) (sp/fn-has-data-p (car fs)))
+          (cons (cat "\"" (sp/fnspec-host-name (car fs)) "\": " prefix (str i)) acc)
+          acc))))
+
+  ;; JavaScript statements that read and encode record or tuple fields from i on, one
+  ;; read per field, getters included, with field names built only on the error path.
+  (def- js-enc-fields ((fs any) (i i64) (v str) (w str) (ind str) (tuple-p bool)
+                       (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (join-rev acc)
+      (let* ((fld (at fs i))
+             (fnm (str (at fld 0)))
+             (fsch (at fld 1))
+             (fv (cat v "_" (str i)))
+             (fw (cat w " + \"." fnm "\""))
+             (read
+               (if tuple-p
+                 (cat ind "const " fv " = " v "[" (str i) "];\n")
+                 (cat ind "const " fv " = " v "[\"" fnm "\"]; // the one read of this field\n"
+                      (if (optional-p fsch)
+                        ""
+                        (cat ind "if (" fv " === undefined) throw new TypeError(" fw
+                             " + \": missing field\");\n"))))))
+        (js-enc-fields fs (fx+ i 1) v w ind tuple-p
+          (cons (cat read (js-enc fsch fv fw ind)) acc)))))
+
+  ;; JavaScript statements that encode v under schema sch into w[riter]. As in the
+  ;; native bridges, the schema decides the statements in the generator rather than at call time.
+  (def- js-enc ((sch any) (v str) (w str) (ind str)) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "i64")
+         (cat ind "if (typeof " v " === \"number\" && Number.isSafeInteger(" v ")) __amDWord(w, " v ");\n"
+              ind "else if (typeof " v " === \"bigint\" && " v " >= __amDMinI64 && " v " <= __amDMaxI64) __amDWord(w, " v ");\n"
+              ind "else if (typeof " v " === \"bigint\") throw new RangeError(" w " + \": integer is outside the i64 range\");\n"
+              ind "else throw new TypeError(" w " + \": expected safe integer or bigint\");\n"))
+        ((equal k "bool")
+         (cat ind "if (typeof " v " !== \"boolean\") throw new TypeError(" w " + \": expected boolean\");\n"
+              ind "__amDWord(w, " v " ? 1 : 0);\n"))
+        ((equal k "f64")
+         (cat ind "if (typeof " v " !== \"number\") throw new TypeError(" w " + \": expected number\");\n"
+              ind "__amDGrow(w, 8); w.dv.setFloat64(w.n, " v ", true); w.n += 8;\n"))
+        ((equal k "str")
+         (cat ind "if (typeof " v " !== \"string\") throw new TypeError(" w " + \": expected string\");\n"
+              ind "if (!__amDWellFormed(" v ")) throw new RangeError(" w " + \": lone UTF-16 surrogate in string: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\");\n"
+              ind "const " v "_b = __amDUtf8(" v "); __amDWord(w, " v "_b.byteLength); __amDPut(w, " v "_b);\n"))
+        ((equal k "bytes")
+         (cat ind "const " v "_b = __amDRawBytes(" v ", " w "); __amDWord(w, " v "_b.byteLength); __amDPut(w, " v "_b);\n"))
+        ((equal k "substr")
+         (cat ind "__amDPutSubstr(w, " v ", " w ");\n"))
+        ((equal k "optional")
+         (cat ind "if (" v " === undefined || " v " === null) __amDWord(w, 0);\n"
+              ind "else {\n"
+              ind "  __amDWord(w, 1);\n"
+              (js-enc (at sch 1) v w (cat ind "  "))
+              ind "}\n"))
+        ((equal k "record")
+         (cat ind "if (" v " === null || typeof " v " !== \"object\" || Array.isArray(" v ")) throw new TypeError(" w " + \": expected object for record " (str (at sch 1)) "\");\n"
+              (js-enc-fields (at sch 2) 0 v w ind nil nil)))
+        ((equal k "tuple")
+         (cat ind "if (!Array.isArray(" v ")) throw new TypeError(" w " + \": expected array for tuple " (str (at sch 1)) "\");\n"
+              ind "if (" v ".length !== " (str (len (at sch 2))) ") throw new TypeError(" w " + \": expected an array of " (str (len (at sch 2))) " fields for " (str (at sch 1)) ", got \" + " v ".length);\n"
+              (js-enc-fields (at sch 2) 0 v w ind t nil)))
+        (t ;; record-list, which only ever sits at the top of a schema
+         (cat ind "if (!Array.isArray(" v ")) throw new TypeError(" w " + \": expected array\");\n"
+              ind "const " v "_n = " v ".length; // length snapshot; elements are read once each below\n"
+              ind "if (" v "_n > 16777216) throw new RangeError(" w " + \": list exceeds ABI cap (16777216 records or tuples)\");\n"
+              ind "__amDWord(w, " v "_n);\n"
+              ind "for (let " v "_i = 0; " v "_i < " v "_n; " v "_i++) {\n"
+              ind "  const " v "_e = " v "[" v "_i];\n"
+              (js-enc (at sch 1) (cat v "_e")
+                      (cat w " + \"[\" + " v "_i + \"]\"") (cat ind "  "))
+              ind "}\n")))))
+
+  ;; JavaScript statements that check or build record or tuple fields from i on.
+  (def- js-dec-fields ((fs any) (i i64) (r str) (ind str) (build bool) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (join-rev acc)
+      (js-dec-fields fs (fx+ i 1) r ind build
+        (cons (cat (if build (cat ind "let " r "_" (str i) ";\n") "")
+                   (js-dec (at (at fs i) 1) (cat r "_" (str i)) ind build))
+              acc))))
+
+  ;; An object or array literal over the field values js-dec-fields just built, which
+  ;; gives every record of a schema the same shape instead of growing keys one by one.
+  (def- js-field-literal ((fs any) (i i64) (r str) (tuple-p bool) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (let ((body (s/join-nonempty (reverse acc) ", ")))
+        (if tuple-p (cat "[" body "]") (cat "{" body "}")))
+      (js-field-literal fs (fx+ i 1) r tuple-p
+        (cons (if tuple-p
+                (cat r "_" (str i))
+                (cat "\"" (str (at (at fs i) 0)) "\": " r "_" (str i)))
+              acc))))
+
+  ;; JavaScript statements for one pass over a returned tape, under the same contract
+  ;; as the native bridges: the checking pass builds nothing and proves the layout, then the
+  ;; building pass trusts that proof, since nothing can mutate the buffer between two
+  ;; synchronous passes that run no caller code.
+  (def- js-dec ((sch any) (r str) (ind str) (build bool)) -> str
+    (let* ((k (str (at sch 0)))
+           ;; Bounds belong to the checking pass alone; the building pass has the proof.
+           (room (if build "" (cat ind "if (p + 8 > z) throw __amDLayout();\n"))))
+      (cond
+        ((equal k "i64")
+         (if build
+           (cat ind r " = __amDI64(dv, p); p += 8;\n")
+           (cat room ind "p += 8;\n")))
+        ((equal k "bool")
+         (if build
+           (cat ind r " = dv.getInt32(p, true) === 1; p += 8;\n")
+           (cat room
+                ind "const " r "_t = __amDNum(dv, p); p += 8;\n"
+                ind "if (" r "_t !== 0 && " r "_t !== 1) throw __amDLayout();\n")))
+        ((equal k "f64")
+         (if build
+           (cat ind r " = dv.getFloat64(p, true); p += 8;\n")
+           (cat room ind "p += 8;\n")))
+        ((equal k "str")
+         (if build
+           (cat ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind r " = __amDDec.decode(buf.subarray(p, p + " r "_n)); p += " r "_n;\n")
+           (cat room
+                ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind "if (" r "_n < 0 || " r "_n > z - p) throw __amDLayout();\n"
+                ind "__amDCkStr(buf, p, " r "_n); p += " r "_n;\n")))
+        ((equal k "bytes")
+         (if build
+           ;; A new Uint8Array, because a Node Buffer slice is a view rather than a copy.
+           (cat ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind r " = new Uint8Array(buf.subarray(p, p + " r "_n)); p += " r "_n;\n")
+           (cat room
+                ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind "if (" r "_n < 0 || " r "_n > z - p) throw __amDLayout();\n"
+                ind "p += " r "_n;\n")))
+        ((equal k "optional")
+         (if build
+           (cat ind "if (dv.getInt32(p, true) === 1) { p += 8;\n"
+                (js-dec (at sch 1) r (cat ind "  ") build)
+                ind "} else { p += 8; " r " = null; }\n")
+           (cat room
+                ind "const " r "_t = __amDNum(dv, p); p += 8;\n"
+                ind "if (" r "_t === 1) {\n"
+                (js-dec (at sch 1) r (cat ind "  ") build)
+                ind "} else if (" r "_t !== 0) throw __amDLayout();\n")))
+        ((or (equal k "record") (equal k "tuple"))
+         (cat (js-dec-fields (at sch 2) 0 r ind build nil)
+              (if build
+                (cat ind r " = " (js-field-literal (at sch 2) 0 r (equal k "tuple") nil) ";\n")
+                "")))
+        (t ;; record-list
+         (if build
+           (cat ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind r " = new Array(" r "_n);\n"
+                ind "for (let " r "_i = 0; " r "_i < " r "_n; " r "_i++) {\n"
+                ind "  let " r "_e;\n"
+                (js-dec (at sch 1) (cat r "_e") (cat ind "  ") build)
+                ind "  " r "[" r "_i] = " r "_e;\n"
+                ind "}\n")
+           (cat room
+                ind "const " r "_n = __amDNum(dv, p); p += 8;\n"
+                ind "if (" r "_n < 0 || " r "_n > 16777216) throw __amDLayout();\n"
+                ind "for (let " r "_i = 0; " r "_i < " r "_n; " r "_i++) {\n"
+                (js-dec (at sch 1) (cat r "_e") (cat ind "  ") build)
+                ind "}\n"))))))
+
+  ;; True when this JavaScript runtime should encode p, rather than pass its value through.
+  (def- js-param-p ((p sp/ParamSpec) (node-p bool)) -> bool
+    (and (sp/data-param-p (sp/paramspec-ty p))
+         (or (not node-p) (not (da/node-native-param-p p)))))
+
+  ;; True when this JavaScript runtime should decode f's return from a tape.
+  (def- js-ret-p ((f sp/FnSpec) (node-p bool)) -> bool
+    (and (fx> (len (sp/fnspec-ret-detail f)) 0)
+         (or (not node-p) (not (da/node-native-ret-p f)))))
+
+  ;; Encoder functions for the schema parameters among ps, named by export and parameter.
+  (def- js-encoders ((ps (list sp/ParamSpec)) (i i64) (j i64) (node-p bool) (acc (list str))) -> str
+    (if (null ps)
+      (join-rev acc)
+      (let* ((p0 (car ps))
+             (detail (sp/paramspec-detail p0))
+             (fn (if (and (fx> (len detail) 0) (js-param-p p0 node-p))
+                   (cat "function __amDE" (str i) "_" (str j) "(v) {\n"
+                        "  const w = __amDWriter();\n"
+                        (js-enc (decode-schema detail) "v"
+                                (cat "\"" (sp/paramspec-name p0) "\"") "  ")
+                        "  return w.b.slice(0, w.n);\n"
+                        "}\n")
+                   "")))
+        (js-encoders (cdr ps) i (fx+ j 1) node-p (cons fn acc)))))
+
+  ;; Native call arguments for ps, where j counts parameters and at counts host arguments.
+  (def- js-call-args ((ps (list sp/ParamSpec)) (i i64) (j i64) (at i64) (node-p bool) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) ", ")
+      (let* ((p0 (car ps))
+             (ty (sp/paramspec-ty p0))
+             (nm (sp/paramspec-name p0))
+             (arg (cond
+                    ((and (equal ty "substr") (js-param-p p0 node-p))
+                     (cat "__amDSubstrTape(args[" (str at) "], args[" (str (fx+ at 1))
+                          "], args[" (str (fx+ at 2)) "], \"" nm "\")"))
+                    ((and (equal ty "match") (js-param-p p0 node-p))
+                     (cat "__amDMatchTape(args[" (str at) "], \"" nm "\")"))
+                    ((and (fx> (len (sp/paramspec-detail p0)) 0) (js-param-p p0 node-p))
+                     (cat "__amDE" (str i) "_" (str j) "(args[" (str at) "])"))
+                    (t (cat "args[" (str at) "]")))))
+        (js-call-args (cdr ps) i (fx+ j 1)
+                      (fx+ at (if (equal ty "substr") 3 1)) node-p (cons arg acc)))))
+
+  ;; One export's JavaScript encoders, decoder, and wrapper. Native Node shapes pass
+  ;; through this wrapper untouched when another shape in the same call needs it.
+  (def- js-export ((f sp/FnSpec) (i i64) (node-p bool)) -> str
+    (let* ((nm (sp/fnspec-host-name f))
+           (ret (sp/fnspec-ret-detail f))
+           (call (cat "fn(" (js-call-args (sp/fnspec-params f) i 0 0 node-p nil) ")"))
+           (want (arg-count (sp/fnspec-params f) 0)))
+      (cat "// " nm ": generated from the manifest schema, so this is the contract as code.\n"
+           (js-encoders (sp/fnspec-params f) i 0 node-p nil)
+           (if (js-ret-p f node-p)
+             (cat "function __amDD" (str i) "(buf0) {\n"
+                  "  const buf = buf0 instanceof Uint8Array ? buf0 : new Uint8Array(buf0.buffer, buf0.byteOffset, buf0.byteLength);\n"
+                  "  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);\n"
+                  "  const z = buf.byteLength; let p = 0;\n"
+                  "  // Validate the whole tape first, and build nothing yet. The cursor must land\n"
+                  "  // exactly on the end, and only then does the second pass build host values.\n"
+                  "  {\n"
+                  (js-dec (decode-schema ret) "r" "    " nil)
+                  "  }\n"
+                  "  if (p !== z) throw __amDLayout();\n"
+                  "  p = 0; let r;\n"
+                  (js-dec (decode-schema ret) "r" "  " t)
+                  "  return r;\n"
+                  "}\n")
+             "")
+           "function __amDW" (str i) "(fn) {\n"
+           "  return (...args) => {\n"
+           "    if (args.length !== " (str want) ") throw new TypeError(\"" nm "() takes exactly "
+           (str want) " argument(s), got \" + args.length);\n"
+           "    return " (if (js-ret-p f node-p) (cat "__amDD" (str i) "(" call ")") call) ";\n"
+           "  };\n"
+           "}\n")))
+
+  ;; Generated JavaScript code for every data export, keeping export indexes stable.
+  (def- js-exports ((fs (list sp/FnSpec)) (i i64) (node-p bool) (acc (list str))) -> str
+    (if (null fs)
+      (join-rev acc)
+      (js-exports (cdr fs) (fx+ i 1) node-p
+        (cons (if (if node-p (da/node-js-fn-p (car fs)) (sp/fn-has-data-p (car fs)))
+                (js-export (car fs) i node-p)
+                "")
+              acc))))
+
+  ;; Shared JavaScript helpers, part 1: the tape writer and the word arithmetic that
+  ;; keeps ordinary lengths and integers out of BigInt entirely.
+  (def- js-helpers-p1 () -> str
     (cat
-      "// Data-boundary runtime: substring ranges, flat records, optionals, match tapes.\n"
-      "// The manifest schema is the contract; this code snapshots declared data once,\n"
-      "// and it validates a whole returned tape before building any host value.\n"
+      "// JavaScript data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
+      "// The generator wrote one encoder and decoder per manifest schema below, because\n"
+      "// interpreting a schema per field was where the pilots' time went. Snapshots still\n"
+      "// read every declared field once, and a returned tape is still validated whole\n"
+      "// before any host value is built.\n"
       "const __amDEnc = new TextEncoder();\n"
       "const __amDUtf8 = typeof Buffer !== \"undefined\" ? (s) => Buffer.from(s, \"utf8\") : (s) => __amDEnc.encode(s);\n"
       "const __amDDec = new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true });\n"
+      "const __amDMinI64 = -(1n << 63n), __amDMaxI64 = (1n << 63n) - 1n;\n"
       "function __amDWellFormed(s) {\n"
       "  return s.isWellFormed ? s.isWellFormed() : !/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/.test(s);\n"
       "}\n"
-      "function __amDWriter() { const b = new Uint8Array(512); return { b, dv: new DataView(b.buffer), n: 0 }; }\n"
+      "// A tape lives for one synchronous call and never reaches the caller, so Node's\n"
+      "// pooled allocator is the right one: a fresh zeroed 512-byte array per call cost\n"
+      "// more than the rest of a small match tape put together. Every byte below w.n is\n"
+      "// written before anyone reads it, and the slice ends exactly there.\n"
+      "const __amDAlloc = typeof Buffer !== \"undefined\" ? (n) => Buffer.allocUnsafe(n) : (n) => new Uint8Array(n);\n"
+      "function __amDWriter() { const b = __amDAlloc(512); return { b, dv: new DataView(b.buffer, b.byteOffset, b.byteLength), n: 0 }; }\n"
       "function __amDGrow(w, need) {\n"
       "  if (w.n + need <= w.b.byteLength) return;\n"
       "  if (w.n + need > 268435456) throw new RangeError(\"data tape exceeds ABI cap (256 MiB)\");\n"
       "  let cap = w.b.byteLength * 2;\n"
       "  while (cap < w.n + need) cap *= 2;\n"
-      "  const b = new Uint8Array(Math.min(cap, 268435456)); b.set(w.b.subarray(0, w.n));\n"
-      "  w.b = b; w.dv = new DataView(b.buffer);\n"
+      "  const b = __amDAlloc(Math.min(cap, 268435456)); b.set(w.b.subarray(0, w.n));\n"
+      "  w.b = b; w.dv = new DataView(b.buffer, b.byteOffset, b.byteLength);\n"
       "}\n"
       "function __amDPut(w, bs) { __amDGrow(w, bs.byteLength); w.b.set(bs, w.n); w.n += bs.byteLength; }\n"
-      "function __amDWord(w, v) { __amDGrow(w, 8); w.dv.setBigInt64(w.n, typeof v === \"bigint\" ? v : BigInt(v), true); w.n += 8; }\n"
-      "function __amDBytes(w) { return w.b.slice(0, w.n); }\n"
+      "// Safe integers and lengths go in as two 32-bit halves. BigInt keeps the job it\n"
+      "// alone can do, which is the part of i64 a number can't name exactly.\n"
+      "function __amDWord(w, v) {\n"
+      "  __amDGrow(w, 8);\n"
+      "  if (typeof v === \"bigint\") w.dv.setBigInt64(w.n, v, true);\n"
+      "  else { w.dv.setInt32(w.n, v | 0, true); w.dv.setInt32(w.n + 4, Math.floor(v / 4294967296), true); }\n"
+      "  w.n += 8;\n"
+      "}\n"
+      "function __amDLayout() { return new Error(\"kernel returned a malformed data tape\"); }\n"
+      "// A layout word as a number. Values near the buffer's size are exact, and anything\n"
+      "// far past it stays far past it when a double rounds it, so lengths, counts, tags,\n"
+      "// and booleans all compare correctly without a BigInt.\n"
+      "function __amDNum(dv, p) { return dv.getUint32(p, true) + dv.getInt32(p + 4, true) * 4294967296; }\n"
+      "function __amDI64(dv, p) { const v = __amDNum(dv, p); return Number.isSafeInteger(v) ? v : dv.getBigInt64(p, true); }\n"
+      "// UTF-8 proof for the checking pass. Short pure-ASCII strings, which is most of a\n"
+      "// token, scan faster than the decoder runs; anything longer or higher goes to the\n"
+      "// strict decoder, whose result nobody keeps.\n"
+      "function __amDCkStr(buf, p, n) {\n"
+      "  if (n <= 64) {\n"
+      "    let ascii = true;\n"
+      "    for (let i = 0; i < n; i++) if (buf[p + i] > 127) { ascii = false; break; }\n"
+      "    if (ascii) return;\n"
+      "  }\n"
+      "  try { __amDDec.decode(buf.subarray(p, p + n)); } catch { throw __amDLayout(); }\n"
+      "}\n"))
+
+  ;; Shared JavaScript helpers, part 2: ranges, whose shape isn't a schema either.
+  (def- js-helpers-p2 () -> str
+    (cat
       "function __amDStrBytes(v, where) {\n"
       "  if (typeof v !== \"string\") throw new TypeError(where + \": expected string\");\n"
       "  if (!__amDWellFormed(v)) throw new RangeError(where + \": lone UTF-16 surrogate in string: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\");\n"
       "  return __amDUtf8(v);\n"
       "}\n"
       "function __amDPutStr(w, v, where) { const bs = __amDStrBytes(v, where); __amDWord(w, bs.byteLength); __amDPut(w, bs); }\n"
+      "function __amDRawBytes(v, where) {\n"
+      "  const tag = ArrayBuffer.isView(v) ? Object.prototype.toString.call(v) : \"\";\n"
+      "  if (tag !== \"[object Uint8Array]\" && tag !== \"[object Int8Array]\") throw new TypeError(where + \": expected Uint8Array or Int8Array\");\n"
+      "  // A copy from the view itself, so a Buffer doesn't bring its pool, an own\n"
+      "  // buffer or byteLength property can't lie about it, and signed bytes stay raw.\n"
+      "  return new Uint8Array(v);\n"
+      "}\n"
       "function __amDIndex(v, where) {\n"
       "  if (typeof v === \"bigint\") {\n"
       "    if (v < -9007199254740991n || v > 9007199254740991n) throw new RangeError(where + \": substring offset is outside the usable range\");\n"
@@ -356,53 +460,27 @@
       "  if (!__amDWellFormed(range)) throw new RangeError(where + \": lone UTF-16 surrogate in substring: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\");\n"
       "  return [lo, hi - lo, __amDUtf8(range)];\n"
       "}\n"
-      "function __amDEncode(w, schema, v, where) {\n"
-      "  const k = schema[0];\n"
-      "  if (k === \"i64\") {\n"
-      "    let x;\n"
-      "    if (typeof v === \"bigint\") x = v;\n"
-      "    else if (typeof v === \"number\" && Number.isSafeInteger(v)) x = BigInt(v);\n"
-      "    else throw new TypeError(where + \": expected safe integer or bigint\");\n"
-      "    if (x < -(1n << 63n) || x >= (1n << 63n)) throw new RangeError(where + \": integer is outside the i64 range\");\n"
-      "    __amDWord(w, x);\n"
-      "  } else if (k === \"bool\") {\n"
-      "    if (typeof v !== \"boolean\") throw new TypeError(where + \": expected boolean\");\n"
-      "    __amDWord(w, v ? 1 : 0);\n"
-      "  } else if (k === \"f64\") {\n"
-      "    if (typeof v !== \"number\") throw new TypeError(where + \": expected number\");\n"
-      "    __amDGrow(w, 8); w.dv.setFloat64(w.n, v, true); w.n += 8;\n"
-      "  } else if (k === \"str\") __amDPutStr(w, v, where);\n"
-      "  else if (k === \"substr\") {\n"
-      "    if (!Array.isArray(v) || v.length !== 3) throw new TypeError(where + \": expected a [string, start, end] array\");\n"
-      "    const a = v[0], b = v[1], c = v[2];\n"
-      "    const r = __amDSubstr(a, b, c, where);\n"
-      "    __amDWord(w, r[0]); __amDWord(w, r[1]); __amDWord(w, r[2].byteLength); __amDPut(w, r[2]);\n"
-      "  } else if (k === \"optional\") {\n"
-      "    if (v === undefined || v === null) __amDWord(w, 0);\n"
-      "    else { __amDWord(w, 1); __amDEncode(w, schema[1], v, where); }\n"
-      "  } else if (k === \"record\") {\n"
-      "    if (v === null || typeof v !== \"object\" || Array.isArray(v)) throw new TypeError(where + \": expected object for record \" + schema[1]);\n"
-      "    for (const [fname, fschema] of schema[2]) {\n"
-      "      const fv = v[fname]; // the one read of this field, getters included\n"
-      "      if (fv === undefined && fschema[0] !== \"optional\") throw new TypeError(where + \".\" + fname + \": missing field\");\n"
-      "      __amDEncode(w, fschema, fv, where + \".\" + fname);\n"
-      "    }\n"
-      "  } else if (k === \"record-list\") {\n"
-      "    if (!Array.isArray(v)) throw new TypeError(where + \": expected array for record-list\");\n"
-      "    const n = v.length; // length snapshot; elements are read once each below\n"
-      "    if (n > 16777216) throw new RangeError(where + \": record-list exceeds ABI cap (16777216 records)\");\n"
-      "    __amDWord(w, n);\n"
-      "    for (let i = 0; i < n; i++) { const el = v[i]; __amDEncode(w, schema[1], el, where + \"[\" + i + \"]\"); }\n"
-      "  } else throw new TypeError(where + \": unknown data schema\");\n"
+      "function __amDSubstrTape(v, lo, hi, where) {\n"
+      "  const r = __amDSubstr(v, lo, hi, where);\n"
+      "  const w = __amDWriter(); __amDWord(w, r[0]); __amDWord(w, r[1]); __amDPut(w, r[2]);\n"
+      "  return w.b.slice(0, w.n);\n"
+      "}\n"
+      "function __amDPutSubstr(w, v, where) {\n"
+      "  if (!Array.isArray(v) || v.length !== 3) throw new TypeError(where + \": expected a [string, start, end] array\");\n"
+      "  const a = v[0], b = v[1], c = v[2];\n"
+      "  const r = __amDSubstr(a, b, c, where);\n"
+      "  __amDWord(w, r[0]); __amDWord(w, r[1]); __amDWord(w, r[2].byteLength); __amDPut(w, r[2]);\n"
       "}\n"))
 
-  ;; Generated JavaScript data runtime, part 2.
-  (def- js-data-runtime-p2 () -> str
+  ;; The JavaScript match tape writer. An exec result doesn't carry its regex, so there's
+  ;; no pattern whose group names could be kept the way Python keeps them; the writer,
+  ;; the word arithmetic, and an empty name that doesn't go through an encoder are what
+  ;; this side can honestly save.
+  (def- js-match-helper () -> str
     (cat
-      "function __amDTape(schema, v, where) { const w = __amDWriter(); __amDEncode(w, schema, v, where); return __amDBytes(w); }\n"
       "function __amDMatchTape(v, where) {\n"
       "  const w = __amDWriter();\n"
-      "  if (v === null || v === undefined) { __amDWord(w, 0); return __amDBytes(w); }\n"
+      "  if (v === null || v === undefined) { __amDWord(w, 0); return w.b.slice(0, w.n); }\n"
       "  if (!Array.isArray(v)) throw new TypeError(where + \": expected a RegExp exec result or null (run the host regex first)\");\n"
       "  const n = v.length, input = v.input, index = v.index, indices = v.indices;\n"
       "  if (typeof input !== \"string\" || !Array.isArray(indices)) throw new TypeError(where + \": match needs the indices the d flag provides, so run the host regex with d and pass its exec result\");\n"
@@ -414,93 +492,44 @@
       "  // unnamed rather than guessed.\n"
       "  const spans = new Array(n);\n"
       "  for (let i = 0; i < n; i++) spans[i] = indices[i];\n"
-      "  const nameBySpan = new Map();\n"
       "  const groups = indices.groups;\n"
+      "  let nameBySpan = null;\n"
       "  if (groups !== null && groups !== undefined) {\n"
       "    if (typeof groups !== \"object\") throw new TypeError(where + \": match indices.groups is not an object\");\n"
+      "    nameBySpan = new Map();\n"
       "    for (const nm of Object.keys(groups)) { const sp = groups[nm]; if (sp !== undefined) nameBySpan.set(sp, nm); }\n"
       "  }\n"
       "  __amDWord(w, 1); __amDWord(w, 0); __amDWord(w, input.length); __amDWord(w, n);\n"
       "  for (let i = 0; i < n; i++) {\n"
       "    const sp = spans[i];\n"
-      "    if (sp === undefined) { __amDWord(w, -1); __amDWord(w, -1); __amDPutStr(w, \"\", where); __amDWord(w, -1); continue; }\n"
+      "    if (sp === undefined) { __amDWord(w, -1); __amDWord(w, -1); __amDWord(w, 0); __amDWord(w, -1); continue; }\n"
       "    if (!Array.isArray(sp) || sp.length !== 2) throw new TypeError(where + \": match span is not a [start, end] pair\");\n"
       "    const lo = sp[0], hi = sp[1];\n"
       "    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < lo || hi > input.length) throw new TypeError(where + \": match span is outside its input\");\n"
       "    if (i === 0 && lo !== index) throw new TypeError(where + \": match index disagrees with group 0\");\n"
       "    __amDWord(w, lo); __amDWord(w, hi);\n"
-      "    __amDPutStr(w, nameBySpan.get(sp) || \"\", where);\n"
+      "    const nm = nameBySpan === null ? undefined : nameBySpan.get(sp);\n"
+      "    if (nm === undefined) __amDWord(w, 0); else __amDPutStr(w, nm, where);\n"
       "    // Group text comes from the snapshotted input and span, not from a second\n"
       "    // read of the result array, so an accessor can't disagree with itself.\n"
       "    const bs = __amDStrBytes(input.slice(lo, hi), where + \" group \" + i);\n"
       "    __amDWord(w, bs.byteLength); __amDPut(w, bs);\n"
       "  }\n"
-      "  return __amDBytes(w);\n"
-      "}\n"
-      "function __amDLayout() { return new Error(\"kernel returned a malformed data tape\"); }\n"
-      "function __amDReadWord(st) {\n"
-      "  if (st.pos + 8 > st.buf.byteLength) throw __amDLayout();\n"
-      "  const v = st.dv.getBigInt64(st.pos, true); st.pos += 8; return v;\n"
-      "}\n"
-      "function __amDDecode(st, schema, build) {\n"
-      "  const k = schema[0];\n"
-      "  if (k === \"i64\") { const v = __amDReadWord(st); return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v; }\n"
-      "  if (k === \"bool\") { const v = __amDReadWord(st); if (v !== 0n && v !== 1n) throw __amDLayout(); return v === 1n; }\n"
-      "  if (k === \"f64\") {\n"
-      "    if (st.pos + 8 > st.buf.byteLength) throw __amDLayout();\n"
-      "    const v = st.dv.getFloat64(st.pos, true); st.pos += 8; return v;\n"
-      "  }\n"
-      "  if (k === \"str\") {\n"
-      "    const n = __amDReadWord(st);\n"
-      "    if (n < 0n || n > BigInt(st.buf.byteLength - st.pos)) throw __amDLayout();\n"
-      "    const bs = st.buf.subarray(st.pos, st.pos + Number(n)); st.pos += Number(n);\n"
-      "    try { return __amDDec.decode(bs); } catch { throw __amDLayout(); }\n"
-      "  }\n"
-      "  if (k === \"optional\") { const t = __amDReadWord(st); if (t === 0n) return null; if (t !== 1n) throw __amDLayout(); return __amDDecode(st, schema[1], build); }\n"
-      "  if (k === \"record\") {\n"
-      "    const out = {};\n"
-      "    for (const [fname, fschema] of schema[2]) { const fv = __amDDecode(st, fschema, build); if (build) out[fname] = fv; }\n"
-      "    return out;\n"
-      "  }\n"
-      "  if (k === \"record-list\") {\n"
-      "    const n = __amDReadWord(st);\n"
-      "    if (n < 0n || n > 16777216n) throw __amDLayout();\n"
-      "    const out = [];\n"
-      "    for (let i = 0; i < Number(n); i++) { const rv = __amDDecode(st, schema[1], build); if (build) out.push(rv); }\n"
-      "    return out;\n"
-      "  }\n"
-      "  throw __amDLayout();\n"
-      "}\n"
-      "function __amDFromTape(buf0, schema) {\n"
-      "  const buf = buf0 instanceof Uint8Array ? buf0 : new Uint8Array(buf0.buffer, buf0.byteOffset, buf0.byteLength);\n"
-      "  const mk = () => ({ buf, pos: 0, dv: new DataView(buf.buffer, buf.byteOffset, buf.byteLength) });\n"
-      "  const st = mk();\n"
-      "  __amDDecode(st, schema, false);\n"
-      "  if (st.pos !== buf.byteLength) throw __amDLayout();\n"
-      "  return __amDDecode(mk(), schema, true);\n"
-      "}\n"
-      "function __amDCall(fn, name, params, ret, args) {\n"
-      "  const want = params.reduce((a, p) => a + (p[1] === \"substr\" ? 3 : 1), 0);\n"
-      "  if (args.length !== want) throw new TypeError(name + \"() takes exactly \" + want + \" argument(s), got \" + args.length);\n"
-      "  const native = []; let at = 0;\n"
-      "  for (const [pname, ty, schema] of params) {\n"
-      "    if (ty === \"substr\") {\n"
-      "      const r = __amDSubstr(args[at], args[at + 1], args[at + 2], pname); at += 3;\n"
-      "      const w = __amDWriter(); __amDWord(w, r[0]); __amDWord(w, r[1]); __amDPut(w, r[2]); native.push(__amDBytes(w));\n"
-      "    } else if (ty === \"match\") native.push(__amDMatchTape(args[at++], pname));\n"
-      "    else if (schema && schema.length) native.push(__amDTape(schema, args[at++], pname));\n"))
+      "  return w.b.slice(0, w.n);\n"
+      "}\n"))
 
-  ;; Generated JavaScript data runtime, part 3.
-  (def- js-data-runtime-p3 () -> str
-    (cat
-      "    else native.push(args[at++]);\n"
-      "  }\n"
-      "  const out = fn(...native);\n"
-      "  return ret && ret.length ? __amDFromTape(out, ret) : out;\n"
-      "}\n"
-      "function __amDWrap(fn, name, params, ret) { return (...args) => __amDCall(fn, name, params, ret, args); }\n"))
+  ;; Generated JavaScript data code for node-p's routing, whole.
+  (def- js-runtime ((spec sp/SliceSpec) (node-p bool)) -> str
+    (let ((fs (sp/slicespec-exports spec)))
+      (cat (js-helpers-p1) (js-helpers-p2) (js-match-helper) (js-exports fs 0 node-p nil)
+           "const __amDWraps = {" (wrap-entries fs 0 "__amDW" node-p nil) "};\n"
+           "function __amDWrap(fn, name) { return __amDWraps[name](fn); }\n\n")))
 
-  ;; Generated JavaScript data runtime, whole.
-  (def js-data-runtime () -> str
-    (cat (js-data-runtime-p1) (js-data-runtime-p2) (js-data-runtime-p3) "\n"))
+  ;; Wasm's whole JavaScript codec, since a Wasm slice has no native bridge.
+  (def js-data-runtime ((spec sp/SliceSpec)) -> str
+    (js-runtime spec nil))
+
+  ;; Node's JavaScript codec for only the shapes that measured faster there.
+  (def node-js-data-runtime ((spec sp/SliceSpec)) -> str
+    (js-runtime spec t))
 )

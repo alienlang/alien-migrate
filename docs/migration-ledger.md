@@ -104,8 +104,9 @@ your repo today.
   startup modules and the bytecode cache belong to each interpreter. The
   ledger cases alone would never touch the generated data wrapper, which is
   the newest host code in the tree, so each leg also builds a data slice
-  under ABI fingerprint v5 and calls it directly: a substring range in the
-  host's own offsets, a record list with an optional field, a top-level
+  under ABI fingerprint v6 and calls it directly: a substring range in the
+  host's own offsets, a record list with an optional field, a tuple list
+  with bytes fields, a top-level
   optional, a match the host ran, and a lone surrogate each host has to
   refuse. Direct calls are a deliberate limit rather than a shortcut, since
   `verify` refuses a match export, so a green probe wouldn't show a data
@@ -142,7 +143,7 @@ your repo today.
   harness that runs the real pattern, but a harness isn't the receipt
   `accept` requires. The ledger can still plan and track either node, and
   it won't record the migration until that proof exists. Substring ranges,
-  records, record lists, and optionals do fuzz from the manifest schema.
+  records, tuples, bytes fields, their lists, and optionals do fuzz from the manifest schema.
 - **Skipping or deferring a node.** States are `pending` and `migrated`,
   and there's no "won't migrate" yet. A grade D host boundary therefore
   stays in the queue, `next` warns about it, and `next --id <node>` lets
@@ -242,9 +243,12 @@ Only unambiguous annotations become boundary types. Python `int`, `float`,
 that match a slice type. A two-component tuple return fits the pair ABI when
 both components do, so `tuple[str, str]` drafts
 `(return (pair str-out str-out))` and `[string, bigint]` drafts
-`(return (pair str-out i64))`. A stated optional drafts too, as do a Python
+`(return (pair str-out i64))`. Fixed tuples draft as positional records when
+the pair doesn't fit, including `list[tuple[int, str]]` in Python and
+`[bigint, string][]` in TypeScript, with `f0` and `f1` standing in for names
+the annotation never gave. A stated optional drafts too, as do a Python
 `re.Match[str]` and an inline TypeScript object type whose fields are flat
-and stated, including a list of those. Drafting `match` doesn't make that
+and stated, including bytes, a tuple field, and a list of those. Drafting `match` doesn't make that
 node acceptable, though, since `verify` still refuses it for the reason
 above. Everything else becomes `TODO-type`
 with a plain note, because the drafter would rather stop you than guess:
@@ -252,8 +256,8 @@ with a plain note, because the drafter would rather stop you than guess:
 - A missing annotation, `Any` or `any`, and unions beyond one stated type
   or nothing.
 - Named tokens, dicts, maps, sets, and element trees, where the annotation
-  doesn't name flat fields, plus tuple parameters and tuple returns that
-  don't fit exactly two pair components.
+  doesn't name flat fields, plus variadic, empty, labeled, or omittable
+  tuples and a list inside a tuple.
 - A compiled regex, which stays in the host, and a TypeScript exec result,
   which doesn't say whether the regex ran with the `d` flag that provides
   group spans. A returned `undefined` also stays a TODO, because it would
@@ -401,10 +405,12 @@ function was defined, or the loaded modules. Each one predates the check that ne
 `accept` says which and tells you to rerun `verify` against the node's own
 file.
 
-A v3 or v4 receipt gets named as stale, whichever half carries it. The
-fingerprint moved from v4 to v5 when substring, record, optional, and match
-schemas joined the contract, so `accept` says, for example, "stale verify
-receipt: it carries ABI fingerprint v4 and this build writes v5", and then
+A v3, v4, or v5 receipt gets named as stale, whichever half carries it. The
+tape gained substring, record, optional, and match schemas at v5, and then
+bytes fields at v6, while tuples alone wouldn't have moved the version
+because they write the record tape exactly. `accept` therefore says, for
+example, "stale verify receipt: it carries ABI fingerprint v5 and this build
+writes v6", and then
 tells you to rebuild and rerun verify and bench. It doesn't report an old
 receipt as a mysterious contract mismatch.
 

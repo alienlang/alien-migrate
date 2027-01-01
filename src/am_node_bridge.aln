@@ -1,10 +1,12 @@
 ;;; src/am_node_bridge.aln -- Pure-Alien Node.js wrapper (.js) and TypeScript declaration (.d.ts) generator.
 ;;; Native addons (_<slice>_alien.node) are compiled from zero-C Typed Alien-S via src/am_node_als_bridge.aln.
+;;; The generator routes each data shape to the addon or JavaScript, whichever measured faster.
 (module am_node_bridge
   (export emit-node-wrapper emit-node-esm-wrapper emit-node-dts)
   (import str :as s)
   (import am_spec :as sp)
   (import am_data_bridge :as db)
+  (import am_data_als :as da)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -85,12 +87,11 @@
                      (t (cat nm ": " (ts-param-type ty))))))
         (fmt-ts-params (cdr ps) (cons decl acc)))))
 
-  ;; Public function for f: the data wrapper around the native function, or the fallback as written.
+  ;; Public function for f: a wrapper only when one of its shapes uses JavaScript.
   (def- js-fn-expr ((f sp/FnSpec)) -> str
     (let ((nm (sp/fnspec-host-name f)))
-      (if (sp/fn-has-data-p f)
-        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\", "
-             (db/fn-params-literal f) ", " (db/fn-ret-literal f) ") : _impl[\"" nm "\"])")
+      (if (da/node-js-fn-p f)
+        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\") : _impl[\"" nm "\"])")
         (cat "_impl[\"" nm "\"]"))))
 
   ;; Emits CommonJS export assignments for each function in fs into reversed acc.
@@ -136,7 +137,7 @@
                           "_impl = require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
            (a1 (cons "module.exports = {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n"
-                     (list (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader))))
+                     (list (cat hdr (if (da/spec-has-node-js-p spec) (db/node-js-data-runtime spec) "") loader))))
            (a2 (emit-js-bindings fs a1)))
       (concat-rev (cons "};\n" a2))))
 
@@ -192,7 +193,7 @@
                           "}\n"
                           "_impl = _require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
-           (a1 (emit-esm-exports fs (cons (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader) nil)))
+           (a1 (emit-esm-exports fs (cons (cat hdr (if (da/spec-has-node-js-p spec) (db/node-js-data-runtime spec) "") loader) nil)))
            (a2 (cons "\nexport default {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n" a1))
            (a3 (cons "};\n" (emit-esm-default-names fs a2))))
       (concat-rev a3)))

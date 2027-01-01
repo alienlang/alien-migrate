@@ -216,8 +216,7 @@
       (concat-rev
         (cons (cat "    } finally { __am_bump = __am_mark; }\n  }\n"
                    (if (sp/fn-has-data-p f)
-                     (cat "  const __am_fn_" nm " = __amDWrap(__am_raw_" nm ", \"" nm "\", "
-                          (db/fn-params-literal f) ", " (db/fn-ret-literal f) ");\n")
+                     (cat "  const __am_fn_" nm " = __amDWrap(__am_raw_" nm ", \"" nm "\");\n")
                      ""))
               a5))))
 
@@ -376,7 +375,7 @@
            (fn-props (fn-export-props fs nil)))
       (cat
         (wasm-runtime-helpers)
-        (if (db/spec-has-data-p spec) (db/js-data-runtime) "")
+        (if (db/spec-has-data-p spec) (db/js-data-runtime spec) "")
         "function __am_bind(instance) {\n"
         "  const __am_exp = instance.exports;\n"
         "  const __am_mem = __am_exp.memory;\n"

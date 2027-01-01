@@ -2,34 +2,48 @@
 
 This page covers what a kernel can receive and return through the generated
 Python, Node, and Wasm bridges, with no hand-written `custom-als` code. Two
-real Markdown libraries chose the newest pieces. Their text transforms sat
-behind a remaining-source string, a flat token or options object, and a regex
-that callers are allowed to replace, so v0.8.0 adds substring ranges, flat
-records, and a match tape for exactly those shapes.
+real Markdown libraries chose most of the newest pieces. Their text transforms
+sat behind a remaining-source string, a flat token or options object, and a
+regex that callers are allowed to replace, so v0.8.0 adds substring ranges,
+flat records, and a match tape for exactly those shapes. Integration then
+found that the release's own computation pilot doesn't use dict-shaped records
+at all: its diffs are `(operation, text)` tuples. A positional form therefore
+joins the named one over the same tape, with bytes fields beside it, because
+the pilot criteria had already allowed bytes in a record.
+
+Python now reads and builds those values in the generated native bridge, per
+schema and in pure Alien like the rest of the bridge. Node splits the work at
+generation time, from the manifest: its addon keeps the shapes that measured
+faster there, while its wrapper keeps the shapes where JIT-compiled JavaScript
+beat public Node-API. Wasm uses the generated JavaScript codec for everything,
+because there's no native bridge there. The tape didn't change by one byte,
+and neither did the contract around it.
 
 ## Supported Scope: Data Boundaries, Not Host Objects
 
 The new types move a snapshot of declared data, and that's the whole claim.
-A substring is a range of text, a record is the fields the manifest names, a
-list of records is those fields repeated, and a match is what one host regex
-run already found. The kernel works on bytes the wrapper made for this call,
-so nothing it does reaches back into the host.
+A substring is a range of text, a record or a tuple is the fields the
+manifest names, a list of either is those fields repeated, and a match is
+what one host regex run already found. The kernel works on bytes the bridge
+made for this call, so nothing it does reaches back into the host.
 
 - **No identity.** Two fields that held the same host string or object don't
   stay the same thing, a record that appears twice in a list becomes two
   records, and a kernel can't ask whether a regex rule is the default one.
-  Results don't preserve identity either: Python gets plain `dict`, `list`,
-  and `str` values, while Node and Wasm get plain objects and arrays.
+  Results don't preserve identity either: Python gets plain `dict`, `tuple`,
+  `list`, `bytes`, and `str` values, while Node and Wasm get plain objects,
+  arrays, and `Uint8Array` values.
 - **No cycles.** A manifest schema has a fixed depth, and the encoder reads
   only that depth, so a token that points at itself through an undeclared
   field loses that link instead of looping. A declared link back to the same
   object is read again as data at each declared level and it isn't rejoined
   on the way out.
 - **No getters or prototypes across the boundary.** An accessor may supply a
-  declared field on the way in, and the wrapper reads that field once, but
-  the accessor itself doesn't cross. Returned records have no class, no
-  prototype beyond the ordinary one, and no methods, and a Python `str` or
-  `dict` subclass doesn't come back as one.
+  declared field on the way in, and the codec reads that field once, but
+  the accessor itself doesn't cross. Returned records and tuples have no
+  class, no prototype beyond the ordinary one, and no methods. A Python
+  `str`, `dict`, or tuple subclass doesn't come back as one, and neither does
+  a named tuple, although a named tuple works on the way in.
 - **No mutation visible to the host.** Inputs are snapshots taken before the
   kernel runs, so editing a token or an options object during the call isn't
   something the kernel can see or cause. A kernel that conceptually updates
@@ -68,7 +82,7 @@ expressible, and we aren't counting any node as unlocked by a type alone.
 
 ## What Stays Unsupported
 
-The gaps below are deliberate, and the parser or wrapper says so instead of
+The gaps below are deliberate, and the parser or codec says so instead of
 guessing. A node that needs one of them belongs in the host, behind a shim,
 or in a hand-written `custom-als` materializer.
 
@@ -88,19 +102,26 @@ or in a hand-written `custom-als` materializer.
   manifest names, so an arbitrary `dict[str, str]`, a set, a list inside a
   record, nested token lists, and variable-length numeric lists stay out.
   There's no `object`, and the only union is an optional around one stated
-  type. Record fields don't include `bytes` either, and an optional can't
-  wrap another optional or a record list.
-- **Python tuples and attribute objects as records.** A Python record is a
-  `dict`, and a returned record is a new plain `dict`. A tuple, a named
-  tuple, and an object whose fields live in attributes don't become records
-  because their shape is fixed, so libraries whose records are
-  `(operation, text)` tuples can't hand those lists to a kernel as they
-  stand. Converting every tuple in a shim is a container walk with its own
-  cost, not the generated boundary this page describes, and a pilot that
-  needs the tuple form should say so before it writes kernels.
-- **Three or more pair returns.** A pair holds exactly two values drawn from
-  `str-out`, `i64`, and `bool`. A flat record return covers named results,
-  but anonymous tuples and lists inside records aren't pair components.
+  type. An optional also can't wrap another optional or a list. I checked the
+  list case against the tape before leaving it here. The code generator
+  already recurses over schemas, so a record-list field would be cheap to
+  wire up, but
+  it wouldn't carry either shape the diff pilot actually has: its line list is
+  a `list[str]`, which needs an element type the record tape doesn't have, and
+  its patch is an attribute object, which no list field turns into a record.
+  A general list field would still need rules for strings, numbers, bytes,
+  and optionals, and it would quietly retire the word flat from this page.
+  That's a contract of its own, not a detail that falls out of recursion.
+- **Python attribute objects as records.** A declared Python record is a
+  `dict`, and a declared tuple is a `tuple`. An object whose fields live in
+  attributes, such as diff-match-patch's `patch_obj`, doesn't become either
+  one because its shape is fixed, and the codec won't go looking through
+  `__dict__` for fields the manifest named in another form. JavaScript has
+  the looser half of this rule, since reading declared properties is what an
+  object is for there, but the class and prototype still don't cross.
+- **Three or more pair components.** A pair holds exactly two values drawn
+  from `str-out`, `i64`, and `bool`. Wider results declare a tuple or a
+  record, whose fields the manifest names, and a list still isn't a field.
 - **Rich errors.** The kernel error channel carries a negative code and a
   fixed exception type. It can't format a message, name a class, or attach a
   position, so a shim still raises anything that needs detail.
@@ -122,8 +143,8 @@ Parameters are `i64`, `int`, `u64`, `i32`, `u32`, `f32`, `f64`, `bool`,
 `bytes`, `mut-bytes`, `str`, `str-list`, `substr`, `match`, a data form, and
 the typed slices with their `mut-` forms. Returns are those scalars plus
 `void`, `err-i64`, `bytes-out`, `str-out`, `str-list-out`, `(pair A B)`, and
-a record, record-list, or optional form. The buffer returns share one
-protocol, which the sections below describe once.
+a record, tuple, list of either, or optional form. The buffer returns share
+one protocol, which the sections below describe once.
 
 ```lisp
 (fn "first_line" (params (src substr)) (return str-out))
@@ -133,21 +154,27 @@ protocol, which the sections below describe once.
                  (span (record Span (lo i64) (hi i64)))))
           (opts (record Options (breaks bool) (gfm bool))))
   (return str-out))
+(fn "cleanup"
+  (params (diffs (tuple-list Diff (op i64) (text str))))
+  (return (tuple-list Diff (op i64) (text str))))
 (fn "space" (params (src substr))
   (return (optional (record Token (type str) (raw str)))))
 (fn "handle" (params (m match) (data substr)) (return (optional str)))
 ```
 
-Record and field names are symbols, and the manifest reader folds symbol
-case, so quote a mixed-case field to keep it: `("baseUrl" (optional str))`.
-Quoting is also how a keyword field such as `class` keeps its spelling,
-although it would parse either way. The parser refuses `__proto__`, duplicate
-fields, more than 64 fields, and nesting past four record levels.
+Record, tuple, and field names are symbols, and the manifest reader folds
+symbol case, so quote a mixed-case field to keep it:
+`("baseUrl" (optional str))`. Quoting is also how a keyword field such as
+`class` keeps its spelling, although it would parse either way. The parser
+refuses `__proto__`, duplicate fields, more than 64 fields, and nesting past
+four record or tuple levels. A tuple keeps its field names for the manifest
+and for error messages. They don't become positions with a second spelling,
+and the host value carries positions alone.
 
 ## Substring Ranges, and What Their Offsets Mean
 
 A `substr` parameter named `src` takes three host arguments, `src`,
-`src_start`, and `src_end`. The wrapper hands the kernel the range's UTF-8
+`src_start`, and `src_end`. The codec hands the kernel the range's UTF-8
 bytes as a `(slice u8)`, then the range's start and its length in host units
 as two `i64` values. It doesn't send the document, and it doesn't tell the
 kernel the document's length.
@@ -176,47 +203,120 @@ characters. This is the codepoint-aware boundary Python-Markdown's index
 nodes needed: a shim passes `data`, the codepoint start it already has, and
 the end, and the kernel doesn't decode the document to find its place.
 
-## Flat Records, Optionals, and Lists of Records
+## Flat Records, Tuples, Optionals, and Their Lists
 
-Fields are `i64`, `bool`, `f64`, `str`, `substr` on input, `(optional T)`, or
-a nested flat `(record ...)`. A top-level optional may wrap a scalar, a
-string, or a record, and a record-list is a count followed by that many
-records. Records are `dict` values in Python and plain objects in Node and
-Wasm, and the TypeScript declarations spell out every field. Python stubs say
-`dict[str, object]`, because a generated stub can't name a `TypedDict` it
-didn't declare, and we didn't invent one per schema.
+Fields are `i64`, `bool`, `f64`, `str`, `bytes`, `substr` on input,
+`(optional T)`, or a nested flat `(record ...)` or `(tuple ...)`. A top-level
+optional may wrap a scalar, a string, bytes, a record, or a tuple, and a list
+is a count followed by that many records or tuples. The forms mix where the
+schema says they do, so a tuple may hold a record, a record may hold a tuple,
+and either may hold an optional substring on the way in. Nothing in the kernel
+changes when the manifest changes spelling, because both forms write their
+fields in declaration order and nothing else. The tests hand the same entry to
+two kernels as a tuple and as a dict, then compare the tapes the kernels
+returned, byte for byte.
+
+What the host sees does change, and the manifest is where that choice lives:
+
+- **Python records are dicts, and tuples are tuples.** A tuple must hold
+  exactly the declared number of positions. A shorter tuple doesn't mean its
+  trailing optional was absent, since the optional owns its position and
+  `None` is how a caller says so. The bridge reads tuple storage directly,
+  so a named tuple works on the way in, while an overridden `__len__` or
+  `__getitem__` can't show validation one tuple and encoding another. Results
+  are plain tuples. Python stubs can therefore say `list[tuple[int, str]]`
+  and spell out every position, where records still say `dict[str, object]`
+  because a generated stub can't name a `TypedDict` it didn't declare.
+- **JavaScript tuples are plain arrays.** The
+  array form comes cleanly from the same tape on Node and Wasm alike. Node
+  reads and builds a flat tuple through Node-API in the addon and sends a
+  nested one to JavaScript, while Wasm always uses the generated JavaScript
+  codec. Either way, a tuple is only a different way to read and
+  build the fields around the tape in either place. An array must have exactly the declared length,
+  its elements are read once each, and extra properties aren't read at all. A
+  hole keeps its position and reads as `undefined`, which an optional field
+  accepts as absent and every other field refuses by type. Results are
+  ordinary arrays, and the TypeScript declarations say
+  `Array<[number | bigint, string]>` rather than marking an optional element
+  with `?`, because that marker would promise a caller may leave it out.
+
+A `bytes` field is the one genuinely new piece of tape. Python accepts `bytes`
+or `bytearray` and returns plain `bytes`, taking the real buffer rather than
+whatever a subclass's `__bytes__` claims. Node and Wasm accept a
+`Uint8Array`, a Node `Buffer` included, or an `Int8Array`, and they return a
+plain `Uint8Array` copy, so a signed view keeps its bytes and a Buffer doesn't
+bring its pool along. A `memoryview`, a `DataView`, and a `Uint16Array` don't
+qualify, because a field shouldn't have to guess which view or element width
+the caller meant. The bytes never become text, and invalid UTF-8 crosses
+exactly as it arrived.
 
 The tape is sequential and unaligned, beside the string list rather than
 inside it. Every word is little-endian:
 
 - `i64`, `bool` (0 or 1, strictly), and `f64` bits each take eight bytes.
-- A string is an `i64` byte length and then its UTF-8. A substring field adds
-  its base and host length before that length, and its host value is a
-  `(string, start, end)` tuple or `[string, start, end]` array.
+- A string is an `i64` byte length and then its UTF-8. Bytes are an `i64`
+  length and then the raw bytes, with no text validation on either side. A
+  substring field adds its base and host length before that length, and its
+  host value is a `(string, start, end)` tuple or `[string, start, end]`
+  array.
 - An optional is a tag word, 0 or 1, and then the value when it's present.
-- Records write their fields in declaration order, nested records inline.
-- A record-list writes an `i64` count and then each record in order.
+- Records and tuples write their fields in declaration order, nested forms
+  inline. There's no name, tag, or arity word to tell them apart.
+- A list writes an `i64` count and then each record or tuple in order.
 
 Python reads each declared key of a `dict` once, and JavaScript reads each
 declared property once, with list lengths snapshotted and elements read once
 each. A getter that changes its answer therefore can't show validation one
 value and encoding another, which is the trick round 2 of v0.7.0 found in
-string lists. Extra fields aren't read at all. A missing optional field is
-absent, and so are `None` in Python and both `null` and `undefined` in
-JavaScript. Absent always comes back as `None` or `null`, with the field
-present, so a library that distinguishes missing from `null` needs its shim
-to keep that distinction. Types are checked as declared: a `bool` isn't an
-`i64` in Python, `1` isn't a boolean, and JavaScript `i64` fields accept a
-safe integer or a bigint and answer under the usual number-or-bigint rule.
+string lists. Tuple arrays get the same treatment in JavaScript. Extra fields
+aren't read at all. A missing optional record field is absent, and so are
+`None` in Python and both `null` and `undefined` in JavaScript. Absent always
+comes back as `None` or `null`, with the field or position present, so a
+library that distinguishes missing from `null` needs its shim to keep that
+distinction. Types are checked as declared: a `bool` isn't an `i64` in
+Python, `1` isn't a boolean, a list isn't a tuple, and JavaScript `i64`
+fields accept a safe integer or a bigint and answer under the usual
+number-or-bigint rule. Wrong arity raises `TypeError` with the parameter, the
+declared name, and both counts in the message, including the index when the
+bad tuple sits inside a list.
 
 Returned tapes get validated whole before any host value is built. The
-wrapper walks the entire layout first, checking tags, booleans, counts,
+codec walks the entire layout first, checking tags, booleans, counts,
 lengths against the remaining buffer, each string's UTF-8, and that the walk
-ends exactly at the end, and only then does it walk again to build values. A
+ends exactly at the end, and only then does it walk again to build values.
+That check builds nothing, since it doesn't need to. The native check reads
+only the words that decide the layout and validates UTF-8 strictly in the
+bridge. A Python string that already failed that check goes to CPython's
+decoder for the error alone, so callers still get its position and reason. A
 malformed tape raises `RuntimeError` in Python or `Error` in Node and Wasm,
 and invalid UTF-8 raises `UnicodeDecodeError` in Python. Input tapes share
-the caps the rest of the ABI already has: 256 MiB, and 16,777,216 records in
-a list.
+the caps the rest of the ABI already has: 256 MiB, and 16,777,216 records or
+tuples in a list.
+
+Both codecs keep the awkward cases in the host's own terms. Python caches
+field names and `re.Match` in per-module state, with clear and free callbacks
+giving those references back, while exact dicts and lists take CPython's
+direct paths and subclasses keep their own item access. The bridge holds a
+reference to every field it is encoding, so a nested getter that edits its
+parent can't free the value early. Node's addon reads flat tuples by position,
+and its JavaScript codec reads records, lists, ranges, and matches the same
+way Wasm does. An exception caller code raised stays that exception on both
+hosts. Error paths still name the whole field, such as `toks[1].span.lo`, and
+the tape and any spilled heap output buffer are freed on every path the bridge
+owns. The tests compare Node's mixed routing with Wasm's whole JavaScript codec
+on shared shapes, including exact error types and messages.
+
+Node's split is per parameter and return, not per function and not at runtime.
+Optional scalars, strings, and bytes stay in the addon, as do flat tuples and
+optionals around them, because those calls don't walk named properties.
+Records, record and tuple lists, nested tuples, substring ranges, and matches
+go to JavaScript. A mixed call therefore passes native shapes through its
+wrapper untouched while the wrapper tapes the rest, which is how a JavaScript
+match can still return an optional string built by the addon. Plain string
+lists stay native: the addon won small lists and list returns, while a
+JavaScript prototype won only large joins, so I didn't add a second string-list
+codec for a size the manifest can't know. List items were within noise, and I
+sent them to JavaScript with the other record lists for simplicity.
 
 ## A Match Tape, With the Regex Staying on the Host
 
@@ -279,12 +379,14 @@ two neighboring strings aren't.
 
 ## A Pair Holds Two Values, and No More
 
-`(return (pair A B))` covers the tuple shapes the pilots actually found. Two
+`(return (pair A B))` came from the two-value shapes the pilots found first. Two
 strings handle `detab` and the attribute helpers, a string and an `i64` handle
 a remaining line plus its indent, two `i64` values handle code-span indexes,
 and `bool` is there for a flag. The three-tuples in the blocker logs also need
-a receiver or Unicode case folding as well, and a named record return now
-covers the flat ones, so arbitrary tuples still didn't earn their place.
+a receiver or Unicode case folding as well. A declared tuple or record now
+covers the flat wider ones, so the pair keeps the job it does compactly: two
+values, no schema, and a 16-byte header. The drafter still prefers it for an
+eligible two-component return.
 
 The layout is a 16-byte header followed by any string bytes in component
 order. Each header word is little-endian. A `str-out` component stores its byte
@@ -364,25 +466,145 @@ didn't come out the same way.
   though: slicing a suffix per call copies it, and 834 of those took 28.3 ms
   against 1.4 ms with ranges. A range also gives the kernel codepoint
   offsets, which the zero-copy bytes never did.
-- **Records buy expressibility, not speed, on trivial work.** Raising the
-  depth of 1,000 marked-shaped tokens took 9.5 ms through Python and 2.4 ms
-  through Node or Wasm, while the host loop that does only that took 0.21 ms
-  and 0.031 ms. One token round trip was about 11 microseconds in Python and
-  8 in Node, and a match group was about 6 and 5. The wrapper walks every
-  declared field in the host, and the decoder walks the tape twice, so a
-  record boundary pays only when the kernel does real work per record or one
-  coarse crossing replaces thousands of chatty ones.
-- **Wasm came almost free to implement and isn't free to run.** It shares the
-  JavaScript data runtime, then copies tapes into linear memory and results
-  back out. Its range and token numbers landed close to Node's on this
-  workload, but a plain `str` still pays an encode plus a linear-memory copy.
+- **The boundary used to interpret its schema, and that's most of what the
+  pilots were paying for.** I profiled the Python-Markdown pilot's record and
+  match nodes before changing anything, and the recursive encoder and decoder
+  held almost all of it, with the kernels themselves barely visible. Every
+  field cost a function call, a dispatch on its type name, a word helper, and
+  an error-path string naming the field, even though the field was fine. The
+  decoder then made it worse, because its checking walk decoded every string
+  and threw the result away before the building walk decoded it again. So the
+  generator now writes one encoder and one decoder per manifest schema, in
+  Python and in JavaScript alike. A valid record never names a field, the
+  checking pass builds nothing, and the building pass skips checks the first
+  pass already proved.
+- **The pilot's own shapes got roughly twice as fast, and they still lose.**
+  Replaying the inputs one core and one extension run of Python-Markdown's
+  documentation actually produced, list items ran **1.87x faster than the
+  interpreter** (18.6 ms to 9.9 ms for five replays of 496 blocks), which puts
+  the node at 0.66x against upstream rather than 0.37x. Attribute lists ran
+  **2.84x faster** (26.0 ms to 9.2 ms for fifty replays of 57 strings), or
+  0.52x against upstream's 4.8 ms. The placeholder search ran **2.30x
+  faster** (34.0 ms to 14.8 ms over 4,566 searches, shim and host regex
+  included), which is still only 0.09x, because upstream does that search in
+  1.3 ms. Those stage numbers in the pilot report aren't rewritten here. The
+  library hasn't been rerun end to end on this code, and a faster node doesn't
+  tell you what the converter does.
+- **Tokens and tuples moved more, because a list amortizes the crossing.**
+  Raising the depth of 1,000 marked-shaped tokens took **3.41x less time**
+  through Python (9.8 ms to 2.9 ms) and about **3.3x less** through Node and
+  Wasm (2.4 ms to 0.75 ms, and 2.7 ms to 0.77 ms). The host loop that does
+  only that still takes 0.22 ms in Python and 0.033 ms in Node, so records
+  still buy expressibility rather than speed on trivial work. Echoing 2,187
+  synthetic diff-shaped tuples went from 6.8 ms to 2.1 ms in Python, and from
+  about 2.1 ms to about 1.0 ms in Node and Wasm. One token round trip is now
+  about 3.4 microseconds in Python and 2.7 in Node, and a match group is
+  about 2.6 and 2.9.
+- **Node was paying the same bill, plus two of its own.** I built the pilot's
+  three kernels for Node and replayed the captured blocks and strings, where
+  attribute records ran 2.2x faster and list items 1.4x, kernel and wrapper
+  only, since there's no Node shim to convert dicts into tuples. The
+  placeholder search isn't a port, though: the indices were captured as Python
+  codepoints and JavaScript took them as UTF-16 offsets, so every search
+  matching says the shape is right and nothing about parity. Beyond the shared
+  schema code, Node's writer now comes from its pooled allocator, because a
+  fresh zeroed 512-byte array per call cost more than the rest of a small match
+  tape, and lengths, counts, tags, and ordinary integers travel as two 32-bit
+  halves instead of through BigInt. A browser has no `Buffer`, so Wasm there
+  keeps the plain array and doesn't get that part of the win. Nothing here was
+  measured in a browser.
+- **Three microseconds is close to Python's floor for a record or a match.**
+  Splitting one token round trip up put encoding at 1.18 microseconds,
+  decoding at 1.61, and the native kernel at 0.18. One attribute string from a set that
+  averages 15 characters spent 2.75 microseconds decoding three records
+  against 0.33 in the kernel, and a match tape with two named groups cost 1.68
+  microseconds to write, group names already cached from the pattern. Even an
+  absent optional crosses in about 0.6 microseconds, where a plain native
+  string call takes 0.18. The remaining time isn't dispatch any more. It's
+  Python bytecode touching every declared field, a `struct` call per word, an
+  encode or decode per string, and the dicts themselves, so another pass over
+  this code would shave a fraction rather than change the answer. Only the
+  native bridge could beat it, by reading dicts and building the result
+  through CPython's API, and that's a project with its own contract questions
+  rather than a tune-up. Nobody had asked for it yet, and the numbers above
+  stay here because they're the reason the native codec below exists.
+- **Python beat that floor by 3x to 5x on data shapes, and the pilot nodes
+  moved with it.** The same interleaved replay put attribute lists at
+  **3.13x less time** (9.1 ms to 2.9 ms), which is 1.71x against upstream's
+  5.0 ms rather than 0.52x. List items took **1.61x less time** (10.0 ms to
+  6.2 ms, or 1.10x against upstream's 6.8 ms), and the placeholder search
+  took **2.20x less time** (14.8 ms to 6.7 ms) while remaining only 0.19x,
+  because upstream still needs 1.3 ms and the host regex plus shim haven't
+  gone anywhere. I didn't rerun Markdown end to end, so its stage numbers in
+  the pilot report aren't rewritten from these nodes.
+- **The token floor is about a microsecond now.** Raising 1,000 tokens took
+  **3.65x less time** through Python (2.84 ms to 0.78 ms, against 0.22 ms for
+  the host loop that does only that), and 2,187 diff tuples took **5.01x
+  less** (2.05 ms to 0.41 ms). One token round trip fell from about 3.4
+  microseconds to 1.0, a match group from 2.6 to 0.9, and a small range over
+  a large document from 1.0 to 0.3. Clean optional strings ran 4.49x faster
+  and options 2.88x, so the win isn't only where a list amortizes the call.
+  Records still don't make trivial host work fast, but they no longer need an
+  apology before a kernel with real work in it gets a hearing.
+- **Node went the other way, and that's the honest headline there.** Its
+  JavaScript codec was JIT-compiled code touching objects the engine already
+  had in hand, while the addon has to ask public Node-API for every property,
+  element, type, and string. A thousand tokens therefore ran at **0.24x the
+  old speed** (0.97 ms to 4.10 ms), diff tuples at 0.53x (1.02 ms to 1.94 ms),
+  a match group at 0.56x, attributes at 0.74x, and options at 0.45x. List
+  items were about even at 1.03x because the kernel does more of that work,
+  a small range was 0.94x, and clean optional strings were the clear win at
+  **4.80x faster**, where the old wrapper's encoder and decoder setup had
+  been most of the call. Removing handle scopes or the duplicate type checks
+  in scratch builds changed the token list by only about 1%, so neither was
+  hiding a different answer. Every shape did work cleanly in the addon, but
+  uniformity wasn't worth a 4x regression on tokens, so those numbers are now
+  the evidence for the routing below rather than the shipped result. Marked
+  hasn't been rerun, and its earlier 0.10x data stage shouldn't be updated by
+  guessing from these shapes.
+- **The shipped Node combination keeps the wins without paying for the rest.**
+  I checked the close shapes on their own first. Substrings were roughly even
+  for a 60-unit range and fell to 0.45x native speed at 60,000 units, so they
+  went to JavaScript. Optional strings, integers, booleans, floats, and bytes
+  won natively, as did flat tuples: one diff ran about 2.3x faster in the addon,
+  while a nested entry with bytes ran at 0.84x and went back to JavaScript.
+  Plain string lists depended on size, with the addon ahead on small lists and
+  returns and a JavaScript prototype ahead only on large joins. On the same
+  interleaved shapes, the mixed build put 1,000 tokens at 0.819 ms against
+  0.814 ms before and 4.227 ms all-native, diffs at 1.020 ms against 1.011 and
+  1.934, and attributes at 6.764 ms against 6.525 and 8.567. List items
+  measured 6.952 ms mixed against 7.676 before and 7.199 all-native, which is
+  still noise rather than a reason to special-case one record list. A match
+  group improved to 3.108 ms from 5.222, because JavaScript tapes the match
+  and the addon builds its optional string, while clean optional strings stayed
+  at 0.665 ms. Public Node-API charges per property where the JIT touched
+  objects directly; Python's C API doesn't pay an interpreter to walk fields,
+  which is why the same move has opposite answers on the two hosts.
+- **Wasm didn't move, which is what you'd expect.** It still runs the generated
+  JavaScript codec, and the same token list measured 0.741 ms before against
+  0.745 ms after. There's no native bridge in a Wasm slice, so pretending the
+  three targets now share one implementation would be false uniformity.
+- **Two faster paths stay on the table, deliberately.** A single-pass decoder
+  would have to build host values before it knew the tape was valid, so the
+  tape still gets two passes and the first one just stopped building things.
+  Caching validated strings between the passes is the same bargain in a
+  smaller costume. On the way in, the encoder could read a field once to size
+  the tape and again to fill it, which would let a getter show sizing one
+  record and encoding another. It reads every field once instead, which is
+  the property round 2 of v0.7.0 bought.
 
-Those are medians of nine rounds on one Linux x86-64 machine, with a synthetic
-document of 74-character non-ASCII lines and deliberately trivial kernels.
-They measure the boundary, and they aren't a re-run of either library, whose
-kernels would do more work per crossing and whose shims we didn't rewrite.
-Small inputs can still lose to a host builtin plus the crossing, which the
-pilots measured rather than guessed.
+The first range numbers above are medians of nine rounds on a synthetic document of
+74-character non-ASCII lines. The rest, including the native-codec replay, are
+medians of nine to eleven rounds with the old and new builds interleaved in one process and the order
+reversed on alternate rounds, and I checked that both sides produced the
+same output before timing either. It's one shared, unpinned Linux x86-64
+machine running Python 3.14 and Node 22, so treat the absolutes as that
+machine's, and note that Node's individual rounds swung far more than
+Python's under collection. Generated code also grows with the schemas it
+carries, although the growth moved: Python's wrapper no longer carries a
+codec, Node's code sits on whichever side the routing chose, and Wasm's wrapper
+still grows in JavaScript. Nothing
+deduplicates a schema that appears twice.
 
 The older list costs haven't changed. Python copies list elements into a tape
 with offsets, Node copies every string to UTF-8, and returned strings get
@@ -391,7 +613,7 @@ path that skips that entirely.
 
 ## Limits and Errors
 
-- **Argument and output-buffer caps:** a `str-list` or record-list argument may
+- **Argument and output-buffer caps:** a `str-list`, record-list, or tuple-list argument may
   hold at most 16,777,216 items, and any tape may hold at most 256 MiB. A kernel may also ask for an output
   buffer of at most 256 MiB when it needs a retry. Either cap raises
   `OverflowError` in Python and `RangeError` in Node and Wasm.
@@ -415,34 +637,52 @@ path that skips that entirely.
   output buffer on every path it owns.
 
 `verify` fuzzes the shapes it can draw honestly. Its drivers build ranges,
-records, record-lists, and optionals from the manifest schema, and they
-compare dicts and objects field by field with types intact, which keeps
-`True` from passing as `1`. It refuses a `match` export by name, because it
-doesn't know the caller's regex, so that node needs a domain harness that runs
-the real pattern. The contract drafter follows the same line: stated Python
-optionals and matches and inline TypeScript object types draft, while named
-tokens, dicts, elements, regexes, and a returned `undefined` stay TODOs with
-the reason attached.
+records, tuples, bytes fields, their lists, and optionals from the manifest
+schema, and they compare dicts, tuples, and objects field by field with types
+intact, which keeps `True` from passing as `1`. It refuses a `match` export
+by name, because it doesn't know the caller's regex, so that node needs a
+domain harness that runs the real pattern.
 
+The contract drafter follows the same line, and fixed tuples are honest to
+draft because the annotation states every position. Python
+`list[tuple[int, str]]`, nested tuples, bytes, and optionals around those
+draft, as do TypeScript `[bigint, string]` tuples, lists of them, and a tuple
+or bytes field inside an inline object. The annotation doesn't name the
+positions, though, so the draft calls them `f0`, `f1`, and so on, and its
+note says you may rename them. A variadic or empty tuple, a list inside a
+tuple, `Any`, a named type, TS `number`, a labeled tuple, and an optional TS
+element such as `string?` stay TODOs. That last one matters: `string | null`
+owns its position, while `string?` promises a caller may leave it out, and
+this boundary needs every position it declared. Named tokens, dicts,
+elements, regexes, and a returned `undefined` also stay TODOs with the reason
+attached.
 ## Where the Kernel Signature Is Checked
 
 The header check expands `str-list` to `const uint8_t *`, its length,
 `const int64_t *`, and the offsets count. A `substr` expands to the range
-bytes, their length, the base, and the host length; records, record-lists,
+bytes, their length, the base, and the host length; records, tuples, their lists,
 optionals, and matches expand to one tape and its length; and the check appends
 the output buffer to every buffer return. A kernel whose signature drifts from
 the manifest fails the build with the parameter that doesn't match.
 
-The ABI fingerprint covers every data schema as well, so a packaged slice can't
-quietly reuse a receipt from a different contract. The host-version probe
-asserts that both its ledger bridge and its data slice carry `v5|`, although
-that assertion only becomes old-host evidence when the live CI matrix runs.
-Adding those fields moved the fingerprint from v4 to v5. A build, verify,
-or bench receipt that still
-carries v3 or v4 is stale, and the ledger says exactly which receipt it was,
-which fingerprint it carries, and that this build writes v5. It doesn't call
-the receipt a contract mismatch and leave you to work out why.
+The ABI fingerprint covers every data schema as well, so a packaged slice
+can't quietly reuse a receipt from a different contract. That sentence needs
+its two halves kept apart. The tuple form alone wouldn't have moved the
+fingerprint version, because it's a manifest and wrapper spelling over a
+tape that didn't change by one byte. The tuple schema still sits in an
+individual manifest's fingerprint, though, so a tuple contract and its dict
+twin don't share a receipt: `verify` tested different host values for each of
+them, even where the kernel saw the same bytes. Bytes fields are the change
+that moved the version from v5 to v6, since a kernel reading a v6 schema can
+meet a length-prefixed field that no v5 tape could hold.
 
+The host-version probe asserts that both its ledger bridge and its data slice
+carry `v6|`, and its data slice now calls a tuple list with bytes fields
+directly, although none of that becomes old-host evidence until the live CI
+matrix runs. A build, verify, or bench receipt that still carries v3, v4, or
+v5 is stale, and the ledger says exactly which receipt it was, which
+fingerprint it carries, and that this build writes v6. It doesn't call the
+receipt a contract mismatch and leave you to work out why.
 ## One Real Node, Re-Run
 
 The Markdown pilot now carries `NormalizeWhitespace.run`, the clearest node its
