@@ -2,10 +2,11 @@
 ;;; Pure rules (--caps none + !try for parse-lisp): validates migrate.sexp specs fail-closed before codegen.
 (module am_spec
   (export
-    ParamSpec make-ParamSpec paramspec-name paramspec-ty
+    ParamSpec make-ParamSpec paramspec-name paramspec-ty paramspec-detail
     FnSpec make-FnSpec fnspec-host-name fnspec-c-name fnspec-params fnspec-ret
     fnspec-gil-release fnspec-err-exc fnspec-doc fnspec-custom-als fnspec-py-sig
-    fnspec-ret-a fnspec-ret-b fnspec-unchanged-from ret-out-buf-p
+    fnspec-ret-a fnspec-ret-b fnspec-unchanged-from fnspec-ret-detail ret-out-buf-p
+    data-param-p data-ret-p fn-has-data-p field-ident-p
     SliceSpec make-SliceSpec slicespec-name slicespec-target slicespec-mode slicespec-source
     slicespec-host-module slicespec-fallback-module slicespec-fallback-env
     slicespec-allow-fp-simd slicespec-opt slicespec-verify-ir slicespec-als-extra
@@ -17,7 +18,8 @@
   ;; One exported function parameter mapping a host-language argument to an Alien C-ABI parameter.
   (struct ParamSpec
     (name str)
-    (ty str))
+    (ty str)
+    (detail str))
 
   ;; One exported function specification inside a migration slice.
   (struct FnSpec
@@ -32,7 +34,8 @@
     (py-sig str)
     (ret-a str)
     (ret-b str)
-    (unchanged-from str))
+    (unchanged-from str)
+    (ret-detail str))
 
   ;; Complete validated migration slice manifest parsed from migrate.sexp.
   (struct SliceSpec
@@ -244,7 +247,7 @@
     (if (null ps)
       (cat (str (len acc)) "[" (s/join-nonempty (reverse acc) "") "]")
       (let ((p (car ps)))
-        (fp-params-loop (cdr ps) (cons (cat (fp-seg (paramspec-name p)) (fp-seg (paramspec-ty p))) acc)))))
+        (fp-params-loop (cdr ps) (cons (cat (fp-seg (paramspec-name p)) (fp-seg (paramspec-ty p)) (fp-seg (paramspec-detail p))) acc)))))
 
   (def- fp-exports-loop ((fs (list FnSpec)) (acc (list str))) -> str
     (if (null fs)
@@ -256,11 +259,11 @@
                      (fp-seg (if (fnspec-gil-release f) "nogil" "gil"))
                      (fp-seg (fnspec-py-sig f)) (fp-seg (fnspec-doc f))
                      (fp-seg (fnspec-ret f)) (fp-seg (fnspec-ret-a f)) (fp-seg (fnspec-ret-b f))
-                     (fp-seg (fnspec-unchanged-from f)) (fp-params-loop (fnspec-params f) nil))
+                     (fp-seg (fnspec-unchanged-from f)) (fp-seg (fnspec-ret-detail f)) (fp-params-loop (fnspec-params f) nil))
                 acc)))))
 
   (def spec-abi-fingerprint ((spec SliceSpec)) -> str
-    (cat "v4|"
+    (cat "v5|"
          (fp-seg (slicespec-target spec)) (fp-seg (slicespec-mode spec))
          (fp-seg (slicespec-name spec)) (fp-seg (slicespec-source spec))
          (fp-seg (slicespec-host-module spec)) (fp-seg (if (slicespec-esm spec) "esm" "dual"))
@@ -275,6 +278,8 @@
     (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
         (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64") (equal s0 "bool")
         (equal s0 "bytes") (equal s0 "mut-bytes") (equal s0 "str") (equal s0 "str-list")
+        (equal s0 "substr") (equal s0 "match") (equal s0 "record") (equal s0 "record-list")
+        (equal s0 "optional")
         (equal s0 "f32-slice") (equal s0 "mut-f32-slice")
         (equal s0 "f64-slice") (equal s0 "mut-f64-slice")
         (equal s0 "i64-slice") (equal s0 "mut-i64-slice")))
@@ -296,12 +301,34 @@
     (or (equal s0 "i64") (equal s0 "int") (equal s0 "u64")
         (equal s0 "i32") (equal s0 "u32") (equal s0 "f32") (equal s0 "f64")
         (equal s0 "bool") (equal s0 "void") (equal s0 "err-i64")
-        (equal s0 "bytes-out") (equal s0 "str-out") (equal s0 "str-list-out") (equal s0 "pair")))
+        (equal s0 "bytes-out") (equal s0 "str-out") (equal s0 "str-list-out") (equal s0 "pair")
+        (equal s0 "record") (equal s0 "record-list") (equal s0 "optional")))
 
   ;; True when a return type uses the generated output-buffer sizing and retry protocol.
   (def ret-out-buf-p ((ret str)) -> bool
     (or (equal ret "bytes-out") (equal ret "str-out")
-        (equal ret "str-list-out") (equal ret "pair")))
+        (equal ret "str-list-out") (equal ret "pair")
+        (equal ret "record") (equal ret "record-list") (equal ret "optional")))
+
+  ;; True when ty is a v0.8.0 data-boundary parameter (docs/abi.md supported scope).
+  (def data-param-p ((ty str)) -> bool
+    (or (equal ty "substr") (equal ty "match") (equal ty "record")
+        (equal ty "record-list") (equal ty "optional")))
+
+  ;; True when ty is a data-boundary return carried by the output-buffer protocol.
+  (def data-ret-p ((ty str)) -> bool
+    (or (equal ty "record") (equal ty "record-list") (equal ty "optional")))
+
+  ;; True when any parameter in ps is a data-boundary parameter.
+  (def- params-have-data-p ((ps (list ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((data-param-p (paramspec-ty (car ps))) t)
+      (t (params-have-data-p (cdr ps)))))
+
+  ;; True when f uses a data-boundary parameter or return and so needs a host wrapper.
+  (def fn-has-data-p ((f FnSpec)) -> bool
+    (or (params-have-data-p (fnspec-params f)) (data-ret-p (fnspec-ret f))))
 
   ;; True when s0 may be one component of a (pair A B) return (docs/abi.md explains the narrow set).
   (def- valid-pair-component-p ((s0 str)) -> bool
@@ -334,6 +361,123 @@
       ((or (null x) (eq x 'false)) (vec t nil))
       (t (vec nil nil))))
 
+  ;; True when s0 may name a record field: an ASCII identifier a host dict or object can hold,
+  ;; keywords and a leading underscore included, but never __proto__.
+  (def- field-ident-p ((s0 str)) -> bool
+    (let ((n (len s0)))
+      (and (fx> n 0) (not (equal s0 "__proto__"))
+           (ident-start-p (at s0 0)) (ident-cont-loop s0 1 n))))
+
+  ;; Head symbol of a schema form as a string, or "" when x is not a form.
+  (def- schema-head ((x any)) -> str
+    (if (pairp x) (atom->str (car x)) ""))
+
+  ;; Parses one record field type into #(ok kind detail-json err). Fields are scalars,
+  ;; strings, substrings, optionals, and nested flat records; lists inside a record stay out.
+  (def- parse-field-schema ((x any) (depth i64) (in-ret bool)) -> (vec any)
+    (if (not (pairp x))
+      (let ((ty (atom->str x)))
+        (cond
+          ((or (equal ty "i64") (equal ty "bool") (equal ty "f64") (equal ty "str"))
+           (vec t ty (cat "[\"" ty "\"]") ""))
+          ((equal ty "substr")
+           (if in-ret
+             (vec nil "" "" "substr is input-only: a returned range would not name the host string it came from, so return str instead (see docs/abi.md)")
+             (vec t ty "[\"substr\"]" "")))
+          (t
+           (vec nil "" "" (cat "unsupported record field type '" ty "': fields are i64, bool, f64, str, substr (input only), (optional T), or a nested (record ...) (see docs/abi.md)")))))
+      (let ((h (schema-head x)))
+        (cond
+          ((equal h "record") (parse-record-schema x "record" depth in-ret))
+          ((equal h "optional") (parse-optional-schema x depth in-ret t))
+          ((equal h "record-list")
+           (vec nil "" "" "a list inside a record is unsupported: records are flat, so nested token lists and element trees stay in the host (see docs/abi.md)"))
+          (t
+           (vec nil "" "" (cat "unsupported record field form '" h "': fields are i64, bool, f64, str, substr (input only), (optional T), or a nested (record ...) (see docs/abi.md)")))))))
+
+  ;; Parses (optional T) into #(ok kind detail-json err), refusing optional of optional.
+  (def- parse-optional-schema ((x any) (depth i64) (in-ret bool) (field-p bool)) -> (vec any)
+    (if (not (and (pairp (cdr x)) (null (cdr (cdr x)))))
+      (vec nil "" "" "optional expects exactly one type: (optional <str|i64|bool|f64|substr|(record ...)>)")
+      (let ((inner (car (cdr x))))
+        (cond
+          ((equal (schema-head inner) "optional")
+           (vec nil "" "" "optional of optional is unsupported: one absent tag cannot say which level was absent"))
+          ((equal (schema-head inner) "record-list")
+           (vec nil "" "" "optional record-list is unsupported: return an empty record-list, or keep the distinction in a shim"))
+          ((and (not field-p) (equal (atom->str inner) "substr"))
+           (vec nil "" "" "a top-level (optional substr) is unsupported: pass an empty range, or make the range a record field"))
+          ((equal (atom->str inner) "match")
+           (vec nil "" "" "match already carries an absent case (None or null), so (optional match) is unsupported"))
+          (t
+           (let ((r (parse-field-schema inner depth in-ret)))
+             (if (at r 0)
+               (vec t "optional" (cat "[\"optional\"," (at r 2) "]") "")
+               r)))))))
+
+  ;; Parses record fields into #(ok fields-json err), with duplicate and count checks.
+  (def- parse-record-fields ((xs any) (seen (map str bool)) (acc (list str)) (n i64)
+                             (depth i64) (in-ret bool)) -> (vec any)
+    (cond
+      ((null xs)
+       (cond
+         ((fx= n 0) (vec nil "" "a record needs at least one field"))
+         ((fx> n 64) (vec nil "" "a record may declare at most 64 fields"))
+         (t (vec t (s/join-nonempty (reverse acc) ",") ""))))
+      ((not (pairp xs)) (vec nil "" "record fields must be a proper list"))
+      (t
+       (let ((item (car xs)))
+         (if (or (not (pairp item)) (not (pairp (cdr item))) (not (null (cdr (cdr item)))))
+           (vec nil "" "each record field must have shape (name type)")
+           (let ((fnm (atom->str (car item))))
+             (cond
+               ((not (field-ident-p fnm))
+                (vec nil "" (cat "invalid record field name: " fnm)))
+               ((get seen fnm)
+                (vec nil "" (cat "duplicate record field name: " fnm)))
+               (t
+                (let ((r (parse-field-schema (car (cdr item)) depth in-ret)))
+                  (if (at r 0)
+                    (parse-record-fields (cdr xs) (put seen fnm t)
+                      (cons (cat "[\"" fnm "\"," (at r 2) "]") acc) (fx+ n 1) depth in-ret)
+                    (vec nil "" (at r 3))))))))))))
+
+  ;; Parses (record Name fields...) or (record-list Name fields...) into #(ok kind detail err).
+  ;; The detail is a JSON-shaped literal, which is valid Python and valid JavaScript as written.
+  (def- parse-record-schema ((x any) (kind str) (depth i64) (in-ret bool)) -> (vec any)
+    (cond
+      ((fx> depth 4)
+       (vec nil "" "" "records nest at most four levels: deeper trees stay in the host (see docs/abi.md)"))
+      ((not (pairp (cdr x)))
+       (vec nil "" "" (cat kind " expects a name and fields: (" kind " Token (type str) (depth i64))")))
+      (t
+       (let ((nm (atom->str (car (cdr x)))))
+         (if (not (valid-c-ident-p nm))
+           (vec nil "" "" (cat "invalid record name: " nm))
+           (let ((r (parse-record-fields (cdr (cdr x)) (make-map) nil 0 (fx+ depth 1) in-ret)))
+             (if (at r 0)
+               (let ((rec (cat "[\"record\",\"" nm "\",[" (at r 1) "]]")))
+                 (vec t kind (if (equal kind "record-list") (cat "[\"record-list\"," rec "]") rec) ""))
+               (vec nil "" "" (at r 2)))))))))
+
+  ;; Parses one parameter type, plain or data form, into #(ok type detail err).
+  (def- parse-param-type-form ((x any)) -> (vec any)
+    (if (not (pairp x))
+      (let ((ty (atom->str x)))
+        (cond
+          ((or (equal ty "record") (equal ty "record-list") (equal ty "optional"))
+           (vec nil "" "" (cat ty " needs its schema in the manifest, for example (record Token (type str)) (see docs/abi.md)")))
+          ((valid-param-type-p ty) (vec t ty "" ""))
+          (t
+           (vec nil "" "" (cat "unsupported parameter type: " ty
+                               " (dicts, sets, host objects, callbacks, and regex values stay in the host; see docs/abi.md)")))))
+      (let ((h (schema-head x)))
+        (cond
+          ((or (equal h "record") (equal h "record-list")) (parse-record-schema x h 1 nil))
+          ((equal h "optional") (parse-optional-schema x 1 nil nil))
+          (t
+           (vec nil "" "" (cat "unsupported parameter form '" h "': data parameters are substr, match, (record ...), (record-list ...), and (optional T) (see docs/abi.md)")))))))
+
   ;; Parses a `(params (p1 ty1) ...)` parameter list with O(1) map duplicate detection.
   (def- parse-params-loop ((xs any) (seen (map str bool)) (acc (list ParamSpec))) -> (vec any)
     (cond
@@ -343,18 +487,26 @@
        (let ((item (car xs)))
          (if (or (not (pairp item)) (not (pairp (cdr item))) (not (null (cdr (cdr item)))))
            (vec nil nil "each param must have shape (name type)")
-           (let ((pnm (atom->str (car item)))
-                 (pty (atom->str (car (cdr item)))))
+           (let* ((pnm (atom->str (car item)))
+                  (tr (parse-param-type-form (car (cdr item))))
+                  (pty (at tr 1)))
              (cond
                ((not (valid-c-ident-p pnm))
                 (vec nil nil (cat "invalid parameter identifier: " pnm)))
                ((get seen pnm)
                 (vec nil nil (cat "duplicate parameter name: " pnm)))
-               ((not (valid-param-type-p pty))
-                (vec nil nil (cat "unsupported parameter type: " pty)))
+               ((not (at tr 0))
+                (vec nil nil (at tr 3)))
+               ((and (equal pty "substr")
+                     (or (get seen (cat pnm "_start")) (get seen (cat pnm "_end"))))
+                (vec nil nil (cat "substr parameter " pnm " takes host arguments " pnm ", " pnm
+                                  "_start, and " pnm "_end, and one of those names is already a parameter")))
                (t
-                (parse-params-loop (cdr xs) (put seen pnm t)
-                  (cons (make-ParamSpec pnm pty) acc))))))))))
+                (parse-params-loop (cdr xs)
+                  (if (equal pty "substr")
+                    (put (put (put seen pnm t) (cat pnm "_start") t) (cat pnm "_end") t)
+                    (put seen pnm t))
+                  (cons (make-ParamSpec pnm pty (at tr 2)) acc))))))))))
 
   ;; True when py-sig contains no newlines or control characters that could break .pyi syntax.
   (def- safe-line-p ((s0 str) (i i64) (n i64)) -> bool
@@ -365,33 +517,44 @@
              (safe-line-p s0 (fx+ i 1) n)
              nil)))))
 
-  ;; Parses a (return ...) body into #(ok ret ret-a ret-b err), accepting one type or (pair A B).
-  ;; Three or more returns are documented as unsupported in docs/abi.md, so they fail here by name.
+  ;; Parses a (return ...) body into #(ok ret ret-a ret-b detail err): one type, (pair A B),
+  ;; or a data form. Three or more returns are documented as unsupported, so they fail by name.
   (def- parse-return-clause ((v any)) -> (vec any)
     (if (not (and (pairp v) (null (cdr v))))
-      (vec nil "" "" "" "return expects one type argument or (pair A B)")
+      (vec nil "" "" "" "" "return expects one type argument, (pair A B), or a data form such as (record Token (type str))")
       (let ((x (car v)))
         (cond
           ((not (pairp x))
            (let ((ty (atom->str x)))
-             (if (equal ty "pair")
-               (vec nil "" "" "" "pair return must name both components: (return (pair <str-out|i64|bool> <str-out|i64|bool>))")
-               (vec t ty "" "" ""))))
+             (cond
+               ((equal ty "pair")
+                (vec nil "" "" "" "" "pair return must name both components: (return (pair <str-out|i64|bool> <str-out|i64|bool>))"))
+               ((or (equal ty "record") (equal ty "record-list") (equal ty "optional"))
+                (vec nil "" "" "" "" (cat ty " needs its schema in the manifest, for example (return (record Token (type str))) (see docs/abi.md)")))
+               ((or (equal ty "substr") (equal ty "match"))
+                (vec nil "" "" "" "" (cat ty " is input-only: the host owns the string and the regex, so a kernel cannot return one (see docs/abi.md)")))
+               (t (vec t ty "" "" "" "")))))
+          ((or (equal (schema-head x) "record") (equal (schema-head x) "record-list"))
+           (let ((r (parse-record-schema x (schema-head x) 1 t)))
+             (if (at r 0) (vec t (at r 1) "" "" (at r 2) "") (vec nil "" "" "" "" (at r 3)))))
+          ((equal (schema-head x) "optional")
+           (let ((r (parse-optional-schema x 1 t nil)))
+             (if (at r 0) (vec t "optional" "" "" (at r 2) "") (vec nil "" "" "" "" (at r 3)))))
           ((not (eq (car x) 'pair))
-           (vec nil "" "" "" "unsupported return form: only a type name or (pair A B) is supported (three or more returns are unsupported, see docs/abi.md)"))
+           (vec nil "" "" "" "" "unsupported return form: only a type name, (pair A B), (record ...), (record-list ...), or (optional T) is supported (three or more returns, dicts, and host objects stay in the host; see docs/abi.md)"))
           ((not (and (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))))
-           (vec nil "" "" "" "pair return expects exactly two components: (return (pair <str-out|i64|bool> <str-out|i64|bool>)); three or more returns are unsupported (see docs/abi.md)"))
+           (vec nil "" "" "" "" "pair return expects exactly two components: (return (pair <str-out|i64|bool> <str-out|i64|bool>)); three or more returns are unsupported (see docs/abi.md)"))
           (t
            (let ((a (atom->str (car (cdr x))))
                  (b (atom->str (car (cdr (cdr x))))))
              (if (and (valid-pair-component-p a) (valid-pair-component-p b))
-               (vec t "pair" a b "")
-               (vec nil "" "" "" (cat "unsupported pair component(s) '" a "' and '" b "': pair components are str-out, i64, or bool (see docs/abi.md)")))))))))
+               (vec t "pair" a b "" "")
+               (vec nil "" "" "" "" (cat "unsupported pair component(s) '" a "' and '" b "': pair components are str-out, i64, or bool (see docs/abi.md)")))))))))
 
   ;; Parses clauses inside one `(fn "host_name" ...)` declaration fail-closed on duplicates.
   (def- parse-fn-clauses ((h-nm str) (cs any) (seen (map str bool)) (c-nm str)
                           (ps (list ParamSpec)) (ret str) (gil bool) (exc str)
-                          (doc str) (cust str) (psig str) (reta str) (retb str) (unch str)) -> (vec any)
+                          (doc str) (cust str) (psig str) (reta str) (retb str) (unch str) (retdet str)) -> (vec any)
     (cond
       ((null cs)
        (cond
@@ -411,11 +574,14 @@
          ((and (fx> (len unch) 0) (fx> (len cust) 0))
           (vec nil nil (cat "(unchanged-from " unch ") cannot be combined with custom-als in " h-nm
                             " (the custom bridge owns its return value)")))
+         ((and (fx> (len cust) 0) (or (params-have-data-p ps) (data-ret-p ret)))
+          (vec nil nil (cat "data-boundary types cannot be combined with custom-als in " h-nm
+                            " (the custom bridge owns its host arguments, so it would receive tapes it never declared)")))
          ((and (fx> (len unch) 0) (not (equal (param-type-of ps unch) "str")))
           (vec nil nil (cat "(unchanged-from " unch ") must name a str parameter in " h-nm)))
          ((not (safe-line-p psig 0 (len psig)))
           (vec nil nil (cat "py-sig must be single-line printable ASCII in " h-nm)))
-         (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig reta retb unch) ""))))
+         (t (vec t (make-FnSpec h-nm c-nm ps ret gil exc doc cust psig reta retb unch retdet) ""))))
       ((not (pairp cs)) (vec nil nil "malformed fn clause list"))
       (t
        (let ((cl (car cs)))
@@ -428,46 +594,46 @@
                  (cond
                    ((eq k 'c-name)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 (atom->str (car v)) ps ret gil exc doc cust psig reta retb unch)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 (atom->str (car v)) ps ret gil exc doc cust psig reta retb unch retdet)
                       (vec nil nil "c-name expects one argument")))
                    ((eq k 'params)
                     (let ((pr (parse-params-loop v (make-map) nil)))
                       (if (at pr 0)
-                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm (at pr 1) ret gil exc doc cust psig reta retb unch)
+                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm (at pr 1) ret gil exc doc cust psig reta retb unch retdet)
                         pr)))
                    ((eq k 'return)
                     (let ((rr (parse-return-clause v)))
                       (if (at rr 0)
-                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps (at rr 1) gil exc doc cust psig (at rr 2) (at rr 3) unch)
-                        (vec nil nil (at rr 4)))))
+                        (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps (at rr 1) gil exc doc cust psig (at rr 2) (at rr 3) unch (at rr 4))
+                        (vec nil nil (at rr 5)))))
                    ((eq k 'gil-release)
                     (if (and (pairp v) (null (cdr v)))
                       (let ((br (parse-bool-atom (car v))))
                         (if (at br 0)
-                          (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret (at br 1) exc doc cust psig reta retb unch)
+                          (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret (at br 1) exc doc cust psig reta retb unch retdet)
                           (vec nil nil "gil-release expects boolean t/nil")))
                       (vec nil nil "gil-release expects one argument")))
                    ((eq k 'err-exc)
                     (if (and (pairp v) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil (atom->str (car v)) doc cust psig reta retb unch)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil (atom->str (car v)) doc cust psig reta retb unch retdet)
                       (vec nil nil "err-exc expects one argument")))
                    ((eq k 'doc)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig reta retb unch)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc (car v) cust psig reta retb unch retdet)
                       (vec nil nil "doc expects one string argument")))
                    ((eq k 'custom-als)
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig reta retb unch)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc (car v) psig reta retb unch retdet)
                       (vec nil nil "custom-als expects one string argument")))
                    ((eq k 'custom-c)
                     (vec nil nil "custom-c is removed under the Zero-C Rule (AGENTS.md#zero-c-rule); use (custom-als \"<sym>\")"))
                    ((eq k 'unchanged-from)
                     (if (and (pairp v) (null (cdr v)) (fx> (len (atom->str (car v))) 0))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust psig reta retb (atom->str (car v)))
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust psig reta retb (atom->str (car v)) retdet)
                       (vec nil nil "unchanged-from expects one str parameter name")))
                    ((or (eq k 'py-sig) (eq k 'ts-sig))
                     (if (and (pairp v) (stringp (car v)) (null (cdr v)))
-                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v) reta retb unch)
+                      (parse-fn-clauses h-nm (cdr cs) seen2 c-nm ps ret gil exc doc cust (car v) reta retb unch retdet)
                       (vec nil nil "py-sig/ts-sig expects one string argument")))
                    (t (vec nil nil (cat "unknown fn clause: " ks))))))))))))
 
@@ -481,7 +647,7 @@
          (if (or (not (pairp f)) (not (eq (car f) 'fn)) (not (pairp (cdr f))))
            (vec nil nil "each export must start with (fn \"name\" ...)")
            (let* ((hnm (atom->str (car (cdr f))))
-                  (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "" "" "" "")))
+                  (fr (parse-fn-clauses hnm (cdr (cdr f)) (make-map) hnm nil "i64" nil "ValueError" "" "" "" "" "" "" "")))
              (cond
                ((not (at fr 0)) fr)
                ((get seen (cat "h:" hnm))
@@ -496,6 +662,13 @@
       ((null fs) nil)
       ((fx> (len (fnspec-custom-als (car fs))) 0) t)
       (t (exports-have-custom-als-p (cdr fs)))))
+
+  ;; True when any export in fs uses a data-boundary parameter or return.
+  (def- exports-have-data-p ((fs (list FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((fn-has-data-p (car fs)) t)
+      (t (exports-have-data-p (cdr fs)))))
 
   ;; Parses top-level clauses of `(migrate-slice ...)` fail-closed on duplicates and bad identifiers.
   (def- parse-slice-clauses ((cs any) (seen (map str bool)) (nm str) (tgt str) (mode str) (src str)
@@ -514,6 +687,8 @@
             (vec nil nil (cat "mode must be alien-s or alien-lib, got: " mode)))
            ((and (equal eff-tgt "wasm") (not (equal mode "alien-s")))
             (vec nil nil "target wasm requires (mode alien-s) for zero-C freestanding wasm32-none compilation"))
+           ((and (equal mode "alien-lib") (exports-have-data-p exps))
+            (vec nil nil "data-boundary types (substr, match, record, record-list, optional) require (mode alien-s): the generated wrapper and the kernel tape layout are an Alien-S contract (see docs/abi.md)"))
            ((and esm (not (or (equal eff-tgt "node") (equal eff-tgt "wasm"))))
             (vec nil nil "(esm t) is only supported for target node or wasm"))
            ((fx= (len src) 0) (vec nil nil "missing required (source \"...\") clause"))

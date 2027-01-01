@@ -1,0 +1,787 @@
+;;; tests/v080_data.aln -- Substring, flat record, optional, and match-tape ABI tests.
+;;; One kernel source builds for Python, Node, and Wasm, using the marked token
+;;; and options shapes and the Markdown handleMatch shapes the pilots logged.
+(module v080_data
+  (export test-v080-data)
+  (import str :as s)
+  (import sh :as sh)
+  (import am_spec :as sp)
+  (import am_build :as bld)
+  (import am_verify :as vrf)
+
+  ;; Asserts ok, printing the same pass or fail line the main suite uses.
+  (def- chk ((ok bool) (label str)) -> bool !io
+    (if ok
+      (progn (write-stdout (cat "[PASS] " label "\n")) t)
+      (progn (print-err (cat "[FAIL] " label)) nil)))
+
+  ;; Shared data test kernels, part 1.
+  (def- kernel-p1 () -> str
+    (cat
+      ";;; Data-boundary test kernels shaped like marked tokens and Markdown handleMatch.\n"
+      "\n"
+      ";; Little-endian i64 at tape[off..off+8).\n"
+      "(def- word ((tape (slice u8)) (off i64)) -> i64\n"
+      "  (let ((v i64 0) (i i64 0))\n"
+      "    (while (< i 8)\n"
+      "      (set! v (bit-or v (shl (at tape (+ off i)) (* i 8))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return v)))\n"
+      "\n"
+      ";; End of a length-prefixed string starting at pos.\n"
+      "(def- str-end ((tape (slice u8)) (pos i64)) -> i64\n"
+      "  (return (+ (+ pos 8) (call-leaf word tape pos))))\n"
+      "\n"
+      ";; End of an optional string starting at pos.\n"
+      "(def- opt-str-end ((tape (slice u8)) (pos i64)) -> i64\n"
+      "  (if (= (call-leaf word tape pos) 0)\n"
+      "    (return (+ pos 8))\n"
+      "    (return (call-leaf str-end tape (+ pos 8)))))\n"
+      "\n"
+      ";; Offset of the depth word in a Token record starting at pos.\n"
+      "(def- token-depth-at ((tape (slice u8)) (pos i64)) -> i64\n"
+      "  (return (call-leaf str-end tape (call-leaf str-end tape pos))))\n"
+      "\n"
+      ";; End of a Token record starting at pos (two strings, depth, optional text,\n"
+      ";; nested span, bool, f64).\n"
+      "(def- token-end ((tape (slice u8)) (pos i64)) -> i64\n"
+      "  (let* ((d i64 (call-leaf token-depth-at tape pos))\n"
+      "         (e i64 (call-leaf opt-str-end tape (+ d 8))))\n"
+      "    (return (+ e 32))))\n"
+      "\n"
+      ";; Copies src into out through the sizing protocol, or asks for the room.\n"
+      "(def- copy-out ((src (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (if (> (len src) (len out)) (return (len src)))\n"
+      "  (slice-memcpy! out 0 src 0 (len src))\n"
+      "  (return (len src)))\n"
+      "\n"
+      ";; firstLine shape: the first line of a range, without the rest of the document.\n"
+      "(def first_line ((src (slice u8)) (base i64) (hlen i64) (out (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (and (< i (len src)) (!= (at src i) 10)) (set! i (+ i 1)))\n"
+      "    (if (> i (len out)) (return i))\n"
+      "    (slice-memcpy! out 0 src 0 i)\n"
+      "    (return i)))\n"
+      "\n"
+      ";; Host index of the first newline in a range, counting Python codepoints.\n"
+      ";; A leading UTF-8 byte starts a codepoint; continuation bytes do not.\n"
+      "(def newline_codepoint ((src (slice u8)) (base i64) (hlen i64)) -> i64\n"
+      "  (let ((i i64 0) (n i64 0))\n"
+      "    (while (and (< i (len src)) (!= (at src i) 10))\n"
+      "      (if (!= (bit-and (at src i) 192) 128) (set! n (+ n 1)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (>= i (len src)) (return -1))\n"
+      "    (return (+ base n))))\n"
+      "\n"
+      ";; Host index of the first newline in a range, counting UTF-16 code units.\n"
+      ";; A four-byte UTF-8 sequence is an astral character, which takes two units.\n"
+      "(def newline_utf16 ((src (slice u8)) (base i64) (hlen i64)) -> i64\n"
+      "  (let ((i i64 0) (n i64 0))\n"
+      "    (while (and (< i (len src)) (!= (at src i) 10))\n"
+      "      (let ((b i64 (at src i)))\n"
+      "        (if (!= (bit-and b 192) 128)\n"
+      "          (set! n (+ n (if (>= b 240) 2 1)))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (>= i (len src)) (return -1))\n"
+      "    (return (+ base n))))\n"
+      "\n"
+      ";; Base plus host length, so a check can see both range words the wrapper sent.\n"
+      "(def range_span ((src (slice u8)) (base i64) (hlen i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> 16 (len out)) (return 16))\n"
+      "  (put-u64! out 0 base)\n"
+      "  (put-u64! out 8 hlen)\n"
+      "  (return 16))\n"
+      "\n"
+      ";; Records a Token with its depth raised by by, keeping every other field.\n"
+      "(def token_bump ((tape (slice u8)) (by i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> (len tape) (len out)) (return (len tape)))\n"
+      "  (slice-memcpy! out 0 tape 0 (len tape))\n"
+      "  (let ((d i64 (call-leaf token-depth-at tape 0)))\n"
+      "    (put-u64! out d (+ (call-leaf word tape d) by))\n"
+      "    (return (len tape))))\n"
+      "\n"
+      ";; Reads flat options the way a tokenizer would: breaks, gfm, optional base.\n"
+      "(def options_score ((tape (slice u8))) -> i64\n"
+      "  (let* ((breaks i64 (call-leaf word tape 0))\n"
+      "         (gfm i64 (call-leaf word tape 8))\n"
+      "         (has i64 (call-leaf word tape 16))\n"
+      "         (blen i64 (if (= has 0) 0 (call-leaf word tape 24))))\n"
+      "    (return (+ (+ (* breaks 100) (* gfm 10)) blen))))\n"
+      "\n"))
+
+  ;; Shared data test kernels, part 2.
+  (def- kernel-p2 () -> str
+    (cat
+      ";; Raises every token's depth, walking the record list by its own layout.\n"
+      "(def tokens_bump ((tape (slice u8)) (by i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> (len tape) (len out)) (return (len tape)))\n"
+      "  (slice-memcpy! out 0 tape 0 (len tape))\n"
+      "  (let* ((cnt i64 (call-leaf word tape 0)) (pos i64 8) (i i64 0))\n"
+      "    (while (< i cnt)\n"
+      "      (let ((d i64 (call-leaf token-depth-at tape pos)))\n"
+      "        (put-u64! out d (+ (call-leaf word tape d) by))\n"
+      "        (set! pos (call-leaf token-end tape pos))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (return (len tape))))\n"
+      "\n"
+      ";; cleanUrl shape: an optional string in, the same or nothing back out.\n"
+      "(def clean_value ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (if (= (call-leaf word tape 0) 0)\n"
+      "    (progn\n"
+      "      (if (> 8 (len out)) (return 8))\n"
+      "      (put-u64! out 0 0)\n"
+      "      (return 8)))\n"
+      "  (let ((i i64 16) (bad i64 0))\n"
+      "    (while (< i (len tape))\n"
+      "      (if (= (at tape i) 32) (set! bad 1))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (!= bad 0)\n"
+      "      (progn\n"
+      "        (if (> 8 (len out)) (return 8))\n"
+      "        (put-u64! out 0 0)\n"
+      "        (return 8)))\n"
+      "    (return (call-leaf copy-out tape out))))\n"
+      "\n"
+      ";; Optional scalar echo through the tape, for absent and present alike.\n"
+      "(def maybe_count ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Frame with a substring field: base, host length, and byte length, packed.\n"
+      "(def frame_score ((tape (slice u8))) -> i64\n"
+      "  (let* ((base i64 (call-leaf word tape 0))\n"
+      "         (hlen i64 (call-leaf word tape 8))\n"
+      "         (blen i64 (call-leaf word tape 16))\n"
+      "         (depth i64 (call-leaf word tape (+ 24 blen))))\n"
+      "    (return (+ (+ (+ (* base 1000) (* hlen 100)) (* blen 10)) depth))))\n"
+      "\n"
+      ";; Position of group idx in a match tape, or -1 when there is no such group.\n"
+      "(def- group-at ((tape (slice u8)) (idx i64)) -> i64\n"
+      "  (if (= (call-leaf word tape 0) 0) (return -1))\n"
+      "  (if (or (< idx 0) (>= idx (call-leaf word tape 24))) (return -1))\n"
+      "  (let ((pos i64 32) (i i64 0))\n"
+      "    (while (< i idx)\n"
+      "      (let* ((name-e i64 (call-leaf str-end tape (+ pos 16)))\n"
+      "             (tlen i64 (call-leaf word tape name-e)))\n"
+      "        (set! pos (+ (+ name-e 8) (if (< tlen 0) 0 tlen)))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (return pos)))\n"
+      "\n"
+      ";; Match header as a record: present, subject range, and group count.\n"
+      "(def match_info ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (if (> 32 (len out)) (return 32))\n"
+      "  (if (= (call-leaf word tape 0) 0)\n"
+      "    (progn\n"
+      "      (put-u64! out 0 0) (put-u64! out 8 -1) (put-u64! out 16 -1) (put-u64! out 24 0)\n"
+      "      (return 32)))\n"
+      "  (put-u64! out 0 1)\n"
+      "  (put-u64! out 8 (call-leaf word tape 8))\n"
+      "  (put-u64! out 16 (call-leaf word tape 16))\n"
+      "  (put-u64! out 24 (call-leaf word tape 24))\n"
+      "  (return 32))\n"
+      "\n"
+      ";; One group's text as an optional string, the handleMatch computation.\n"
+      "(def match_group ((tape (slice u8)) (idx i64) (out (slice u8 mut))) -> i64\n"
+      "  (let ((pos i64 (call-leaf group-at tape idx)))\n"
+      "    (if (< pos 0)\n"
+      "      (progn (if (> 8 (len out)) (return 8)) (put-u64! out 0 0) (return 8)))\n"
+      "    (let* ((name-e i64 (call-leaf str-end tape (+ pos 16)))\n"
+      "           (tlen i64 (call-leaf word tape name-e)))\n"
+      "      (if (< tlen 0)\n"
+      "        (progn (if (> 8 (len out)) (return 8)) (put-u64! out 0 0) (return 8)))\n"
+      "      (let ((need i64 (+ 16 tlen)))\n"
+      "        (if (> need (len out)) (return need))\n"
+      "        (put-u64! out 0 1)\n"
+      "        (put-u64! out 8 tlen)\n"
+      "        (slice-memcpy! out 16 tape (+ name-e 8) tlen)\n"
+      "        (return need)))))\n"
+      "\n"
+      ";; One group's span and name length, packed for a check.\n"
+      "(def match_span ((tape (slice u8)) (idx i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> 16 (len out)) (return 16))\n"
+      "  (let ((pos i64 (call-leaf group-at tape idx)))\n"
+      "    (if (< pos 0)\n"
+      "      (progn (put-u64! out 0 -1) (put-u64! out 8 -1) (return 16)))\n"
+      "    (put-u64! out 0 (call-leaf word tape pos))\n"))
+
+  ;; Shared data test kernels, part 3.
+  (def- kernel-p3 () -> str
+    (cat
+      "    (put-u64! out 8 (call-leaf word tape (+ pos 8)))\n"
+      "    (return 16)))\n"
+      "\n"
+      ";; Name of one group, empty when the host could not name it.\n"
+      "(def match_name ((tape (slice u8)) (idx i64) (out (slice u8 mut))) -> i64\n"
+      "  (let ((pos i64 (call-leaf group-at tape idx)))\n"
+      "    (if (< pos 0) (return 0))\n"
+      "    (let ((n i64 (call-leaf word tape (+ pos 16))))\n"
+      "      (if (> n (len out)) (return n))\n"
+      "      (slice-memcpy! out 0 tape (+ pos 24) n)\n"
+      "      (return n))))\n"
+      "\n"
+      ";; Space tokenizer shape: a token for a blank range, nothing otherwise.\n"
+      ";; The token's raw text is the range itself, copied from the substring.\n"
+      "(def space_token ((src (slice u8)) (base i64) (hlen i64) (out (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 0) (blank i64 1))\n"
+      "    (while (< i (len src))\n"
+      "      (let ((c i64 (at src i)))\n"
+      "        (if (and (!= c 32) (!= c 10) (!= c 9)) (set! blank 0)))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (if (or (= blank 0) (= (len src) 0))\n"
+      "      (progn (if (> 8 (len out)) (return 8)) (put-u64! out 0 0) (return 8)))\n"
+      "    ;; tag, type \"space\", raw, depth 0, no text, span, ordered 0, score 0.0\n"
+      "    (let ((need i64 (+ 77 (len src))))\n"
+      "      (if (> need (len out)) (return need))\n"
+      "      (put-u64! out 0 1)\n"
+      "      (put-u64! out 8 5)\n"
+      "      (put! out 16 115) (put! out 17 112) (put! out 18 97) (put! out 19 99) (put! out 20 101)\n"
+      "      (put-u64! out 21 (len src))\n"
+      "      (slice-memcpy! out 29 src 0 (len src))\n"
+      "      (let ((p i64 (+ 29 (len src))))\n"
+      "        (put-u64! out p 0)\n"
+      "        (put-u64! out (+ p 8) 0)\n"
+      "        (put-u64! out (+ p 16) base)\n"
+      "        (put-u64! out (+ p 24) (+ base hlen))\n"
+      "        (put-u64! out (+ p 32) 0)\n"
+      "        (put-u64! out (+ p 40) 0)\n"
+      "        (return need)))))\n"
+      "\n"
+      ";; Several data parameters before the output buffer, so arguments spill.\n"
+      "(def spilled ((src (slice u8)) (base i64) (hlen i64) (tape (slice u8))\n"
+      "              (sep (slice u8)) (n i64) (out (slice u8 mut))) -> i64\n"
+      "  (if (> (len tape) (len out)) (return (len tape)))\n"
+      "  (slice-memcpy! out 0 tape 0 (len tape))\n"
+      "  (let ((d i64 (call-leaf token-depth-at tape 0)))\n"
+      "    (put-u64! out d (+ (+ (call-leaf word tape d) n) (+ (len sep) (len src))))\n"
+      "    (return (len tape))))\n"
+      "\n"
+      ";; Malformed tapes the wrapper must refuse whole, chosen by mode.\n"
+      "(def bad_data ((mode i64) (out (slice u8 mut))) -> i64\n"
+      "  (cond\n"
+      "    ((= mode 0) (return 4))\n"
+      "    ((= mode 1)\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 7)\n"
+      "            (put-u64! out 17 0) (return 25)))\n"
+      "    ((= mode 2)\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 0) (put! out 25 33) (return 26)))\n"
+      "    ((= mode 3)\n"
+      "     (progn (put-u64! out 0 999999) (return 8)))\n"
+      "    ((= mode 4)\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 255) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 0) (return 25)))\n"
+      "    ((= mode 5)\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 3) (return 25)))\n"
+      "    (t\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 1) (put-u64! out 25 2) (put! out 33 98)\n"
+      "            (put! out 34 99) (return 35)))))\n"
+      "\n"
+      ";; Plain-string first line, for measuring what a range saves.\n"
+      "(def first_line_str ((src (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (and (< i (len src)) (!= (at src i) 10)) (set! i (+ i 1)))\n"
+      "    (if (> i (len out)) (return i))\n"
+      "    (slice-memcpy! out 0 src 0 i)\n"
+      "    (return i)))\n"))
+
+  ;; Shared data test kernels, whole.
+  (def- kernel () -> str
+    (cat (kernel-p1) (kernel-p2) (kernel-p3)))
+
+  ;; Python data checks, part 1.
+  (def- py-checks-p1 () -> str
+    (cat
+      "import math, re, sys\n"
+      "sys.path.insert(0, sys.argv[1])\n"
+      "import data_py as m\n"
+      "\n"
+      "def raises(fn, kinds):\n"
+      "    try:\n"
+      "        fn()\n"
+      "    except kinds:\n"
+      "        return True\n"
+      "    except Exception:\n"
+      "        return False\n"
+      "    return False\n"
+      "\n"
+      "# Ranges: codepoints in Python, empty and whole, combining marks, a large document.\n"
+      "doc = (\"a line of markdown text, long enough to be ordinary cafe\\u00e9\\n\" * 3000)\n"
+      "assert m.first_line(doc, 0, 60) == doc[:60].split(\"\\n\")[0]\n"
+      "at = len(doc) - 60\n"
+      "assert m.first_line(doc, at, len(doc)) == doc[at:].split(\"\\n\")[0]\n"
+      "assert m.first_line(\"\", 0, 0) == \"\" and m.first_line(\"same\", 2, 2) == \"\"\n"
+      "assert m.first_line(\"a\\U0001f680\\u00e9\\nz\", 1, 5) == \"\\U0001f680\\u00e9\"\n"
+      "assert m.range_span(\"a\\U0001f680b\", 1, 3) == (1, 2)\n"
+      "assert m.newline_codepoint(\"x\\U0001f680\\u00e9\\ny\", 1, 5) == 3, m.newline_codepoint(\"x\\U0001f680\\u00e9\\ny\", 1, 5)\n"
+      "assert m.newline_codepoint(\"abc\", 0, 3) == -1\n"
+      "assert m.first_line(\"e\\u0301x\", 0, 2) == \"e\\u0301\"  # codepoints are not graphemes\n"
+      "assert m.first_line(\"\\ufffd\\n\", 0, 2) == \"\\ufffd\"\n"
+      "assert raises(lambda: m.first_line(\"a\\ud800b\", 0, 3), UnicodeEncodeError)\n"
+      "assert m.first_line(\"a\\ud800b\", 2, 3) == \"b\"  # outside the range, never looked at\n"
+      "for lo, hi in [(-1, 2), (2, 1), (0, 4), (4, 4)]:\n"
+      "    assert raises(lambda lo=lo, hi=hi: m.first_line(\"abc\", lo, hi), IndexError), (lo, hi)\n"
+      "assert raises(lambda: m.first_line(\"abc\", 0.0, 2), TypeError)\n"
+      "assert raises(lambda: m.first_line(\"abc\", True, 2), TypeError)\n"
+      "assert raises(lambda: m.first_line(\"abc\", 0), TypeError)\n"
+      "class Sub(str):\n"
+      "    def __getitem__(self, x):\n"
+      "        return \"wrong\"\n"
+      "assert m.first_line(Sub(\"real\\n\"), 0, 5) == \"real\"\n"
+      "\n"
+      "TOK = {\"type\": \"heading\", \"raw\": \"# T\\u00e9\", \"depth\": 2, \"text\": \"T\\u00e9\",\n"
+      "       \"span\": {\"lo\": 0, \"hi\": 4}, \"ordered\": False, \"score\": 1.5}\n"
+      "def bumped(t, by):\n"
+      "    o = {k: t[k] for k in TOK if k in t}\n"
+      "    o.setdefault(\"text\", None); o[\"depth\"] += by; o[\"span\"] = dict(t[\"span\"]); return o\n"
+      "# Extra fields, including a cycle and nested tokens, are not declared and do not cross.\n"
+      "rich = dict(TOK, tokens=[dict(TOK)], renderer=object())\n"
+      "rich[\"self\"] = rich\n"
+      "assert m.token_bump(rich, 1) == bumped(TOK, 1)\n"
+      "assert m.token_bump({k: v for k, v in TOK.items() if k != \"text\"}, 0)[\"text\"] is None\n"
+      "assert m.token_bump(dict(TOK, depth=(1 << 62)), 1)[\"depth\"] == (1 << 62) + 1\n"
+      "assert math.isnan(m.token_bump(dict(TOK, score=float(\"nan\")), 0)[\"score\"])\n"
+      "assert m.options_score({\"breaks\": True, \"gfm\": True, \"base\": \"/x\", \"hooks\": object()}) == 112\n"
+      "assert m.options_score({\"breaks\": False, \"gfm\": False}) == 0\n"
+      "for bad in [dict(TOK, depth=True), dict(TOK, ordered=1), dict(TOK, type=3),\n"
+      "            {k: v for k, v in TOK.items() if k != \"raw\"}, dict(TOK, span={\"lo\": 0}),\n"
+      "            dict(TOK, text=\"\\ud800\"), [\"not\", \"a\", \"dict\"]]:\n"
+      "    assert raises(lambda bad=bad: m.token_bump(bad, 1), (TypeError, UnicodeEncodeError)), bad\n"
+      "assert raises(lambda: m.token_bump(dict(TOK, depth=1 << 63), 0), OverflowError)\n"
+      "# An accessor-backed dict is read once per field, even when it changes its answer.\n"
+      "class Tricky(dict):\n"
+      "    def __init__(self, base):\n"
+      "        super().__init__(base); self.reads = {}\n"
+      "    def __getitem__(self, k):\n"
+      "        self.reads[k] = self.reads.get(k, 0) + 1\n"
+      "        if k == \"type\" and self.reads[k] > 1:\n"
+      "            return \"second\"\n"
+      "        return super().__getitem__(k)\n"
+      "tr = Tricky(TOK)\n"
+      "assert m.token_bump(tr, 0)[\"type\"] == \"heading\" and tr.reads[\"type\"] == 1, tr.reads\n"
+      "class TrickyList(list):\n"
+      "    def __init__(self, xs):\n"
+      "        super().__init__(xs); self.reads = 0\n"
+      "    def __getitem__(self, i):\n"
+      "        self.reads += 1\n"
+      "        return dict(TOK, depth=99) if self.reads > 1 else super().__getitem__(i)\n"
+      "tl = TrickyList([dict(TOK)])\n"
+      "assert m.tokens_bump(tl, 0)[0][\"depth\"] == 2\n"
+      "assert m.tokens_bump([], 1) == []\n"
+      "many = [dict(TOK, raw=\"# \" + \"x\" * 50) for _ in range(2000)]\n"
+      "out = m.tokens_bump(many, 3)\n"
+      "assert len(out) == 2000 and out[0] == bumped(many[0], 3) and out[-1][\"depth\"] == 5\n"
+      "same = m.tokens_bump([TOK, TOK], 0)\n"
+      "assert same[0] == same[1] and same[0] is not same[1]  # identity does not cross\n"
+      "assert m.clean_value(None) is None and m.clean_value(\"a b\") is None and m.clean_value(\"ab\") == \"ab\"\n"
+      "assert m.maybe_count(None) is None and m.maybe_count(-7) == -7\n"
+      "assert m.space_token(\"x  \\n y\", 1, 4)[\"span\"] == {\"lo\": 1, \"hi\": 4}\n"
+      "assert m.space_token(\"xy\", 0, 2) is None and m.space_token(\"\", 0, 0) is None\n"
+      "assert m.frame_score({\"src\": (\"a\\U0001f680b\", 1, 2), \"depth\": 3}) == 1143\n"
+      "assert raises(lambda: m.frame_score({\"src\": [\"ab\", 0, 1], \"depth\": 1}), TypeError)\n"
+      "\n"
+      "# The host runs the regex, including a rule a caller replaced.\n"
+      "default = re.compile(r\"(?P<tag>[a-z]+)(?P<num>[0-9]+)?\")\n"))
+
+  ;; Python data checks, part 2.
+  (def- py-checks-p2 () -> str
+    (cat
+      "replaced = re.compile(r\"(?P<tag>[A-Z]+)-(?P<num>[0-9]+)\")\n"
+      "mm = default.search(\"zzab12\", 2)\n"
+      "assert m.match_info(mm) == {\"present\": True, \"lo\": 2, \"hi\": 6, \"groups\": 3}\n"
+      "assert m.match_group(mm, 0) == \"ab12\" and m.match_group(mm, 1) == \"ab\"\n"
+      "assert m.match_span(mm, 2) == (4, 6) and m.match_name(mm, 1) == \"tag\"\n"
+      "mm2 = default.search(\"zzab\", 2)\n"
+      "assert m.match_group(mm2, 2) is None and m.match_span(mm2, 2) == (-1, -1)\n"
+      "assert m.match_name(mm2, 2) == \"num\"\n"
+      "mm3 = replaced.search(\"zzAB-9\")\n"
+      "assert m.match_group(mm3, 1) == \"AB\" and m.match_span(mm3, 0) == (2, 6)\n"
+      "uni = re.compile(r\"(\\w+)\").search(\"\\U0001f680caf\\u00e9\")\n"
+      "assert m.match_span(uni, 1) == (1, 5)\n"
+      "assert m.match_info(None)[\"present\"] is False and m.match_group(None, 0) is None\n"
+      "assert m.match_group(mm, 99) is None and m.match_span(mm, -1) == (-1, -1)\n"
+      "assert raises(lambda: m.match_info(re.compile(rb\"(a)\").search(b\"a\")), TypeError)\n"
+      "assert raises(lambda: m.match_info(\"ab\"), TypeError)\n"
+      "\n"
+      "# Malformed tapes fail whole, and a spilled signature still grows its buffer.\n"
+      "for mode in range(6):\n"
+      "    assert raises(lambda mode=mode: m.bad_data(mode), (RuntimeError, UnicodeDecodeError)), mode\n"
+      "assert m.bad_data(6) == {\"name\": \"a\", \"ok\": True, \"maybe\": \"bc\"}\n"
+      "big = dict(TOK, raw=\"x\" * 5000)\n"
+      "assert m.spilled(\"abcd\", 0, 2, big, \"--\", 5) == bumped(big, 9)\n"
+      "import os, subprocess\n"
+      "r = subprocess.run([sys.executable, \"-c\",\n"
+      "    \"import sys; sys.path.insert(0, sys.argv[1]); import data_py as m; \"\n"
+      "    \"assert m.BACKEND == 'python-fallback'; \"\n"
+      "    \"assert m.first_line('ab\\\\ncd', 0, 5) == 'fallback:ab'\", sys.argv[1]],\n"
+      "    env={**os.environ, \"DATA_FALLBACK\": \"1\"}, capture_output=True, text=True)\n"
+      "assert r.returncode == 0, r.stderr\n"
+      "print(\"DATA_PY_OK\")\n"))
+
+  ;; Python data checks, whole.
+  (def- py-checks () -> str
+    (cat (py-checks-p1) (py-checks-p2)))
+
+  ;; Node and Wasm data checks, part 1.
+  (def- js-checks-p1 () -> str
+    (cat
+      "const assert = require(\"assert\");\n"
+      "function check(m, label) {\n"
+      "  const doc = \"a line of markdown text, long enough to be ordinary cafe\\u00e9\\n\".repeat(3000);\n"
+      "  assert.strictEqual(m.first_line(doc, 0, 60), doc.slice(0, 60).split(\"\\n\")[0], label);\n"
+      "  assert.strictEqual(m.first_line(\"\", 0, 0), \"\");\n"
+      "  assert.strictEqual(m.first_line(\"same\", 2, 2), \"\");\n"
+      "  assert.strictEqual(m.first_line(\"a\\u{1f680}\\u00e9\\nz\", 1, 6), \"\\u{1f680}\\u00e9\");\n"
+      "  assert.deepStrictEqual(m.range_span(\"a\\u{1f680}b\", 1, 4), [1, 3]);\n"
+      "  assert.strictEqual(m.newline_utf16(\"x\\u{1f680}\\u00e9\\ny\", 1, 6), 4);\n"
+      "  assert.strictEqual(m.newline_utf16(\"abc\", 0, 3), -1);\n"
+      "  assert.strictEqual(m.first_line(\"\\ufffd\\n\", 0, 2), \"\\ufffd\");\n"
+      "  // Split pairs and lone surrogates inside the range refuse; outside never matters.\n"
+      "  assert.throws(() => m.first_line(\"a\\u{1f680}b\", 1, 2), /splits a surrogate pair/);\n"
+      "  assert.throws(() => m.first_line(\"a\\u{1f680}b\", 2, 2), /splits a surrogate pair/);\n"
+      "  assert.throws(() => m.first_line(\"a\\ud800b\", 0, 3), /lone/);\n"
+      "  assert.strictEqual(m.first_line(\"a\\ud800b\", 2, 3), \"b\");\n"
+      "  for (const [lo, hi] of [[-1, 2], [2, 1], [0, 4], [4, 4]])\n"
+      "    assert.throws(() => m.first_line(\"abc\", lo, hi), RangeError);\n"
+      "  assert.throws(() => m.first_line(\"abc\", 0.5, 2), TypeError);\n"
+      "  assert.throws(() => m.first_line(\"abc\", 0), TypeError);\n"
+      "\n"
+      "  const TOK = {type: \"heading\", raw: \"# T\\u00e9\", depth: 2, text: \"T\\u00e9\",\n"
+      "               span: {lo: 0, hi: 4}, ordered: false, score: 1.5};\n"
+      "  const bumped = (t, by) => ({...t, text: t.text ?? null, depth: t.depth + by, span: {...t.span}});\n"
+      "  const rich = {...TOK, tokens: [TOK], renderer: {}};\n"
+      "  rich.self = rich;\n"
+      "  assert.deepStrictEqual(m.token_bump(rich, 1), bumped(TOK, 1));\n"
+      "  const noText = {...TOK}; delete noText.text;\n"
+      "  assert.strictEqual(m.token_bump(noText, 0).text, null);\n"
+      "  assert.strictEqual(m.token_bump({...TOK, text: undefined}, 0).text, null);\n"
+      "  assert.strictEqual(m.token_bump({...TOK, depth: 9007199254740993n}, 1).depth, 9007199254740994n);\n"
+      "  assert.ok(Number.isNaN(m.token_bump({...TOK, score: NaN}, 0).score));\n"
+      "  assert.strictEqual(Object.getPrototypeOf(m.token_bump(TOK, 0)), Object.prototype);\n"
+      "  // A declared field on a prototype is data on the way in; the prototype stays behind.\n"
+      "  const proto = Object.create({ordered: true});\n"
+      "  Object.assign(proto, TOK); delete proto.ordered;\n"
+      "  assert.strictEqual(m.token_bump(proto, 0).ordered, true);\n"
+      "  assert.strictEqual(m.options_score({breaks: true, gfm: true, base: \"/x\", hooks: {}}), 112);\n"
+      "  for (const bad of [{...TOK, depth: true}, {...TOK, ordered: 1}, {...TOK, type: 3},\n"
+      "                     {...TOK, span: {lo: 0}}, {...TOK, text: \"\\ud800\"}, [1], null])\n"
+      "    assert.throws(() => m.token_bump(bad, 1));\n"
+      "  const missing = {...TOK}; delete missing.raw;\n"
+      "  assert.throws(() => m.token_bump(missing, 1), /missing field/);\n"
+      "  // Getters are read once, which is the trick round 2 of v0.7.0 found in lists.\n"
+      "  let reads = 0;\n"
+      "  const tricky = {...TOK};\n"
+      "  Object.defineProperty(tricky, \"type\", {get() { reads++; return reads === 1 ? \"heading\" : \"second\"; }});\n"
+      "  assert.strictEqual(m.token_bump(tricky, 0).type, \"heading\");\n"
+      "  assert.strictEqual(reads, 1);\n"
+      "  const arr = [{...TOK}]; let elReads = 0;\n"
+      "  Object.defineProperty(arr, \"0\", {get() { elReads++; return elReads === 1 ? {...TOK} : {...TOK, depth: 99}; }});\n"
+      "  assert.strictEqual(m.tokens_bump(arr, 0)[0].depth, 2);\n"
+      "  assert.deepStrictEqual(m.tokens_bump([], 1), []);\n"
+      "  const many = Array.from({length: 2000}, () => ({...TOK, raw: \"# \" + \"x\".repeat(50), span: {...TOK.span}}));\n"
+      "  const out = m.tokens_bump(many, 3);\n"
+      "  assert.strictEqual(out.length, 2000); assert.strictEqual(out[1999].depth, 5);\n"
+      "  const same = m.tokens_bump([TOK, TOK], 0);\n"
+      "  assert.deepStrictEqual(same[0], same[1]); assert.notStrictEqual(same[0], same[1]);\n"
+      "  assert.strictEqual(m.clean_value(null), null);\n"
+      "  assert.strictEqual(m.clean_value(\"a b\"), null);\n"
+      "  assert.strictEqual(m.clean_value(\"ab\"), \"ab\");\n"
+      "  assert.strictEqual(m.maybe_count(undefined), null);\n"
+      "  assert.deepStrictEqual(m.space_token(\"x  \\n y\", 1, 4).span, {lo: 1, hi: 4});\n"
+      "  assert.strictEqual(m.space_token(\"xy\", 0, 2), null);\n"
+      "  assert.strictEqual(m.frame_score({src: [\"a\\u{1f680}b\", 1, 3], depth: 3}), 1243);\n"
+      "\n"
+      "  // The host runs its regex with the d flag, replaced rules included.\n"
+      "  const run = (r, s, at) => { r.lastIndex = at; return r.exec(s); };\n"
+      "  const mm = run(/(?<tag>[a-z]+)(?<num>[0-9]+)?/gd, \"zzab12\", 2);\n"
+      "  assert.deepStrictEqual(m.match_info(mm), {present: true, lo: 0, hi: 6, groups: 3});\n"
+      "  assert.strictEqual(m.match_group(mm, 0), \"ab12\");\n"
+      "  assert.deepStrictEqual(m.match_span(mm, 2), [4, 6]);\n"
+      "  assert.strictEqual(m.match_name(mm, 1), \"tag\");\n"
+      "  const mm2 = run(/(?<tag>[a-z]+)(?<num>[0-9]+)?/gd, \"zzab\", 2);\n"
+      "  assert.strictEqual(m.match_group(mm2, 2), null);\n"
+      "  assert.deepStrictEqual(m.match_span(mm2, 2), [-1, -1]);\n"
+      "  assert.strictEqual(m.match_name(mm2, 2), \"\"); // unmatched named groups arrive unnamed\n"
+      "  const mm3 = /(?<tag>[A-Z]+)-(?<num>[0-9]+)/d.exec(\"zzAB-9\");\n"
+      "  assert.strictEqual(m.match_group(mm3, 1), \"AB\");\n"
+      "  assert.strictEqual(m.match_info(null).present, false);\n"
+      "  assert.throws(() => m.match_info(/a/.exec(\"a\")), /d flag/);\n"
+      "  assert.throws(() => m.match_info(\"ab\"), TypeError);\n"
+      "  // A match whose accessors change their answers is snapshotted once.\n"
+      "  const fake = [\"ab\", \"ab\"]; let inReads = 0, ixReads = 0;\n"
+      "  Object.defineProperty(fake, \"input\", {get() { inReads++; return inReads === 1 ? \"zzab\" : \"zzzz\"; }});\n"
+      "  Object.defineProperty(fake, \"index\", {get() { return 2; }});\n"
+      "  Object.defineProperty(fake, \"indices\", {get() { ixReads++; return ixReads === 1 ? [[2, 4], [2, 4]] : [[0, 1], [0, 1]]; }});\n"
+      "  assert.strictEqual(m.match_group(fake, 1), \"ab\");\n"
+      "  assert.strictEqual(inReads, 1); assert.strictEqual(ixReads, 1);\n"
+      "\n"))
+
+  ;; Node and Wasm data checks, part 2.
+  (def- js-checks-p2 () -> str
+    (cat
+      "  for (let mode = 0; mode < 6; mode++) assert.throws(() => m.bad_data(mode), /malformed data tape/);\n"
+      "  assert.deepStrictEqual(m.bad_data(6), {name: \"a\", ok: true, maybe: \"bc\"});\n"
+      "  const big = {...TOK, raw: \"x\".repeat(5000)};\n"
+      "  assert.deepStrictEqual(m.spilled(\"abcd\", 0, 2, big, \"--\", 5), bumped(big, 9));\n"
+      "}\n"
+      "check(require(process.argv[2]), \"node\");\n"
+      "check(require(process.argv[3]), \"wasm\");\n"
+      "const cp = require(\"child_process\");\n"
+      "const r = cp.spawnSync(process.execPath, [\"-e\",\n"
+      "  \"const m = require(process.argv[1]); if (m.BACKEND !== 'js-fallback') process.exit(2); if (m.first_line('ab\\\\ncd', 0, 5) !== 'fallback:ab') process.exit(3);\",\n"
+      "  process.argv[2]], {env: {...process.env, DATA_FALLBACK: \"1\"}, encoding: \"utf8\"});\n"
+      "assert.strictEqual(r.status, 0, r.stderr);\n"
+      "import(process.argv[4]).then(async (esm) => {\n"
+      "  const tok = {type: \"x\", raw: \"y\", depth: 1, span: {lo: 0, hi: 1}, ordered: false, score: 0};\n"
+      "  assert.strictEqual(esm.token_bump(tok, 2).depth, 3);\n"
+      "  assert.strictEqual(esm.first_line(\"ab\\ncd\", 0, 5), \"ab\");\n"
+      "  const wm = await import(process.argv[5]);\n"
+      "  assert.strictEqual(wm.token_bump(tok, 2).depth, 3);\n"
+      "  console.log(\"DATA_JS_OK\");\n"
+      "});\n"))
+
+  ;; Node and Wasm data checks, whole.
+  (def- js-checks () -> str
+    (cat (js-checks-p1) (js-checks-p2)))
+
+  ;; Python verify reference, part 1.
+  (def- py-ref-p1 () -> str
+    (cat
+      "def first_line(s, lo, hi):\n"
+      "    return s[lo:hi].split(\"\\n\", 1)[0]\n"
+      "def token_bump(t, by):\n"
+      "    o = dict(t); o[\"depth\"] = ((o[\"depth\"] + by + (1 << 63)) % (1 << 64)) - (1 << 63); o[\"span\"] = dict(t[\"span\"]); return o\n"
+      "def tokens_bump(ts, by):\n"
+      "    return [token_bump(t, by) for t in ts]\n"
+      "def clean_value(v):\n"
+      "    return None if v is None or \" \" in v else v\n"
+      "def maybe_count(v):\n"
+      "    return v\n"
+      "def options_score(o):\n"
+      "    return (100 if o[\"breaks\"] else 0) + (10 if o[\"gfm\"] else 0) + len((o.get(\"base\") or \"\").encode())\n"
+      "def space_token(s, lo, hi):\n"
+      "    r = s[lo:hi]\n"
+      "    if not r or r.strip(\" \\n\\t\"):\n"
+      "        return None\n"
+      "    return {\"type\": \"space\", \"raw\": r, \"depth\": 0, \"text\": None,\n"
+      "            \"span\": {\"lo\": lo, \"hi\": hi}, \"ordered\": False, \"score\": 0.0}\n"))
+
+  ;; Python verify reference, whole.
+  (def- py-ref () -> str
+    (cat (py-ref-p1)))
+
+  ;; JavaScript verify reference, part 1.
+  (def- js-ref-p1 () -> str
+    (cat
+      "function first_line(s, lo, hi) { return s.slice(lo, hi).split(\"\\n\")[0]; }\n"
+      "function token_bump(t, by) {\n"
+      "  const d = BigInt.asIntN(64, BigInt(t.depth) + BigInt(by));\n"
+      "  return {...t, depth: d >= -9007199254740991n && d <= 9007199254740991n ? Number(d) : d, span: {...t.span}};\n"
+      "}\n"
+      "function tokens_bump(ts, by) { return ts.map((t) => token_bump(t, by)); }\n"
+      "function clean_value(v) { return v === null || v.includes(\" \") ? null : v; }\n"
+      "function maybe_count(v) { return v; }\n"
+      "function options_score(o) { return (o.breaks ? 100 : 0) + (o.gfm ? 10 : 0) + Buffer.from(o.base || \"\", \"utf8\").length; }\n"
+      "function space_token(s, lo, hi) {\n"
+      "  const r = s.slice(lo, hi);\n"
+      "  if (!r || r.replace(/[ \\n\\t]/g, \"\")) return null;\n"
+      "  return {type: \"space\", raw: r, depth: 0, text: null, span: {lo, hi}, ordered: false, score: 0};\n"
+      "}\n"
+      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token};\n"))
+
+  ;; JavaScript verify reference, whole.
+  (def- js-ref () -> str
+    (cat (js-ref-p1)))
+
+  ;; The marked Token schema, flat on purpose: nested tokens are not declared.
+  (def- token-schema () -> str
+    "(record Token (type str) (raw str) (depth i64) (text (optional str)) (span (record Span (lo i64) (hi i64))) (ordered bool) (score f64))")
+
+  ;; The same schema as a list, for token arrays a kernel only reads.
+  (def- tokens-schema () -> str
+    "(record-list Token (type str) (raw str) (depth i64) (text (optional str)) (span (record Span (lo i64) (hi i64))) (ordered bool) (score f64))")
+
+  ;; Manifest for the shared data kernels, with a fallback on the native targets.
+  (def- spec-text ((name str) (tgt str)) -> str
+    (let ((tok (token-schema)) (toks (tokens-schema)))
+      (cat "(migrate-slice\n"
+           "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
+           "  (host-module \"" name "\")\n"
+           (cond
+             ((equal tgt "wasm") "")
+             ((equal tgt "node") "  (fallback-module \"./data_ref.js\") (fallback-env \"DATA_FALLBACK\")\n")
+             (t "  (fallback-module \"data_ref\") (fallback-env \"DATA_FALLBACK\")\n"))
+           "  (opt \"-O2\") (verify-ir t) (exports\n"
+           "    (fn \"first_line\" (params (src substr)) (return str-out))\n"
+           "    (fn \"first_line_str\" (params (src str)) (return str-out))\n"
+           "    (fn \"newline_codepoint\" (params (src substr)) (return i64))\n"
+           "    (fn \"newline_utf16\" (params (src substr)) (return i64))\n"
+           "    (fn \"range_span\" (params (src substr)) (return (pair i64 i64)))\n"
+           "    (fn \"token_bump\" (params (tok " tok ") (by i64)) (return " tok "))\n"
+           "    (fn \"options_score\" (params (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return i64))\n"
+           "    (fn \"tokens_bump\" (params (toks " toks ") (by i64)) (return " toks "))\n"
+           "    (fn \"clean_value\" (params (v (optional str))) (return (optional str)))\n"
+           "    (fn \"maybe_count\" (params (v (optional i64))) (return (optional i64)))\n"
+           "    (fn \"frame_score\" (params (fr (record Frame (src substr) (depth i64)))) (return i64))\n"
+           "    (fn \"match_info\" (params (m match)) (return (record Info (present bool) (lo i64) (hi i64) (groups i64))))\n"
+           "    (fn \"match_group\" (params (m match) (idx i64)) (return (optional str)))\n"
+           "    (fn \"match_span\" (params (m match) (idx i64)) (return (pair i64 i64)))\n"
+           "    (fn \"match_name\" (params (m match) (idx i64)) (return str-out))\n"
+           "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))\n"
+           "    (fn \"spilled\" (params (src substr) (tok " tok ") (sep str) (n i64)) (return " tok "))\n"
+           "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))))\n")))
+
+  ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
+  (def- verify-spec-text ((name str) (tgt str)) -> str
+    (let ((tok (token-schema)) (toks (tokens-schema)))
+      (cat "(migrate-slice\n"
+           "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
+           "  (host-module \"" name "\")\n"
+           (if (equal tgt "wasm") "" "  (fallback-env \"DATA_FALLBACK\")\n")
+           "  (opt \"-O2\") (verify-ir t) (exports\n"
+           "    (fn \"first_line\" (params (src substr)) (return str-out))\n"
+           "    (fn \"token_bump\" (params (tok " tok ") (by i64)) (return " tok "))\n"
+           "    (fn \"tokens_bump\" (params (toks " toks ") (by i64)) (return " toks "))\n"
+           "    (fn \"clean_value\" (params (v (optional str))) (return (optional str)))\n"
+           "    (fn \"maybe_count\" (params (v (optional i64))) (return (optional i64)))\n"
+           "    (fn \"options_score\" (params (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return i64))\n"
+           "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))))\n")))
+
+  ;; A fallback that answers in the public signature, so the wrapper must not touch it.
+  (def- fallback-py () -> str
+    (cat "def first_line(s, lo, hi):\n    return 'fallback:' + s[lo:hi].split(chr(10), 1)[0]\n"
+         "def _none(*a):\n    return None\n"
+         "first_line_str = newline_codepoint = newline_utf16 = range_span = token_bump = _none\n"
+         "options_score = tokens_bump = clean_value = maybe_count = frame_score = _none\n"
+         "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"))
+
+  ;; The Node fallback, in the same public signature.
+  (def- fallback-js () -> str
+    (cat "const none = () => null;\n"
+         "module.exports = {first_line: (s, lo, hi) => 'fallback:' + s.slice(lo, hi).split('\\n')[0],\n"
+         "  first_line_str: none, newline_codepoint: none, newline_utf16: none, range_span: none,\n"
+         "  token_bump: none, options_score: none, tokens_bump: none, clean_value: none,\n"
+         "  maybe_count: none, frame_score: none, match_info: none, match_group: none,\n"
+         "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none};\n"))
+
+  ;; Parser checks: the data forms parse, and everything past the scope fails by name.
+  (def- spec-checks () -> bool (!io !try)
+    (let* ((head "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") (exports ")
+           (good (sp/parse-slice-spec (spec-text "data_py" "python")))
+           (dict (sp/parse-slice-spec (cat head "(fn \"f\" (params (c dict)) (return i64))))")))
+           (nested-list (sp/parse-slice-spec
+                          (cat head "(fn \"f\" (params (t (record T (kids (record-list T (x i64)))))) (return i64))))")))
+           (opt-opt (sp/parse-slice-spec (cat head "(fn \"f\" (params (v (optional (optional str)))) (return i64))))")))
+           (sub-ret (sp/parse-slice-spec (cat head "(fn \"f\" (params) (return substr))))")))
+           (sub-field-ret (sp/parse-slice-spec
+                            (cat head "(fn \"f\" (params) (return (record T (src substr))))))")))
+           (match-ret (sp/parse-slice-spec (cat head "(fn \"f\" (params) (return match))))")))
+           (proto (sp/parse-slice-spec
+                    (cat head "(fn \"f\" (params (t (record T (\"__proto__\" str)))) (return i64))))")))
+           (dup (sp/parse-slice-spec (cat head "(fn \"f\" (params (t (record T (x i64) (x str)))) (return i64))))")))
+           (deep (sp/parse-slice-spec
+                   (cat head "(fn \"f\" (params (t (record A (b (record B (c (record C (d (record D (e (record E (x i64)))))))))))) (return i64))))")))
+           (collide (sp/parse-slice-spec (cat head "(fn \"f\" (params (src_start i64) (src substr)) (return i64))))")))
+           (bare (sp/parse-slice-spec (cat head "(fn \"f\" (params (t record)) (return i64))))")))
+           (mut (sp/parse-slice-spec
+                  (cat head "(fn \"f\" (params (b mut-bytes)) (return (record T (x i64))))))")))
+           (lib (sp/parse-slice-spec
+                  "(migrate-slice (name \"d\") (target python) (mode alien-lib) (source \"x.aln\") (exports (fn \"f\" (params (s substr)) (return i64))))"))
+           (cust (sp/parse-slice-spec
+                   (cat "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") "
+                        "(als-extra \"y.als\") (exports (fn \"f\" (params (s substr)) (return i64) (custom-als \"g\"))))")))
+           (mixed (sp/parse-slice-spec
+                    (cat head "(fn \"f\" (params (o (record O (\"baseUrl\" (optional str)) (class str)))) (return i64))))"))))
+      (and (chk (at good 0) "data spec: substr, records, optionals, lists, and match parse")
+           (chk (and (not (at dict 0)) (s/contains (at dict 2) "stay in the host")
+                     (not (at nested-list 0)) (s/contains (at nested-list 2) "records are flat")
+                     (not (at deep 0)) (s/contains (at deep 2) "four levels"))
+                "data spec: dicts, nested lists, and deep trees fail by name")
+           (chk (and (not (at opt-opt 0)) (not (at sub-ret 0)) (not (at sub-field-ret 0))
+                     (not (at match-ret 0)) (s/contains (at sub-ret 2) "input-only"))
+                "data spec: optional of optional and returned ranges or matches fail")
+           (chk (and (not (at proto 0)) (not (at dup 0)) (not (at collide 0))
+                     (not (at bare 0)) (not (at mut 0)) (not (at lib 0)) (not (at cust 0)))
+                "data spec: unsafe fields, collisions, mutable buffers, alien-lib, and custom-als fail")
+           (chk (at mixed 0) "data spec: quoted mixed-case and keyword field names parse"))))
+
+  ;; Builds the shared kernels everywhere, then runs host checks, verify, stubs, and cross-compiles.
+  (def test-v080-data ((adir str) (py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((d (sh/path-join tmp "v080_data"))
+           (_mk (sh/mkdir-p d))
+           (_wk (sh/write-atomic (sh/path-join d "kernels.als") (kernel) nil))
+           (_w1 (sh/write-atomic (sh/path-join d "data_py.sexp") (spec-text "data_py" "python") nil))
+           (_w2 (sh/write-atomic (sh/path-join d "data_nd.sexp") (spec-text "data_nd" "node") nil))
+           (_w3 (sh/write-atomic (sh/path-join d "data_wm.sexp") (spec-text "data_wm" "wasm") nil))
+           (_w4 (sh/write-atomic (sh/path-join d "vfy_py.sexp") (verify-spec-text "vfy_py" "python") nil))
+           (_w5 (sh/write-atomic (sh/path-join d "vfy_nd.sexp") (verify-spec-text "vfy_nd" "node") nil))
+           (_w6 (sh/write-atomic (sh/path-join d "vfy_wm.sexp") (verify-spec-text "vfy_wm" "wasm") nil))
+           (_wr1 (sh/write-atomic (sh/path-join d "data_ref.py") (py-ref) nil))
+           (_wr2 (sh/write-atomic (sh/path-join d "data_ref.js") (js-ref) nil))
+           (_wc1 (sh/write-atomic (sh/path-join d "check.py") (py-checks) nil))
+           (_wc2 (sh/write-atomic (sh/path-join d "check.js") (js-checks) nil))
+           (py-out (sh/path-join d "out_py")) (nd-out (sh/path-join d "out_nd"))
+           (wm-out (sh/path-join d "out_wm")) (vp-out (sh/path-join d "out_vp"))
+           (vn-out (sh/path-join d "out_vn")) (vw-out (sh/path-join d "out_vw"))
+           (b-py (bld/build-slice-target (sh/path-join d "data_py.sexp") py-out adir py nd))
+           (b-nd (bld/build-slice-target (sh/path-join d "data_nd.sexp") nd-out adir py nd))
+           (b-wm (bld/build-slice-target (sh/path-join d "data_wm.sexp") wm-out adir py nd))
+           (b-vp (bld/build-slice-target (sh/path-join d "vfy_py.sexp") vp-out adir py nd))
+           (b-vn (bld/build-slice-target (sh/path-join d "vfy_nd.sexp") vn-out adir py nd))
+           (b-vw (bld/build-slice-target (sh/path-join d "vfy_wm.sexp") vw-out adir py nd))
+           (built (and (at b-py 0) (at b-nd 0) (at b-wm 0) (at b-vp 0) (at b-vn 0) (at b-vw 0))))
+      (if (not (chk built "data: one kernel source builds for python, node, and wasm"))
+        (progn (print-err (cat "data build: " (at b-py 1) " / " (at b-nd 1) " / " (at b-wm 1)
+                               " / " (at b-vp 1) " / " (at b-vn 1) " / " (at b-vw 1))) nil)
+        (let* ((_fb1 (sh/write-atomic (sh/path-join py-out "data_ref.py") (fallback-py) nil))
+               (_fb2 (sh/write-atomic (sh/path-join nd-out "data_ref.js") (fallback-js) nil))
+               (r-py (sh/exec-cmd (list py (sh/path-join d "check.py") py-out) ""))
+               (r-js (sh/exec-cmd (list nd (sh/path-join d "check.js")
+                                        (sh/path-join nd-out "data_nd.js")
+                                        (sh/path-join wm-out "data_wm.cjs")
+                                        (sh/path-join nd-out "data_nd.mjs")
+                                        (sh/path-join wm-out "data_wm.mjs")) ""))
+               (sp-vp (at (sp/parse-slice-spec (verify-spec-text "vfy_py" "python")) 1))
+               (sp-vn (at (sp/parse-slice-spec (verify-spec-text "vfy_nd" "node")) 1))
+               (sp-vw (at (sp/parse-slice-spec (verify-spec-text "vfy_wm" "wasm")) 1))
+               (v-py (vrf/run-diff-fuzz py sp-vp vp-out d "data_ref" 40))
+               (v-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "data_ref" 40))
+               (v-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "data_ref" 40))
+               (sp-full (at (sp/parse-slice-spec (spec-text "data_py" "python")) 1))
+               (v-match (vrf/run-diff-fuzz py sp-full py-out d "data_ref" 5))
+               (pyi (sh/read-file-or (sh/path-join py-out "data_py.pyi") ""))
+               (dts (sh/read-file-or (sh/path-join nd-out "data_nd.d.ts") ""))
+               (wdts (sh/read-file-or (sh/path-join wm-out "data_wm.d.ts") ""))
+               (abin (at (bld/resolve-alien-tools adir) 1))
+               (xa (sh/exec-cmd
+                     (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
+                           "--allow-extern-c" "--allow-static-mut"
+                           "--file" (sh/path-join py-out "data_py_pybridge.als")
+                           "--out-obj" (sh/path-join d "py_a64.o")) ""))
+               (xb (sh/exec-cmd
+                     (list abin "--alien-s" "--target" "aarch64-apple-darwin" "-O2"
+                           "--allow-extern-c" "--allow-static-mut"
+                           "--file" (sh/path-join nd-out "data_nd_nodebridge.als")
+                           "--out-obj" (sh/path-join d "nd_mac.o")) "")))
+          (and (spec-checks)
+               (chk (and (fx= (at r-py 0) 0) (s/contains (at r-py 1) "DATA_PY_OK"))
+                    (cat "data python: codepoint ranges, tokens, options, handleMatch, accessor tricks, "
+                         "malformed tapes, spilled buffers, fallback " (at r-py 2)))
+               (chk (and (fx= (at r-js 0) 0) (s/contains (at r-js 1) "DATA_JS_OK"))
+                    (cat "data node+wasm+esm: UTF-16 ranges, split pairs, getters read once, "
+                         "matches with indices, malformed tapes, fallback " (at r-js 2)))
+               (chk (and (at v-py 0) (at v-nd 0) (at v-wm 0))
+                    (cat "data verify: fuzzers draw ranges, records, and optionals from their schemas "
+                         (at v-py 1) " / " (at v-nd 1) " / " (at v-wm 1)))
+               (chk (and (not (at v-match 0)) (s/contains (at v-match 1) "does not know the caller's regex"))
+                    "data verify: a match export is refused by name, since its regex is the caller's")
+               (chk (and (s/contains pyi "src_start: int") (s/contains pyi "re.Match[str] | None")
+                         (s/contains pyi "dict[str, object] | None")
+                         (s/contains dts "text?: string | null | undefined")
+                         (s/contains dts "text: string | null")
+                         (s/contains dts "RegExpExecArray | null")
+                         (s/contains wdts "Array<{ type: string"))
+                    "data stubs: ranges, matches, and record fields are spelled out")
+               (chk (and (fx= (at xa 0) 0) (fx= (at xb 0) 0))
+                    "data bridges: python and node bridges cross-compile to AArch64 Linux and Darwin"))))))
+)

@@ -86,7 +86,9 @@
         ((equal ty "bool") (if (equal mode "alien-lib") (cat "(p" si " u8)") (cat "(p" si " i64)")))
         ((equal ty "str-list")
          (cat "(p" si " i64) (l" si " i64) (o" si " i64) (q" si " i64)"))
-        ((or (equal ty "str") (buf-param-p ty))
+        ((equal ty "substr")
+         (cat "(p" si " i64) (l" si " i64) (b" si " i64) (h" si " i64)"))
+        ((or (equal ty "str") (buf-param-p ty) (sp/data-param-p ty))
          (cat "(p" si " i64) (l" si " i64)"))
         (t (cat "(p" si " i64)")))))
 
@@ -128,8 +130,8 @@
         (int-words (cdr ps)
           (fx+ acc (cond
                      ((or (equal ty "f32") (equal ty "f64")) 0)
-                     ((equal ty "str-list") 4)
-                     ((or (equal ty "str") (buf-param-p ty)) 2)
+                     ((or (equal ty "str-list") (equal ty "substr")) 4)
+                     ((or (equal ty "str") (buf-param-p ty) (sp/data-param-p ty)) 2)
                      (t 1)))))))
 
   ;; Index of parameter nm in ps, counting from idx, or -1 when ps has no such parameter.
@@ -233,6 +235,9 @@
                  ((equal ty "str")
                   (cons (cat "(const-cstr am_es_" si "_" sj
                              " \"expected str for parameter '" pnm "'\")\n") acc))
+                 ((sp/data-param-p ty)
+                  (cons (cat "(const-cstr am_eb_" si "_" sj
+                             " \"expected generated data tape for '" pnm "'\")\n") acc))
                  ((equal ty "str-list")
                   (cons (cat "(const-cstr am_el_" si "_" sj
                              " \"expected list[str] for parameter '" pnm "'\")\n") acc))
@@ -440,6 +445,16 @@
       "      (set! i (+ i 1)))\n"
       "    (return v)))\n"
       "\n"
+      "(const-cstr am_e_data_tape \"generated data tape is malformed\")\n"
+      "\n"
+      "(def- am-word-at ((addr i64) (off i64)) -> i64\n"
+      "  (let ((s (slice u8) (slice-from-addr addr (+ off 8))))\n"
+      "    (let ((v i64 0) (i i64 0))\n"
+      "      (while (< i 8)\n"
+      "        (set! v (bit-or v (shl (at s (+ off i)) (* i 8))))\n"
+      "        (set! i (+ i 1)))\n"
+      "      (return v))))\n"
+      "\n"
       "(def- am-get-str-list ((obj i64) (out4 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
       "  (if (= (call-leaf am-is-list obj) 0)\n"
       "    (return (call-leaf am-set-exc (extern-addr am_exc_type) msg)))\n"
@@ -553,7 +568,7 @@
         (t (cat "(and " (s/join-nonempty (reverse acc) " ") ")")))
       (let ((ty (sp/paramspec-ty (car ps))))
         (cond
-          ((equal ty "bytes")
+          ((or (equal ty "bytes") (sp/data-param-p ty))
            (gil-imm-cond (cdr ps) (fx+ idx 1)
              (cons (cat "(!= (call-leaf am-is-bytes-exact a_" (str idx) ") 0)") acc)))
           ((buf-param-p ty) "nil")
@@ -568,7 +583,9 @@
              (frag (cond
                      ((equal ty "str-list")
                       (cat "p_" si " l_" si " o_" si " q_" si))
-                     ((or (equal ty "str") (buf-param-p ty))
+                     ((equal ty "substr")
+                      (cat "p_" si " l_" si " b_" si " h_" si))
+                     ((or (equal ty "str") (buf-param-p ty) (sp/data-param-p ty))
                       (cat "p_" si " l_" si))
                      (t (cat "v_" si)))))
         (fmt-kcall-args (cdr ps) (fx+ idx 1) (cons frag acc)))))
@@ -774,6 +791,28 @@
                 "        " rest ")\n"
                 "      (py_mem_free (ptr-load-i64 lh_" si " 0))\n"
                 "      (py_mem_free (ptr-load-i64 lh_" si " 2)))))"))
+          ((sp/data-param-p ty)
+           ;; The generated wrapper made this tape; substr unpacks its 16-byte
+           ;; range header here so the kernel gets text, base, and host length.
+           (cat "(alloca-fixed vb_" si " PyBuffer :align 8\n"
+                "  (if (= (py_get_buf a_" si " vb_" si " 28) 0)\n"
+                "    (progn\n"
+                "      (if (!= (call-leaf am-chk-bytes vb_" si " am_eb_" fn-si "_" si ") 0)\n"
+                (if (equal ty "substr")
+                  (cat "        (let* ((tl_" si " i64 (field-get PyBuffer len vb_" si "))\n"
+                       "               (rp_" si " i64 (field-get PyBuffer buf vb_" si ")))\n"
+                       "          (if (< tl_" si " 16)\n"
+                       "            (call-leaf am-set-exc (extern-addr am_exc_runtime) am_e_data_tape)\n"
+                       "            (let* ((l_" si " i64 (- tl_" si " 16))\n"
+                       "                   (p_" si " i64 (if (> l_" si " 0) (+ rp_" si " 16) (load-u64 am_g_ptrs 24)))\n"
+                       "                   (b_" si " i64 (call-leaf am-word-at rp_" si " 0))\n"
+                       "                   (h_" si " i64 (call-leaf am-word-at rp_" si " 8)))\n"
+                       "              " rest "))))\n")
+                  (cat "        (let* ((l_" si " i64 (field-get PyBuffer len vb_" si "))\n"
+                       "               (rp_" si " i64 (field-get PyBuffer buf vb_" si "))\n"
+                       "               (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_ptrs 24))))\n"
+                       "          " rest "))\n"))
+                "      (py_rel_buf vb_" si "))))"))
           ((buf-param-p ty)
            (let* ((mut-p (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
                              (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))

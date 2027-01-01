@@ -49,9 +49,11 @@ Core design goals:
     Alien source path, optional `(als-extra "<file>.als")` (`python`/`node`),
     optional `(esm t)` (`node`), optimization level, `--verify-ir` setting,
     rollback env var, and typed `exports` (including optional `(custom-als "<sym>")`
-    and `(py-sig ...)` / `(ts-sig ...)`). Generated exports can carry `str-list`
-    and return `str-list-out`, `(pair A B)`, or an unchanged string, and
-    `docs/abi.md` starts with what stays unsupported.
+    and `(py-sig ...)` / `(ts-sig ...)`). Generated exports can carry string
+    lists, substring ranges, flat records, optionals, lists of records, and
+    host regex matches, and they can return those data shapes, a pair, or an
+    unchanged string. `docs/abi.md` starts with the supported scope, because
+    data boundaries aren't host objects.
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /
     `(custom-c ...)` under the Zero-C Rule.
 - **Stage 3: Zero-C Native Bridge Generation and Build (`src/am_py_als_bridge.aln`, `src/am_node_als_bridge.aln`, `src/am_abi_check.aln`, `src/am_build.aln`):**

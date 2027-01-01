@@ -4,6 +4,7 @@
   (export emit-node-wrapper emit-node-esm-wrapper emit-node-dts)
   (import str :as s)
   (import am_spec :as sp)
+  (import am_data_bridge :as db)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -64,6 +65,7 @@
       ((equal ty "str-list-out") "string[]")
       ((equal ty "pair")
        (cat "[" (ts-pair-type (sp/fnspec-ret-a f)) ", " (ts-pair-type (sp/fnspec-ret-b f)) "]"))
+      ((sp/data-ret-p ty) (db/ts-schema-type (sp/fnspec-ret-detail f) t))
       ((equal ty "void") "void")
       (t "unknown"))))
 
@@ -71,16 +73,33 @@
   (def- fmt-ts-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
     (if (null ps)
       (s/join-nonempty (reverse acc) ", ")
-      (let ((p (car ps)))
-        (fmt-ts-params (cdr ps)
-          (cons (cat (sp/paramspec-name p) ": " (ts-param-type (sp/paramspec-ty p))) acc)))))
+      (let* ((p (car ps))
+             (nm (sp/paramspec-name p))
+             (ty (sp/paramspec-ty p))
+             (decl (cond
+                     ((equal ty "substr")
+                      (cat nm ": string, " nm "_start: number, " nm "_end: number"))
+                     ((equal ty "match") (cat nm ": RegExpExecArray | null"))
+                     ((fx> (len (sp/paramspec-detail p)) 0)
+                      (cat nm ": " (db/ts-schema-type (sp/paramspec-detail p) nil)))
+                     (t (cat nm ": " (ts-param-type ty))))))
+        (fmt-ts-params (cdr ps) (cons decl acc)))))
+
+  ;; Public function for f: the data wrapper around the native function, or the fallback as written.
+  (def- js-fn-expr ((f sp/FnSpec)) -> str
+    (let ((nm (sp/fnspec-host-name f)))
+      (if (sp/fn-has-data-p f)
+        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\", "
+             (db/fn-params-literal f) ", " (db/fn-ret-literal f) ") : _impl[\"" nm "\"])")
+        (cat "_impl[\"" nm "\"]"))))
 
   ;; Emits CommonJS export assignments for each function in fs into reversed acc.
   (def- emit-js-bindings ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
     (if (null fs)
       acc
-      (let ((nm (sp/fnspec-host-name (car fs))))
-        (emit-js-bindings (cdr fs) (cons (cat "  " nm ": _impl." nm ",\n") acc)))))
+      (let* ((f (car fs)) (nm (sp/fnspec-host-name f)))
+        (emit-js-bindings (cdr fs)
+          (cons (cat "  " nm ": " (js-fn-expr f) ",\n") acc)))))
 
   ;; Emits a drop-in Node.js CommonJS wrapper module that loads its co-located .node addon and supports rollback.
   (def emit-node-wrapper ((spec sp/SliceSpec)) -> str
@@ -117,7 +136,7 @@
                           "_impl = require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
            (a1 (cons "module.exports = {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n"
-                     (list (cat hdr loader))))
+                     (list (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader))))
            (a2 (emit-js-bindings fs a1)))
       (concat-rev (cons "};\n" a2))))
 
@@ -125,9 +144,9 @@
   (def- emit-esm-exports ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
     (if (null fs)
       acc
-      (let ((nm (sp/fnspec-host-name (car fs))))
+      (let* ((f (car fs)) (nm (sp/fnspec-host-name f)))
         (emit-esm-exports (cdr fs)
-          (cons (cat "const __am_ex_" nm " = _impl[\"" nm "\"];\nexport { __am_ex_" nm " as " nm " };\n") acc)))))
+          (cons (cat "const __am_ex_" nm " = " (js-fn-expr f) ";\nexport { __am_ex_" nm " as " nm " };\n") acc)))))
 
   ;; Emits default-export property bindings referencing __am_ex_<name> into reversed acc.
   (def- emit-esm-default-names ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
@@ -173,7 +192,7 @@
                           "}\n"
                           "_impl = _require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
-           (a1 (emit-esm-exports fs (cons (cat hdr loader) nil)))
+           (a1 (emit-esm-exports fs (cons (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader) nil)))
            (a2 (cons "\nexport default {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n" a1))
            (a3 (cons "};\n" (emit-esm-default-names fs a2))))
       (concat-rev a3)))

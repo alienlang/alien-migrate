@@ -118,17 +118,18 @@
       "p = write(sl, 'verify-no-ref-hash.json', json.dumps(doc, indent=2))\n"
       "err = accept(v=p, expect=1).stderr\n"
       "assert 'stale verify receipt' in err and 'no hash of the reference source' in err, err\n"
-      "# A v3 receipt from before the list and pair ABI is stale by name, whichever half carries it.\n"
-      "for tag, doc0, kw in [('verify', vr, 'v'), ('bench', br, 'b')]:\n"
-      "    doc = dict(doc0); doc['abi_fingerprint'] = 'v3|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
-      "    p = write(sl, 'stale-' + tag + '.json', json.dumps(doc, indent=2))\n"
-      "    err = accept(**{kw: p}, expect=1).stderr\n"
-      "    assert f'stale {tag} receipt' in err and 'ABI fingerprint v3' in err and 'Rebuild the slice' in err, err\n"
+      "# A v3 or v4 receipt from before the data-boundary ABI is stale by name, whichever half carries it.\n"
+      "for ver in ('v3', 'v4'):\n"
+      "    for tag, doc0, kw in [('verify', vr, 'v'), ('bench', br, 'b')]:\n"
+      "        doc = dict(doc0); doc['abi_fingerprint'] = ver + '|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
+      "        p = write(sl, 'stale-' + tag + '.json', json.dumps(doc, indent=2))\n"
+      "        err = accept(**{kw: p}, expect=1).stderr\n"
+      "        assert f'stale {tag} receipt' in err and f'ABI fingerprint {ver}' in err and 'this build writes v5' in err and 'Rebuild the slice' in err, err\n"
       "bp = os.path.join(bout, 'build_receipt.json'); saved = open(bp).read()\n"
-      "doc = json.loads(saved); doc['abi_fingerprint'] = 'v3|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
+      "doc = json.loads(saved); doc['abi_fingerprint'] = 'v4|' + doc['abi_fingerprint'].split('|', 1)[1]\n"
       "open(bp, 'w').write(json.dumps(doc, indent=2))\n"
       "err = accept(expect=1).stderr; open(bp, 'w').write(saved)\n"
-      "assert 'stale build receipt' in err and 'this build writes v4' in err and 'rerun verify and bench' in err, err\n"
+      "assert 'stale build receipt' in err and 'ABI fingerprint v4' in err and 'this build writes v5' in err and 'rerun verify and bench' in err, err\n"
       "assert '(state migrated)' not in open(os.path.join(r, 'migration.sexp')).read()\n"
       "q = accept()\n"
       "assert '1/3 code node(s)' in q.stdout, q.stdout\n"
@@ -302,6 +303,51 @@
       "dr = draft(ts, 'src/util.ts:split2', 'node')['draft']\n"
       "assert dr['complete'] and '(return (pair str-out i64))' in dr['contract'], dr\n"
       "run('status', '--repo', ts, '--node', ndb)\n"
+      ""))
+
+  ;; Returns the data-boundary contract drafting fixture.
+  (def- ledger-script-p3a () -> str
+    (cat
+      "# Data-boundary drafting: stated optionals, matches, and inline records draft;\n"
+      "# named tokens, dicts, elements, regexes, and undefined returns stay TODOs.\n"
+      "dp = os.path.join(d, 'datapy')\n"
+      "write(dp, 'm.py',\n"
+      "      'import re\\nfrom typing import Optional\\n\\n'\n"
+      "      'def clean(v: str | None) -> str | None:\\n    return v\\n\\n'\n"
+      "      'def handle(m: re.Match[str], data: str) -> str:\\n    return data\\n\\n'\n"
+      "      'def cfg(c: dict[str, str]) -> str:\\n    return \"\"\\n\\n'\n"
+      "      'def elem(e: Element) -> str:\\n    return \"\"\\n\\n'\n"
+      "      'def rule(r: re.Pattern[str]) -> str:\\n    return \"\"\\n')\n"
+      "run('plan', '--repo', dp, '--python', pyb)\n"
+      "dr = draft(dp, 'm.py:clean')['draft']\n"
+      "assert dr['complete'] and '(v (optional str))' in dr['contract'] and '(return (optional str))' in dr['contract'], dr\n"
+      "dr = draft(dp, 'm.py:handle')['draft']\n"
+      "assert dr['complete'] and '(m match)' in dr['contract'] and any('domain harness' in n for n in dr['notes']), dr\n"
+      "for nid, needle in [('m.py:cfg', 'name its fields'), ('m.py:elem', 'element tree'), ('m.py:rule', 'caller replaced')]:\n"
+      "    dr = draft(dp, nid)['draft']\n"
+      "    assert not dr['complete'] and 'TODO-type' in dr['contract'] and any(needle in n for n in dr['notes']), (nid, dr)\n"
+      "dt = os.path.join(d, 'datats')\n"
+      "write(dt, 'x.ts',\n"
+      "      'export function bump(tok: { type: string; depth: bigint; text?: string; span: { lo: bigint; hi: bigint } }): { type: string; depth: bigint; text: string | null; span: { lo: bigint; hi: bigint } } {\\n  return tok as any;\\n}\\n'\n"
+      "      'export function many(xs: Array<{ type: string; depth: bigint }>): string { return \"\"; }\\n'\n"
+      "      'export function maybe(v: string | null): string | null { return v; }\\n'\n"
+      "      'export function undef(v: string): string | undefined { return v; }\\n'\n"
+      "      'export function num(tok: { depth: number }): string { return \"\"; }\\n'\n"
+      "      'export function exec(m: RegExpExecArray): string { return \"\"; }\\n'\n"
+      "      'export function named(t: Token): string { return \"\"; }\\n'\n"
+      "      'export function omittable(v?: string): string { return v || \"\"; }\\n')\n"
+      "run('plan', '--repo', dt, '--target', 'node', '--node', ndb)\n"
+      "dr = draft(dt, 'x.ts:bump', 'node')['draft']\n"
+      "assert dr['complete'] and '(record Record (\"type\" str) (\"depth\" i64) (\"text\" (optional str))' in dr['contract'], dr\n"
+      "dr = draft(dt, 'x.ts:many', 'node')['draft']\n"
+      "assert dr['complete'] and '(record-list Record' in dr['contract'], dr\n"
+      "assert draft(dt, 'x.ts:maybe', 'node')['draft']['complete']\n"
+      "for nid, needle in [('x.ts:undef', 'would become null'), ('x.ts:num', 'number does not say'),\n"
+      "                    ('x.ts:exec', 'd flag'), ('x.ts:named', 'no unambiguous')]:\n"
+      "    dr = draft(dt, nid, 'node')['draft']\n"
+      "    assert not dr['complete'] and any(needle in n for n in dr['notes']), (nid, dr)\n"
+      "dr = draft(dt, 'x.ts:omittable', 'node')['draft']\n"
+      "assert not dr['complete'] and '(v (optional str))' in dr['contract'] and any('explicit undefined' in n for n in dr['notes']), dr\n"
       ""))
 
   ;; Returns part 4 of the ledger fixture script: mutating arguments, empty plans, and cycles.
@@ -922,7 +968,7 @@
     (let* ((d (sh/path-join tmp "ledger"))
            (_mk (sh/mkdir-p d))
            (r (sh/exec-cmd
-                (list py "-I" "-c" (cat (ledger-script-p1) (ledger-script-p2) (ledger-script-p3) (ledger-script-p4) (ledger-script-p5) (ledger-script-p6) (ledger-script-p7) (ledger-script-p8))
+                (list py "-I" "-c" (cat (ledger-script-p1) (ledger-script-p2) (ledger-script-p3) (ledger-script-p3a) (ledger-script-p4) (ledger-script-p5) (ledger-script-p6) (ledger-script-p7) (ledger-script-p8))
                       "./build/alien-migrate" d py nd adir)
                 "")))
       (if (not (fx= (at r 0) 0))

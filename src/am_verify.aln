@@ -15,6 +15,12 @@
   (import am_spec :as sp)
   (import am_build :as bld)
 
+  ;; Serializes parameter schemas, empty for plain types, beside their type names.
+  (def- params-details-vec ((ps (list sp/ParamSpec)) (acc (vec any))) -> (vec any)
+    (if (null ps)
+      acc
+      (params-details-vec (cdr ps) (vec-push acc (sp/paramspec-detail (car ps))))))
+
   ;; Serializes a ParamSpec list into a JSON array of type strings for the fuzzer driver.
   (def- params-types-vec ((ps (list sp/ParamSpec)) (acc (vec any))) -> (vec any)
     (if (null ps)
@@ -84,7 +90,7 @@
       acc
       (let* ((f (car fs))
              (nm (sp/fnspec-host-name f))
-             (m (put (put (put (put (put (put (put (put (make-map)
+             (m (put (put (put (put (put (put (put (put (put (make-map)
                        "name" nm)
                        "ref_fn" (if (has ref-map nm) (get ref-map nm) nm))
                        "params" (params-types-vec (sp/fnspec-params f) (vec)))
@@ -92,6 +98,7 @@
                        "custom_als" (sp/fnspec-custom-als f))
                        "ret_a" (sp/fnspec-ret-a f))
                        "ret_b" (sp/fnspec-ret-b f))
+                       "details" (params-details-vec (sp/fnspec-params f) (vec)))
                        "unchanged_from" (sp/fnspec-unchanged-from f))))
         (exports-json-vec (cdr fs) ref-map (vec-push acc m)))))
 
@@ -258,6 +265,8 @@
       "for fd in fns:\n"
       "    if fd.get('custom_als'):\n"
       "        raise SystemExit(f\"verify cannot auto-fuzz custom-als export '{fd['name']}'; provide domain test harness\")\n"
+      "    if 'match' in fd['params']:\n"
+      "        raise SystemExit(f\"verify cannot auto-fuzz match export '{fd['name']}': it does not know the caller's regex, including a rule a caller replaced, so test it with a domain harness that runs the real pattern\")\n"
       "rng = random.Random(20261227)\n"))
 
   ;; Returns part 2 of the inline Python semantic-cliff differential fuzzer script.
@@ -271,7 +280,30 @@
       "    if ty == 'i32': return v < -(1<<31) or v >= (1<<31)\n"
       "    if ty == 'u32': return v < 0 or v >= (1<<32)\n"
       "    return False\n"
-      "def edge_pool(ty):\n"
+      "def schema_val(sch, v):\n"
+      "    k = sch[0]\n"
+      "    if k == 'i64': return [0, 1, -7, 123456][v % 4]\n"
+      "    if k == 'bool': return v % 2 == 1\n"
+      "    if k == 'f64': return [0.0, 1.5, -2.25, 1e12][v % 4]\n"
+      "    if k == 'str': return ['', 'a', 'cafe\\u00e9', 'x' * 300][v % 4]\n"
+      "    if k == 'substr': return [('hello\\nworld', 0, 5), ('a\\U0001f680b', 1, 3), ('', 0, 0), ('zzab', 2, 4)][v % 4]\n"
+      "    if k == 'optional': return None if v % 4 == 0 else schema_val(sch[1], v)\n"
+      "    if k == 'record': return {n: schema_val(s, v + i) for i, (n, s) in enumerate(sch[2])}\n"
+      "    if k == 'record-list': return [schema_val(sch[1], v + i) for i in range([0, 1, 3, 2][v % 4])]\n"
+      "    return 0\n"
+      "def data_pool(ty, detail):\n"
+      "    if ty == 'substr':\n"
+      "        return [('', 0, 0), ('hello\\nworld', 0, 11), ('zzab\\ncd', 2, 7), ('a\\U0001f680\\u00e9\\ny', 1, 5), ('x' * 3000, 10, 3010 - 10), ('same', 2, 2)]\n"
+      "    sch = json.loads(detail)\n"
+      "    return [schema_val(sch, v) for v in range(5)]\n"
+      "def flatten_args(ptys, args):\n"
+      "    out = []\n"
+      "    for ty, a in zip(ptys, args):\n"
+      "        if ty == 'substr': out.extend(a)\n"
+      "        else: out.append(a)\n"
+      "    return out\n"
+      "def edge_pool(ty, detail=''):\n"
+      "    if detail or ty == 'substr': return data_pool(ty, detail)\n"
       "    if ty in ('i64', 'int'):\n"
       "        return [0, 1, -1, False, True, 42, -42, (1<<31)-1, -(1<<31), (1<<60)-1, -(1<<60), (1<<63)-1, -(1<<63), (1<<63), -(1<<63)-1, 1<<100]\n"
       "    if ty == 'u64':\n"
@@ -301,7 +333,8 @@
       "    if ty in ('i64-slice', 'mut-i64-slice'):\n"
       "        return [array.array('q', []), array.array('q', [0]), array.array('q', [-5, 0, 7, 1024])]\n"
       "    return [0]\n"
-      "def rand_val(ty):\n"
+      "def rand_val(ty, detail=''):\n"
+      "    if detail or ty == 'substr': return rng.choice(data_pool(ty, detail))\n"
       "    if ty in ('i64', 'int'): return rng.randint(-100000, 100000)\n"
       "    if ty == 'u64': return rng.randint(0, 100000)\n"
       "    if ty == 'i32': return rng.randint(-100000, 100000)\n"
@@ -326,10 +359,13 @@
       "def clone_arg(v):\n"
       "    if isinstance(v, bytearray): return bytearray(v)\n"
       "    if isinstance(v, array.array): return array.array(v.typecode, v)\n"
-      "    if isinstance(v, list): return list(v)\n"
+      "    if isinstance(v, dict): return {k: clone_arg(x) for k, x in v.items()}\n"
+      "    if isinstance(v, list): return [clone_arg(x) for x in v]\n"
       "    return v\n"
       "def same_val(a, b):\n"
       "    if type(a) is not type(b): return False\n"
+      "    if type(a) is dict:\n"
+      "        return set(a) == set(b) and all(same_val(a[k], b[k]) for k in a)\n"
       "    if type(a) in (list, tuple):\n"
       "        return len(a) == len(b) and all(same_val(x, y) for x, y in zip(a, b))\n"
       "    if type(a) is float:\n"
@@ -363,7 +399,8 @@
       "    if not ptys:\n"
       "        cases.append([])\n"
       "    else:\n"
-      "        pools = [edge_pool(t) for t in ptys]\n"
+      "        dets = fd.get('details') or [''] * len(ptys)\n"
+      "        pools = [edge_pool(t, d) for t, d in zip(ptys, dets)]\n"
       "        max_p = max(len(p) for p in pools)\n"
       "        for k in range(max_p):\n"
       "            cases.append([pools[j][k % len(pools[j])] for j in range(len(ptys))])\n"
@@ -371,13 +408,13 @@
       "            for k in range(max_p):\n"
       "                cases.append([pools[j][(k + j * 3 + 1) % len(pools[j])] for j in range(len(ptys))])\n"
       "        for _ in range(n_rand):\n"
-      "            cases.append([rand_val(t) for t in ptys])\n"
+      "            cases.append([rand_val(t, d) for t, d in zip(ptys, dets)])\n"
       "    for args in cases:\n"
       "        total += 1\n"
       "        a_args = [clone_arg(x) for x in args]\n"
       "        if any(out_of_domain(ptys[j], a_args[j]) for j in range(len(ptys))):\n"
       "            ea = None\n"
-      "            try: fa(*a_args)\n"
+      "            try: fa(*flatten_args(ptys, a_args))\n"
       "            except Exception as ex: ea = type(ex)\n"
       "            if ea is OverflowError: domain_rejected += 1\n"
       "            else: mismatches.append({'fn': nm, 'kind': 'domain', 'expected': 'OverflowError', 'alien': ea.__qualname__ if ea else None})\n"
@@ -386,9 +423,9 @@
       "        r_args = [clone_arg(x) for x in args]\n"
       "        ea = er = None\n"
       "        ra = rr = None\n"
-      "        try: ra = fa(*a_args)\n"
+      "        try: ra = fa(*flatten_args(ptys, a_args))\n"
       "        except Exception as ex: ea = type(ex)\n"
-      "        try: rr = fr(*r_args)\n"
+      "        try: rr = fr(*flatten_args(ptys, r_args))\n"
       "        except Exception as ex: er = type(ex)\n"
         "        if ea is not er:\n"
       "            mismatches.append({'fn': nm, 'kind': 'exc', 'alien': f'{ea.__module__}.{ea.__qualname__}' if ea else None, 'ref': f'{er.__module__}.{er.__qualname__}' if er else None})\n"
@@ -397,7 +434,9 @@
       "                mismatches.append({'fn': nm, 'kind': 'ret', 'alien': repr(ra)[:80], 'ref': repr(rr)[:80]})\n"
       "            else:\n"
       "                for j, ty in enumerate(ptys):\n"
-      "                    if ty in ('bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'):\n"
+      "                    if ty in ('record', 'record-list', 'optional'):\n"
+      "                        if not same_val(a_args[j], r_args[j]): mismatches.append({'fn': nm, 'kind': 'arg', 'idx': j})\n"
+      "                    elif ty in ('bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'):\n"
       "                        la, lr = list(a_args[j]), list(r_args[j])\n"
       "                        if len(la) != len(lr) or any(not same_val(x, y) for x, y in zip(la, lr)):\n"
       "                            mismatches.append({'fn': nm, 'kind': 'arg', 'idx': j})\n"
@@ -479,10 +518,34 @@
       "const fns = JSON.parse(descJson);\n"
       "if (!fns.length) { console.error('verify requires at least one exported function'); process.exit(1); }\n"
       "for (const fd of fns) { if (fd.custom_als) { console.error('verify cannot auto-fuzz custom-als export: ' + fd.name); process.exit(1); } }\n"
+      "for (const fd of fns) { if (fd.params.includes('match')) { console.error('verify cannot auto-fuzz match export: ' + fd.name + ': it does not know the caller regex, including a rule a caller replaced, so test it with a domain harness that runs the real pattern'); process.exit(1); } }\n"
       "let seed = 20261229;\n"
       "const nextRand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };\n"
       "const randInt = (lo, hi) => lo + Math.floor(nextRand() * (hi - lo + 1));\n"
-      "function edgePool(ty) {\n"
+      "function schemaVal(sch, v) {\n"
+      "  const k = sch[0];\n"
+      "  if (k === 'i64') return [0, 1, -7, 123456][v % 4];\n"
+      "  if (k === 'bool') return v % 2 === 1;\n"
+      "  if (k === 'f64') return [0, 1.5, -2.25, 1e12][v % 4];\n"
+      "  if (k === 'str') return ['', 'a', 'cafe\\u00e9', 'x'.repeat(300)][v % 4];\n"
+      "  if (k === 'substr') return [['hello\\nworld', 0, 5], ['a\\u{1f680}b', 1, 4], ['', 0, 0], ['zzab', 2, 4]][v % 4];\n"
+      "  if (k === 'optional') return v % 4 === 0 ? null : schemaVal(sch[1], v);\n"
+      "  if (k === 'record') { const o = {}; sch[2].forEach(([n, s], i) => { o[n] = schemaVal(s, v + i); }); return o; }\n"
+      "  if (k === 'record-list') return Array.from({length: [0, 1, 3, 2][v % 4]}, (_, i) => schemaVal(sch[1], v + i));\n"
+      "  return 0;\n"
+      "}\n"
+      "function dataPool(ty, detail) {\n"
+      "  if (ty === 'substr') return [['', 0, 0], ['hello\\nworld', 0, 11], ['zzab\\ncd', 2, 7], ['a\\u{1f680}\\u00e9\\ny', 1, 6], ['x'.repeat(3000), 10, 3000], ['same', 2, 2]];\n"
+      "  const sch = JSON.parse(detail);\n"
+      "  return [0, 1, 2, 3, 4].map(v => schemaVal(sch, v));\n"
+      "}\n"
+      "function flattenArgs(ptys, args) {\n"
+      "  const out = [];\n"
+      "  ptys.forEach((ty, i) => { if (ty === 'substr') out.push(...args[i]); else out.push(args[i]); });\n"
+      "  return out;\n"
+      "}\n"
+      "function edgePool(ty, detail) {\n"
+      "  if (detail || ty === 'substr') return dataPool(ty, detail);\n"
       "  if (ty === 'i64' || ty === 'int') {\n"
       "    const base = [0, 1, -1, 42, -42, 2147483647, -2147483648];\n"
       "    if (ty === 'i64' && mode !== 'alien-lib') {\n"
@@ -636,7 +699,8 @@
   ;; Returns part 2 of the inline Node.js semantic-cliff differential fuzzer script.
   (def- fuzz-node-script-p2 () -> str
     (cat
-      "function randVal(ty) {\n"
+      "function randVal(ty, detail) {\n"
+      "  if (detail || ty === 'substr') { const p = dataPool(ty, detail); return p[randInt(0, p.length - 1)]; }\n"
       "  if (ty === 'i64' || ty === 'int') return randInt(-100000, 100000);\n"
       "  if (ty === 'u64') return BigInt(randInt(0, 100000));\n"
       "  if (ty === 'i32') return randInt(-100000, 100000);\n"
@@ -657,7 +721,8 @@
       "  if (v instanceof Float32Array) return new Float32Array(v);\n"
       "  if (v instanceof Float64Array) return new Float64Array(v);\n"
       "  if (v instanceof BigInt64Array) return new BigInt64Array(v);\n"
-      "  if (Array.isArray(v)) return v.slice();\n"
+      "  if (Array.isArray(v)) return v.map(cloneArg);\n"
+      "  if (v !== null && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) o[k] = cloneArg(v[k]); return o; }\n"
       "  return v;\n"
       "}\n"
       "const fb64 = new DataView(new ArrayBuffer(8)), gb64 = new DataView(new ArrayBuffer(8));\n"
@@ -673,6 +738,7 @@
       "  if (a instanceof Float32Array && b instanceof Float32Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
       "  if (a instanceof Float64Array && b instanceof Float64Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
       "  if (a instanceof BigInt64Array && b instanceof BigInt64Array) return a.length === b.length && a.every((x,i)=>x===b[i]);\n"
+      "  if (a !== null && b !== null && typeof a === 'object') { const ka = Object.keys(a), kb = Object.keys(b); return ka.length === kb.length && ka.every(k => k in b && sameVal(a[k], b[k])); }\n"
       "  return a === b;\n"
       "}\n"
       "let total = 0, domainRejected = 0, mismatchCount = 0; const mismatches = [];\n"
@@ -687,18 +753,19 @@
       "  if (fa === fr) { console.error('verify refused self-comparison on identical function: ' + fd.name); process.exit(1); }\n"
       "  const allowNumOnlyBigInt = fd.params.includes('i64') && !fd.params.includes('u64');\n"
       "  let fnCompared = 0;\n"
-      "  const pools = fd.params.map(edgePool);\n"
+      "  const dets = fd.details || fd.params.map(() => '');\n"
+      "  const pools = fd.params.map((ty, i) => edgePool(ty, dets[i]));\n"
       "  const cases = [];\n"
       "  const maxP = pools.length ? Math.max(...pools.map(p => p.length)) : 1;\n"
       "  for (let i = 0; i < maxP; i++) cases.push(pools.map(p => p[i % p.length]));\n"
-      "  for (let i = 0; i < nRand; i++) cases.push(fd.params.map(randVal));\n"
+      "  for (let i = 0; i < nRand; i++) cases.push(fd.params.map((ty, k) => randVal(ty, dets[k])));\n"
       "  for (const args of cases) {\n"
       "    total++;\n"
       "    const aa = args.map(cloneArg), ar = args.map(cloneArg);\n"
       "    let oa, or_, ea = null, er = null, refErr = null;\n"
       "    const excSig = e => ((e && e.constructor && e.constructor.name) || typeof e) + ':' + ((e && e.name) || 'Error');\n"
-      "    try { oa = fa(...aa); } catch (e) { ea = excSig(e); }\n"
-      "    try { or_ = Reflect.apply(fr, receivers[fd.name], ar); } catch (e) { er = excSig(e); refErr = e; }\n"
+      "    try { oa = fa(...flattenArgs(fd.params, aa)); } catch (e) { ea = excSig(e); }\n"
+      "    try { or_ = Reflect.apply(fr, receivers[fd.name], flattenArgs(fd.params, ar)); } catch (e) { er = excSig(e); refErr = e; }\n"
       "    if (allowNumOnlyBigInt && ea === null && (refErr instanceof TypeError) && args.some(x => typeof x === 'bigint') && /^Cannot (convert a BigInt value to a number|mix BigInt and other types)/.test(String(refErr.message || ''))) {\n"
       "      domainRejected++;\n"
       "      continue;\n"
@@ -707,7 +774,7 @@
       "    let ok = (ea === null && er === null) ? sameVal(oa, or_) : (ea !== null && er !== null && ea === er);\n"
       "    if (ok) {\n"
       "      for (let k = 0; k < fd.params.length; k++) {\n"
-      "        if (['bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'].includes(fd.params[k]) && !sameVal(aa[k], ar[k])) { ok = false; break; }\n"
+      "        if (['record', 'record-list', 'optional', 'bytes', 'mut-bytes', 'str-list', 'f32-slice', 'mut-f32-slice', 'f64-slice', 'mut-f64-slice', 'i64-slice', 'mut-i64-slice'].includes(fd.params[k]) && !sameVal(aa[k], ar[k])) { ok = false; break; }\n"
       "      }\n"
       "    }\n"
       "    if (!ok) {\n"

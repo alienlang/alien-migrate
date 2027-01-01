@@ -5,6 +5,7 @@
   (export emit-wasm-mjs emit-wasm-cjs emit-wasm-dts)
   (import str :as s)
   (import am_spec :as sp)
+  (import am_data_bridge :as db)
 
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (push-parts-loop (cdr xs) (strbuf-push-str! sb (car xs)))))
@@ -78,6 +79,10 @@
          (cons (cat "    const " pn " = __am_pushStr(" an ", \"" nm "\");\n") acc))
         ((equal ty "str-list")
          (cons (cat "    const " pn " = __am_pushStrList(" an ", \"" nm "\");\n") acc))
+        ((equal ty "substr")
+         (cons (cat "    const " pn " = __am_pushSubstr(" an ", \"" nm "\");\n") acc))
+        ((sp/data-param-p ty)
+         (cons (cat "    const " pn " = __am_pushBytes(" an ", \"" nm "\");\n") acc))
         (t acc))))
 
   (def- emit-params-marshal ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
@@ -94,7 +99,10 @@
           ((equal ty "str-list")
            (wasm-call-args (cdr ps) (fx+ idx 1)
              (cons (cat pn ".ptr, BigInt(" pn ".len), " pn ".off, BigInt(" pn ".noff)") acc)))
-          ((or (slice-ty-p ty) (equal ty "str"))
+          ((equal ty "substr")
+           (wasm-call-args (cdr ps) (fx+ idx 1)
+             (cons (cat pn ".ptr, BigInt(" pn ".len), " pn ".base, " pn ".hlen") acc)))
+          ((or (slice-ty-p ty) (equal ty "str") (sp/data-param-p ty))
            (wasm-call-args (cdr ps) (fx+ idx 1) (cons (cat pn ".ptr, BigInt(" pn ".len)") acc)))
           (t (wasm-call-args (cdr ps) (fx+ idx 1) (cons pn acc)))))))
 
@@ -128,7 +136,7 @@
       ((equal ty "u32") "    return (__am_res >>> 0);\n")
       ((equal ty "bool") "    return __am_res !== 0n;\n")
       ((equal ty "u64") "    return BigInt.asUintN(64, __am_res);\n")
-      ((equal ty "bytes-out") "    return __am_out;\n")
+      ((or (equal ty "bytes-out") (sp/data-ret-p ty)) "    return __am_out;\n")
       ((or (equal ty "str-out") (equal ty "str-list-out") (equal ty "pair")) "    return __am_str;\n")
       (t "    return __am_fromI64(__am_res);\n")))
 
@@ -162,7 +170,7 @@
                       (cat "    __am_checkOverlap([" (emit-overlap-items ps 0 nil) "]);\n")
                       ""))
            (cargs (wasm-call-args ps 0 nil))
-           (a1 (cons (cat "  function __am_fn_" nm "(" (arg-names-loop np 0 nil) ") {\n"
+           (a1 (cons (cat "  function " (if (sp/fn-has-data-p f) "__am_raw_" "__am_fn_") nm "(" (arg-names-loop np 0 nil) ") {\n"
                           "    if (arguments.length !== " (str np) ") throw new TypeError(\"" nm " expects " (str np) " argument(s), got \" + arguments.length);\n"
                           "    const __am_mark = __am_bump;\n"
                           "    try {\n") nil))
@@ -205,7 +213,13 @@
                       a3))))
            (a4 (emit-mut-writebacks ps 0 a3b))
            (a5 (cons (emit-ret-expr ret) a4)))
-      (concat-rev (cons "    } finally { __am_bump = __am_mark; }\n  }\n" a5))))
+      (concat-rev
+        (cons (cat "    } finally { __am_bump = __am_mark; }\n  }\n"
+                   (if (sp/fn-has-data-p f)
+                     (cat "  const __am_fn_" nm " = __amDWrap(__am_raw_" nm ", \"" nm "\", "
+                          (db/fn-params-literal f) ", " (db/fn-ret-literal f) ");\n")
+                     ""))
+              a5))))
 
   (def- emit-bound-fns ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
     (if (null fs) acc (emit-bound-fns (cdr fs) (cons (emit-bound-fn (car fs)) acc))))
@@ -362,6 +376,7 @@
            (fn-props (fn-export-props fs nil)))
       (cat
         (wasm-runtime-helpers)
+        (if (db/spec-has-data-p spec) (db/js-data-runtime) "")
         "function __am_bind(instance) {\n"
         "  const __am_exp = instance.exports;\n"
         "  const __am_mem = __am_exp.memory;\n"
@@ -435,6 +450,12 @@
         "    }\n"
         "    dv.setBigInt64(__am_n * 8, BigInt(at), true);\n"
         "    return { ptr, len: total, off, noff: __am_n + 1 };\n"
+        "  }\n"
+        "  function __am_pushSubstr(v, name) {\n"
+        "    if (!(v instanceof Uint8Array) || v.byteLength < 16) throw new Error(\"generated data tape is malformed\");\n"
+        "    const dv = new DataView(v.buffer, v.byteOffset, v.byteLength);\n"
+        "    const pushed = __am_pushBytes(v.subarray(16), name);\n"
+        "    return { ptr: pushed.ptr, len: pushed.len, base: dv.getBigInt64(0, true), hlen: dv.getBigInt64(8, true) };\n"
         "  }\n"
         fn-body
         "  return { ALIEN_SLICE: \"" nm "\", BACKEND: \"alien-wasm\", memory: __am_mem, _instance: instance, " fn-props " };\n"
@@ -566,15 +587,24 @@
       ((equal ty "str-list-out") "string[]")
       ((equal ty "pair")
        (cat "[" (ts-pair-type (sp/fnspec-ret-a f)) ", " (ts-pair-type (sp/fnspec-ret-b f)) "]"))
+      ((sp/data-ret-p ty) (db/ts-schema-type (sp/fnspec-ret-detail f) t))
       ((equal ty "void") "void")
       (t "unknown"))))
 
   (def- fmt-ts-params ((ps (list sp/ParamSpec)) (acc (list str))) -> str
     (if (null ps)
       (s/join-nonempty (reverse acc) ", ")
-      (let ((p (car ps)))
-        (fmt-ts-params (cdr ps)
-          (cons (cat (sp/paramspec-name p) ": " (ts-param-type (sp/paramspec-ty p))) acc)))))
+      (let* ((p (car ps))
+             (nm (sp/paramspec-name p))
+             (ty (sp/paramspec-ty p))
+             (decl (cond
+                     ((equal ty "substr")
+                      (cat nm ": string, " nm "_start: number, " nm "_end: number"))
+                     ((equal ty "match") (cat nm ": RegExpExecArray | null"))
+                     ((fx> (len (sp/paramspec-detail p)) 0)
+                      (cat nm ": " (db/ts-schema-type (sp/paramspec-detail p) nil)))
+                     (t (cat nm ": " (ts-param-type ty))))))
+        (fmt-ts-params (cdr ps) (cons decl acc)))))
 
   (def- emit-dts-fns ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
     (if (null fs) acc

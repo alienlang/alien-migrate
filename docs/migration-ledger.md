@@ -207,14 +207,20 @@ Only unambiguous annotations become boundary types. Python `int`, `float`,
 that match a slice type. A two-component tuple return fits the pair ABI when
 both components do, so `tuple[str, str]` drafts
 `(return (pair str-out str-out))` and `[string, bigint]` drafts
-`(return (pair str-out i64))`. Everything else becomes `TODO-type` with a plain note, because the
-drafter would rather stop you than guess:
+`(return (pair str-out i64))`. A stated optional drafts too, as do a Python
+`re.Match[str]` and an inline TypeScript object type whose fields are flat
+and stated, including a list of those. Everything else becomes `TODO-type`
+with a plain note, because the drafter would rather stop you than guess:
 
-- A missing annotation, `Any` or `any`, unions, and `Optional[...]`, which
-  don't pick one boundary type.
-- Lists of anything but strings, tuple parameters, and tuple returns that
-  don't fit exactly two pair components. The note names the limit instead of
-  inventing an encoding.
+- A missing annotation, `Any` or `any`, and unions beyond one stated type
+  or nothing.
+- Named tokens, dicts, maps, sets, and element trees, where the annotation
+  doesn't name flat fields, plus tuple parameters and tuple returns that
+  don't fit exactly two pair components.
+- A compiled regex, which stays in the host, and a TypeScript exec result,
+  which doesn't say whether the regex ran with the `d` flag that provides
+  group spans. A returned `undefined` also stays a TODO, because it would
+  become `null`, and an omittable parameter needs a shim to fill it in.
 - TS `number`, which doesn't say integer or float, let alone the width.
 - `bytearray` and `memoryview`, which don't say whether the buffer is read
   or mutated, or which format a view holds.
@@ -358,11 +364,11 @@ function was defined, or the loaded modules. Each one predates the check that ne
 `accept` says which and tells you to rerun `verify` against the node's own
 file.
 
-A v3 receipt gets named as stale, whichever half
-carries it. The fingerprint moved from v3 to v4 when string lists, pairs, and
-unchanged results joined the contract, so `accept` says, for example, "stale
-verify receipt: it carries ABI fingerprint v3 and this build writes v4", and
-then tells you to rebuild and rerun verify and bench. It doesn't report a v3
+A v3 or v4 receipt gets named as stale, whichever half carries it. The
+fingerprint moved from v4 to v5 when substring, record, optional, and match
+schemas joined the contract, so `accept` says, for example, "stale verify
+receipt: it carries ABI fingerprint v4 and this build writes v5", and then
+tells you to rebuild and rerun verify and bench. It doesn't report an old
 receipt as a mysterious contract mismatch.
 
 What lands in the ledger is the export, a portable spec path, the
