@@ -3,8 +3,9 @@
 This pilot migrates the marked nodes the generated Node ABI can express,
 from the first Wave 0 and Wave 1 helpers through substring ranges, flat
 tokens, and host-run regex matches, and measures each stage end to end
-through Node. The data stage runs at 0.10x on a 79 KB document, so don't
-read it as a speed recommendation. The full report, including every node
+through Node. The data stage runs at 0.22x on a 79 KB document with the
+shipped codec, up from a dated 0.10x before it, so don't read it as a speed
+recommendation. The full report, including every node
 that didn't migrate and why, is in
 [docs/pilot-marked.md](../../docs/pilot-marked.md).
 

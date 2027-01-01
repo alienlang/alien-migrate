@@ -4,6 +4,8 @@ All notable changes to `alien-migrate` are documented in this file by date (`Ame
 
 ## Unreleased
 
+- Marked's shipped-codec rerun recovered ranges to **0.59x** and the data stage to **0.22x** on the 79 KB document, beside the dated **0.44x** and **0.10x** first-host-codec numbers below. The report now names the token, match, and small-row nodes a team shouldn't migrate for speed, because thousands of tiny crossings still don't pay in a JIT.
+
 - Marked ran again through the data ABI, and it got slower. Substring ranges took the 79 KB document to **0.44x**, while flat tokens, optionals, record lists, and host-run matches took the whole library to **0.10x**, beside **0.50x** in v0.7.0. All six stages passed the same 452 unmodified upstream tests, because correctness wasn't the problem; thousands of tiny tapes cost more than the string copies they replaced. See `docs/pilot-marked.md`.
 
 ## 2026-12-31

@@ -17,11 +17,12 @@ replaced, and the newest stage runs slowest of all.
 
 ## At a Glance
 
-- **The data ABI, measured in place:** ranges ran at **0.44x** on the 79 KB
-  document and the full data stage at **0.10x**, beside **0.50x** for the
-  v0.7.0 result below. Thirty-one nodes cross exactly, and I'd still keep
-  them in TypeScript for speed. The v0.8.0 section below has the crossing
-  counts and the reasons.
+- **The data ABI, measured in place:** on the shipped codec, ranges ran at
+  **0.59x** on the 79 KB document and the full data stage at **0.22x**,
+  beside **0.50x** for v0.7.0. The 2026-12-31 first-host-codec run had put
+  those stages at **0.44x** and **0.10x**, and both sets stay below with
+  their crossing counts. Thirty-one nodes cross exactly, and I'd still keep
+  nearly all of them in TypeScript for speed.
 
 - **Seam collapse, measured on its own:** joining `findAutolinkEnd` to its
   already-migrated leaves made that seam **1.43x faster** (`0.324 ms` to
@@ -99,7 +100,7 @@ the obvious candidate, and the timing evidence below still says a borrowed
 string view would matter more. I didn't measure either claim in this lane, so
 the 0.50x whole-library result stands.
 
-## What the Data ABI Changed When Marked Ran Again
+## What the Data ABI Changed When Marked Ran Again (2026-12-31, First Host Codec)
 
 The promise from the last section was a measurement, and the measurement
 is worse than the one it replaced. I re-ran `firstLine` and its neighbours
@@ -306,6 +307,84 @@ marked, though, the work per token is tiny and the generated JavaScript
 tape is not. I'd keep these nodes in TypeScript for speed, and I'd use the
 data boundary where one coarse crossing replaces real computation rather
 than thousands of small decisions.
+
+## The Shipped Codec, Rerun Without Retuning Anything
+
+The shipped combination recovered a lot of that loss, and marked still
+doesn't beat upstream. I reran exactly the same six stages, kernels,
+wrappers, documents, and crossing counts later on 2026-12-31, after the
+generator learned to write the JavaScript codec per schema and route each
+Node shape to whichever side had measured faster. Nothing in the migration
+changed to flatter it.
+
+Ranges now do the job they were supposed to do against native strings.
+They took the 79 KB document to **0.59x**, up from **0.44x** in the
+2026-12-31 first-host-codec run above and ahead of the old collapsed tree's
+**0.49x** in this rerun. Tables and lists reached **0.50x** rather than
+**0.31x**, and code closers got another **2.8x faster**. The data stage
+improved more in absolute terms, by **2.2x** on the main document, but it
+started too far behind: **0.22x** now, beside **0.10x** in the first-codec
+run and **0.50x** in v0.7.0.
+
+- **79 KB document:** baseline `5.486 ms`, Wave 0 `5.658 ms` (0.97x),
+  chatty `11.324 ms` (0.48x), collapsed `11.186 ms` (0.49x), ranges
+  `9.310 ms` (0.59x), and data `24.519 ms` (0.22x). The first codec had put
+  ranges at `12.288 ms` and data at `53.768 ms` on 2026-12-31.
+- **Autolinks, escapes, and tables:** data reached **0.20x**, **0.24x**, and
+  **0.14x**, against 0.11x, 0.11x, and 0.06x before. Ranges didn't move
+  autolinks or escapes, which makes sense because neither document calls
+  `firstLine`.
+- **Code closers and coarse work:** ranges cut the closer search to
+  `0.432 ms` from `10.676 ms` for native strings, although JavaScript still
+  needs only `0.005 ms`. One coarse 73 KB escape remains the clear win at
+  **1.41x**, while a coarse decode stays at **0.91x**.
+
+This rerun wasn't especially quiet either. Pass spans ran from 0.7 to 13.8
+percent, and 24 of 48 exceeded 3 percent, so I'd still ignore small
+neighbouring differences. Crossing counts didn't change at all, though:
+8,764 on the main document through ranges and 11,405 on data, with 7,600 and
+11,200 for tables and lists. That's what makes the comparison useful. The
+codec changed the price of the same crossings, and the shape of the answer
+didn't move.
+
+Node's routing explains why the recovery wasn't uniform. The addon kept
+optional scalars, strings, and bytes, flat tuples, and optionals around
+them, so a `firstLine` range taped in JavaScript can return through the
+native optional-string path, and `splitCells` crosses natively whole.
+Records, lists, nested tuples, ranges, and matches stayed in JavaScript,
+but that JavaScript is now written per schema instead of interpreting one.
+Token producers and renderers therefore got much cheaper without becoming
+cheap enough.
+
+### What a team should simply not migrate here
+
+Don't migrate marked's token producers or token renderers for speed. Space,
+hr, escape, br, code-span, and text tokens mostly rearrange a match the host
+already found, while checkbox, table row, and code-span rendering do a few
+string operations V8 handles directly. The escape document shows that
+cleanly, since adding those crossings took a stage that ranges hadn't changed
+from 0.82x to 0.24x. The same advice covers `closesFence`, `isListText`, and
+`isOrderedText`, whose whole computation is a comparison after a host regex,
+along with the closer scan and run index on ordinary inline text and
+`splitCells` on ordinary rows. A row is a batch in shape, but it isn't enough
+work to pay for it.
+
+Ranges need the narrower claim too. Use them when a native seam already
+exists and a large suffix is crossing, because that's where they recovered
+real time in this rerun. Don't move `firstLine`, `backtickRunLength`, or
+`findCodeCloser` out of JavaScript just to use one, since `indexOf` and a
+short character loop weren't copying anything. The only node here I'd
+recommend for speed without qualification is a coarse escape over a large
+string, and even that recommendation depends on the size the caller actually
+has.
+
+Correctness stayed boring, which is what I wanted. Every stage passed the
+same 452 unmodified upstream tests, ranges and data matched baseline on all
+2,228 spec inputs, and the data tree passed the same 322,152 differential
+and custom-rule checks plus 19 lone-surrogate checks. The data boundary is
+therefore a real expressibility tool with a much better codec than it had
+earlier that day. It just isn't a reason to move thousands of tiny decisions out
+of a JIT.
 
 ## Choosing the Repository on Evidence
 

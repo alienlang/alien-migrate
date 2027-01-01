@@ -329,7 +329,7 @@
          (cat "Typed Alien-S (.als) optimization rules:\n"
               "- Zero GC, zero libc, zero TLS, zero C compiler (100% Pure Alien-S abi3/N-API/wasm32 bridges).\n"
               "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF, and Wasm32.\n"
-              "- Use substr when a kernel needs a range of a large string, flat records, tuples, and optionals for declared data, and match when the host should run its own regex (docs/abi.md). Records buy expressibility, not speed on trivial work; measure the boundary.\n"
+              "- Use substr when a kernel needs a range of a large string, flat records, tuples, and optionals for declared data, and match when the host should run its own regex (docs/abi.md). Records, matches, and small lists buy expressibility, not speed on trivial work: marked's tokens and rule consumers reached only 0.22x, so keep tiny per-token decisions in the host and measure the boundary before moving even a range.\n"
               "- Pass caller-owned scratch slices instead of (local-buf ...) inside framed functions that call-leaf.\n"
               "- Use explicit iterative stacks for nested parsers to avoid worker-thread stack overflow.\n"))
         ((equal t0 "alien-lib")
