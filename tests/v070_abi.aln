@@ -719,7 +719,7 @@
                         "'custom-' + label")))
            "abi marked pilot: every string-taking wrapper falls back on a lone surrogate")))
 
-  ;; Parser checks: the new forms parse, and everything past two returns fails by name.
+  ;; Parser checks: the new forms parse, and a pair past two values fails by name.
   (def- spec-checks () -> bool (!io !try)
     (let* ((head "(migrate-slice (name \"d\") (target python) (mode alien-s) (source \"x.als\") (exports ")
            (good (sp/parse-slice-spec
@@ -746,10 +746,10 @@
                      (equal (sp/fnspec-ret-a f0) "str-out") (equal (sp/fnspec-ret-b f0) "i64")
                      (equal (sp/fnspec-unchanged-from g0) "s"))
                 "abi spec: str-list, pair components, and unchanged-from parse")
-           (chk (and (not (at three 0)) (s/contains (at three 2) "three or more returns are unsupported"))
-                "abi spec: a third return value fails by name")
-           (chk (and (not (at tuple3 0)) (s/contains (at tuple3 2) "unsupported return form"))
-                "abi spec: tuple forms stay unsupported")
+           (chk (and (not (at three 0)) (s/contains (at three 2) "declare a (tuple ...)"))
+                "abi spec: a third pair component fails and points at a tuple")
+           (chk (and (not (at tuple3 0)) (s/contains (at tuple3 2) "invalid tuple name"))
+                "abi spec: an anonymous tuple still needs a name and named fields")
            (chk (not (at bare 0)) "abi spec: a bare pair must name both components")
            (chk (and (not (at float-pair 0)) (s/contains (at float-pair 2) "pair components are str-out, i64, or bool"))
                 "abi spec: float pair components stay unsupported")

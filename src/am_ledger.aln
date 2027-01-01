@@ -1093,18 +1093,18 @@
       (t (fingerprint-version fp (fx+ i 1)))))
 
   ;; Names an older receipt transition as stale, or "" for any other version pair.
-  ;; The fingerprint moved from v4 to v5 when substring, record, optional, and match
-  ;; schemas joined the contract, and neither a v3 nor a v4 receipt can describe a
-  ;; v5 build however honest it was.
+  ;; The tape gained substring, record, optional, and match schemas at v5, and then
+  ;; bytes fields at v6. Tuples didn't move the version, because they write the record
+  ;; tape exactly. No older receipt can describe a v6 build, however honest it was.
   (def- stale-fingerprint ((label str) (got str) (want str)) -> str
     (let ((g (fingerprint-version got 0))
           (w (fingerprint-version want 0)))
-      (if (not (and (or (equal g "v3") (equal g "v4")) (equal w "v5")))
+      (if (not (and (or (equal g "v3") (equal g "v4") (equal g "v5")) (equal w "v6")))
         ""
         (cat "stale " label " receipt: it carries ABI fingerprint " g
              " and this build writes " w
              ", so it predates the current generated ABI, whose fingerprint covers "
-             "substring, record, optional, and match schemas. Rebuild the slice, "
+             "substring, record, tuple, bytes-field, optional, and match schemas. Rebuild the slice, "
              "then rerun verify and bench before recording proof"))))
 
   ;; Checks a build receipt against the manifest and the kernel bytes on disk right now.
