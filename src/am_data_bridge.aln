@@ -1,10 +1,9 @@
-;;; src/am_data_bridge.aln -- Generated data-boundary code (substr, records, optionals, match).
-;;; The host wrapper owns snapshots because only the host can slice its own string, read an
-;;; accessor once, and run its own regex; kernels see the tape layouts docs/abi.md defines.
-;;; Each manifest schema becomes its own encoder and decoder here, at build time, because
-;;; the pilot profiles showed the time going to a schema interpreter, not to the kernels.
+;;; src/am_data_bridge.aln -- Data-boundary types for stubs, plus Wasm's generated codec.
+;;; Python and Node read and build host values in their native bridges now. Wasm has no native
+;;; bridge to do that in, so its wrapper keeps the per-schema JavaScript codec below, which
+;;; reads every declared field once and validates a returned tape whole before building.
 (module am_data_bridge
-  (export spec-has-data-p py-data-runtime js-data-runtime py-schema-type ts-schema-type)
+  (export spec-has-data-p js-data-runtime py-schema-type ts-schema-type)
   (import str :as s)
   (import sjson :as j)
   (import am_spec :as sp)
@@ -104,276 +103,6 @@
     (equal (str (at sch 0)) "optional"))
 
 
-  ;; Python statements that read and encode record or tuple fields from i on. A field is
-  ;; read exactly once, and the error path below a field builds its name only when the
-  ;; field is actually wrong, so a valid record doesn't pay for strings nobody prints.
-  (def- py-enc-fields ((fs any) (i i64) (v str) (w str) (ind str) (tuple-p bool)
-                       (acc (list str))) -> str
-    (if (fx>= i (len fs))
-      (join-rev acc)
-      (let* ((fld (at fs i))
-             (fnm (str (at fld 0)))
-             (fsch (at fld 1))
-             (fv (cat v "_" (str i)))
-             (fw (cat w " + \"." fnm "\""))
-             (read
-               (if tuple-p
-                 (cat ind fv " = tuple.__getitem__(" v ", " (str i) ")\n")
-                 (cat ind "try:\n"
-                      ind "    " fv " = " v "[\"" fnm "\"]  # the one read of this field\n"
-                      ind "except KeyError:\n"
-                      ind "    "
-                      (if (optional-p fsch)
-                        (cat fv " = None\n")
-                        (cat "raise TypeError(" fw " + \": missing field\") from None\n"))))))
-        (py-enc-fields fs (fx+ i 1) v w ind tuple-p
-          (cons (cat read (py-enc fsch fv fw ind)) acc)))))
-
-  ;; Python statements that encode v under schema sch into out. The schema decides the
-  ;; statements here, in the generator, so the wrapper never dispatches on a type name,
-  ;; recurses per field, or names a field on the way through a valid value.
-  (def- py-enc ((sch any) (v str) (w str) (ind str)) -> str
-    (let ((k (str (at sch 0))))
-      (cond
-        ((equal k "i64")
-         (cat ind "if type(" v ") is not int and (isinstance(" v ", bool) or not isinstance(" v ", int)):\n"
-              ind "    raise TypeError(" w " + \": expected int\")\n"
-              ind "try:\n"
-              ind "    out += _am_q(" v ")\n"
-              ind "except _am_struct.error:\n"
-              ind "    raise OverflowError(" w " + \": int is outside the i64 range\") from None\n"))
-        ((equal k "bool")
-         (cat ind "if type(" v ") is not bool:\n"
-              ind "    raise TypeError(" w " + \": expected bool\")\n"
-              ind "out += _AM_ONE if " v " else _AM_ZERO\n"))
-        ((equal k "f64")
-         (cat ind "if type(" v ") is float:\n"
-              ind "    out += _am_pd(" v ")\n"
-              ind "elif isinstance(" v ", bool) or not isinstance(" v ", (int, float)):\n"
-              ind "    raise TypeError(" w " + \": expected float\")\n"
-              ind "else:\n"
-              ind "    out += _am_pd(float(" v "))\n"))
-        ((equal k "str")
-         (cat ind "if not isinstance(" v ", str):\n"
-              ind "    raise TypeError(" w " + \": expected str\")\n"
-              ind v "_b = str.encode(" v ", \"utf-8\")\n"
-              ind "if len(out) + 8 + len(" v "_b) > _AM_CAP:\n"
-              ind "    raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-              ind "out += _am_q(len(" v "_b)); out += " v "_b\n"))
-        ((equal k "bytes")
-         (cat ind "if not isinstance(" v ", (bytes, bytearray)):\n"
-              ind "    raise TypeError(" w " + \": expected bytes or bytearray\")\n"
-              ind v "_b = memoryview(" v ")  # the real buffer, subclass overrides aside\n"
-              ind "if len(out) + 8 + len(" v "_b) > _AM_CAP:\n"
-              ind "    raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-              ind "out += _am_q(len(" v "_b)); out += " v "_b\n"))
-        ((equal k "substr")
-         (cat ind "_am_put_substr(out, " v ", " w ")\n"))
-        ((equal k "optional")
-         (cat ind "if " v " is None:\n"
-              ind "    out += _AM_ZERO\n"
-              ind "else:\n"
-              ind "    out += _AM_ONE\n"
-              (py-enc (at sch 1) v w (cat ind "    "))))
-        ((equal k "record")
-         (cat ind "if not isinstance(" v ", dict):\n"
-              ind "    raise TypeError(" w " + \": expected dict for record " (str (at sch 1)) "\")\n"
-              (py-enc-fields (at sch 2) 0 v w ind nil nil)))
-        ((equal k "tuple")
-         ;; Tuple storage directly, so a named tuple works and an overridden __len__ or
-         ;; __getitem__ can't show one tuple and encode another. An optional field still
-         ;; owns its position, so None is how a caller says it's absent.
-         (cat ind "if not isinstance(" v ", tuple):\n"
-              ind "    raise TypeError(" w " + \": expected tuple for tuple " (str (at sch 1)) "\")\n"
-              ind "if tuple.__len__(" v ") != " (str (len (at sch 2))) ":\n"
-              ind "    raise TypeError(" w " + \": expected a tuple of " (str (len (at sch 2)))
-              " fields for " (str (at sch 1)) ", got \" + str(tuple.__len__(" v ")))\n"
-              (py-enc-fields (at sch 2) 0 v w ind t nil)))
-        (t ;; record-list, which only ever sits at the top of a schema
-         (cat ind "if not isinstance(" v ", list):\n"
-              ind "    raise TypeError(" w " + \": expected list\")\n"
-              ind v "_n = len(" v ")  # length snapshot; elements are read once each below\n"
-              ind "if " v "_n > _AM_COUNT:\n"
-              ind "    raise OverflowError(" w " + \": list exceeds ABI cap (16777216 records or tuples)\")\n"
-              ind "out += _am_q(" v "_n)\n"
-              ind "for " v "_i in range(" v "_n):\n"
-              ind "    " v "_e = " v "[" v "_i]\n"
-              (py-enc (at sch 1) (cat v "_e")
-                      (cat w " + \"[\" + str(" v "_i) + \"]\"") (cat ind "    ")))))))
-
-  ;; Python statements that check or build record or tuple fields from i on.
-  (def- py-dec-fields ((fs any) (i i64) (r str) (ind str) (build bool) (acc (list str))) -> str
-    (if (fx>= i (len fs))
-      (join-rev acc)
-      (py-dec-fields fs (fx+ i 1) r ind build
-        (cons (py-dec (at (at fs i) 1) (cat r "_" (str i)) ind build) acc))))
-
-  ;; A dict or tuple literal over the field values py-dec-fields just built, because one
-  ;; literal beats assigning keys one at a time and it reads like the manifest.
-  (def- py-field-literal ((fs any) (i i64) (r str) (tuple-p bool) (acc (list str))) -> str
-    (if (fx>= i (len fs))
-      (let ((body (s/join-nonempty (reverse acc) ", ")))
-        (if tuple-p
-          (cat "(" body (if (fx= (len fs) 1) "," "") ")")
-          (cat "{" body "}")))
-      (py-field-literal fs (fx+ i 1) r tuple-p
-        (cons (if tuple-p
-                (cat r "_" (str i))
-                (cat "\"" (str (at (at fs i) 0)) "\": " r "_" (str i)))
-              acc))))
-
-  ;; Python statements for one pass over a returned tape. The checking pass validates
-  ;; the whole layout and builds nothing: it unpacks only the words that decide the
-  ;; layout, and it proves a string's bytes are UTF-8 without decoding pure ASCII. The
-  ;; building pass can then skip every check, since the buffer is immutable bytes and
-  ;; the first pass already proved this exact layout fits it exactly.
-  (def- py-dec ((sch any) (r str) (ind str) (build bool)) -> str
-    (let ((k (str (at sch 0))))
-      (cond
-        ((equal k "i64")
-         (if build
-           (cat ind r " = _am_unq(buf, p)[0]; p += 8\n")
-           (cat ind "if p + 8 > z:\n"
-                ind "    _am_bad_tape()\n"
-                ind "p += 8\n")))
-        ((equal k "bool")
-         (if build
-           (cat ind r " = _am_unq(buf, p)[0] == 1; p += 8\n")
-           (cat ind r "_t = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_t != 0 and " r "_t != 1:\n"
-                ind "    _am_bad_tape()\n")))
-        ((equal k "f64")
-         (if build
-           (cat ind r " = _am_unf(buf, p)[0]; p += 8\n")
-           (cat ind "if p + 8 > z:\n"
-                ind "    _am_bad_tape()\n"
-                ind "p += 8\n")))
-        ((equal k "str")
-         (if build
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind r " = buf[p:p + " r "_n].decode(\"utf-8\"); p += " r "_n\n")
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_n < 0 or " r "_n > z - p:\n"
-                ind "    _am_bad_tape()\n"
-                ind r "_b = buf[p:p + " r "_n]; p += " r "_n\n"
-                ind "if not " r "_b.isascii():  # ASCII is already UTF-8; decoding it would build a string to throw away\n"
-                ind "    " r "_b.decode(\"utf-8\")  # strict, so invalid bytes raise here\n")))
-        ((equal k "bytes")
-         (if build
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind r " = buf[p:p + " r "_n]; p += " r "_n  # a copy, and never decoded as text\n")
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_n < 0 or " r "_n > z - p:\n"
-                ind "    _am_bad_tape()\n"
-                ind "p += " r "_n\n")))
-        ((equal k "optional")
-         (if build
-           (cat ind r "_t = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_t:\n"
-                (py-dec (at sch 1) r (cat ind "    ") build)
-                ind "else:\n"
-                ind "    " r " = None\n")
-           (cat ind r "_t = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_t == 1:\n"
-                (py-dec (at sch 1) r (cat ind "    ") build)
-                ind "elif " r "_t != 0:\n"
-                ind "    _am_bad_tape()\n")))
-        ((or (equal k "record") (equal k "tuple"))
-         (cat (py-dec-fields (at sch 2) 0 r ind build nil)
-              (if build
-                (cat ind r " = " (py-field-literal (at sch 2) 0 r (equal k "tuple") nil) "\n")
-                "")))
-        (t ;; record-list
-         (if build
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind r " = []; " r "_a = " r ".append\n"
-                ind "for " r "_i in range(" r "_n):\n"
-                (py-dec (at sch 1) (cat r "_e") (cat ind "    ") build)
-                ind "    " r "_a(" r "_e)\n")
-           (cat ind r "_n = _am_unq(buf, p)[0]; p += 8\n"
-                ind "if " r "_n < 0 or " r "_n > _AM_COUNT:\n"
-                ind "    _am_bad_tape()\n"
-                ind "for " r "_i in range(" r "_n):\n"
-                (py-dec (at sch 1) (cat r "_e") (cat ind "    ") build)))))))
-
-  ;; Encoder functions for the schema parameters among ps, named by export and parameter.
-  (def- py-encoders ((ps (list sp/ParamSpec)) (i i64) (j i64) (acc (list str))) -> str
-    (if (null ps)
-      (join-rev acc)
-      (let* ((p0 (car ps))
-             (detail (sp/paramspec-detail p0))
-             (fn (if (fx> (len detail) 0)
-                   (cat "def _am_e" (str i) "_" (str j) "(v):\n"
-                        "    out = bytearray()\n"
-                        (py-enc (decode-schema detail) "v"
-                                (cat "\"" (sp/paramspec-name p0) "\"") "    ")
-                        "    if len(out) > _AM_CAP:\n"
-                        "        raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-                        "    return bytes(out)\n")
-                   "")))
-        (py-encoders (cdr ps) i (fx+ j 1) (cons fn acc)))))
-
-  ;; Native call arguments for ps, where j counts parameters and at counts host arguments.
-  (def- py-call-args ((ps (list sp/ParamSpec)) (i i64) (j i64) (at i64) (acc (list str))) -> str
-    (if (null ps)
-      (s/join-nonempty (reverse acc) ", ")
-      (let* ((p0 (car ps))
-             (ty (sp/paramspec-ty p0))
-             (nm (sp/paramspec-name p0))
-             (arg (cond
-                    ((equal ty "substr")
-                     (cat "_am_substr_tape(args[" (str at) "], args[" (str (fx+ at 1))
-                          "], args[" (str (fx+ at 2)) "], \"" nm "\")"))
-                    ((equal ty "match")
-                     (cat "_am_match_tape(args[" (str at) "], \"" nm "\")"))
-                    ((fx> (len (sp/paramspec-detail p0)) 0)
-                     (cat "_am_e" (str i) "_" (str j) "(args[" (str at) "])"))
-                    (t (cat "args[" (str at) "]")))))
-        (py-call-args (cdr ps) i (fx+ j 1)
-                      (fx+ at (if (equal ty "substr") 3 1)) (cons arg acc)))))
-
-  ;; One export's Python encoders, decoder, and wrapper. The wrapper keeps *args and the
-  ;; exact arity message the native functions use, then calls the kernel directly.
-  (def- py-export ((f sp/FnSpec) (i i64)) -> str
-    (let* ((nm (sp/fnspec-host-name f))
-           (ret (sp/fnspec-ret-detail f))
-           (call (cat "fn(" (py-call-args (sp/fnspec-params f) i 0 0 nil) ")"))
-           (want (arg-count (sp/fnspec-params f) 0)))
-      (cat "# " nm ": generated from the manifest schema, so this is the contract as code.\n"
-           (py-encoders (sp/fnspec-params f) i 0 nil)
-           (if (fx> (len ret) 0)
-             (cat "def _am_d" (str i) "(buf):\n"
-                  "    # Validate the whole tape first, and build nothing yet. A word read past the\n"
-                  "    # end raises struct.error, and lengths and counts are checked against what\n"
-                  "    # remains. The cursor must land exactly on the end, and only then does the\n"
-                  "    # second pass build host values.\n"
-                  "    z = len(buf); p = 0\n"
-                  "    try:\n"
-                  (py-dec (decode-schema ret) "r" "        " nil)
-                  "    except _am_struct.error:\n"
-                  "        _am_bad_tape()\n"
-                  "    if p != z:\n"
-                  "        _am_bad_tape()\n"
-                  "    p = 0\n"
-                  (py-dec (decode-schema ret) "r" "    " t)
-                  "    return r\n")
-             "")
-           "def _am_w" (str i) "(fn):\n"
-           "    def _wrapped(*args):\n"
-           "        if len(args) != " (str want) ":\n"
-           "            raise TypeError(\"" nm "() takes exactly " (str want)
-           " argument(s), got \" + str(len(args)))\n"
-           "        return " (if (fx> (len ret) 0) (cat "_am_d" (str i) "(" call ")") call) "\n"
-           "    _wrapped.__name__ = \"" nm "\"\n"
-           "    return _wrapped\n")))
-
-  ;; Generated Python code for every data export, keeping export indexes stable.
-  (def- py-exports ((fs (list sp/FnSpec)) (i i64) (acc (list str))) -> str
-    (if (null fs)
-      (join-rev acc)
-      (py-exports (cdr fs) (fx+ i 1)
-        (cons (if (sp/fn-has-data-p (car fs)) (py-export (car fs) i) "") acc))))
-
   ;; Entries mapping data export names to their generated wrappers.
   (def- wrap-entries ((fs (list sp/FnSpec)) (i i64) (prefix str) (acc (list str))) -> str
     (if (null fs)
@@ -382,100 +111,6 @@
         (if (sp/fn-has-data-p (car fs))
           (cons (cat "\"" (sp/fnspec-host-name (car fs)) "\": " prefix (str i)) acc)
           acc))))
-
-  ;; Shared Python helpers the generated schemas still need: ranges and match tapes, whose
-  ;; shapes the manifest doesn't declare, plus the word packers every schema uses.
-  (def- py-helpers () -> str
-    (cat
-      "# Data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
-      "# The generator wrote one encoder and decoder per manifest schema below, because\n"
-      "# interpreting a schema per field was where the pilots' time went. Snapshots still\n"
-      "# read every declared field once, and a returned tape is still validated whole\n"
-      "# before any host value is built.\n"
-      "import re as _am_re\n"
-      "import struct as _am_struct\n"
-      "_AM_CAP = 268435456\n"
-      "_AM_COUNT = 16777216\n"
-      "_am_q = _am_struct.Struct(\"<q\").pack\n"
-      "_am_unq = _am_struct.Struct(\"<q\").unpack_from\n"
-      "_am_pd = _am_struct.Struct(\"<d\").pack\n"
-      "_am_unf = _am_struct.Struct(\"<d\").unpack_from\n"
-      "_AM_ZERO = _am_q(0); _AM_ONE = _am_q(1); _AM_NEG = _am_q(-1)\n"
-      "def _am_bad_tape():\n"
-      "    raise RuntimeError(\"kernel returned a malformed data tape\")\n"
-      "def _am_substr(v, lo, hi, where):\n"
-      "    if not isinstance(v, str):\n"
-      "        raise TypeError(where + \": expected str\")\n"
-      "    if (isinstance(lo, bool) or not isinstance(lo, int)\n"
-      "            or isinstance(hi, bool) or not isinstance(hi, int)):\n"
-      "        raise TypeError(where + \": substring offsets must be int codepoint indices\")\n"
-      "    n = str.__len__(v)\n"
-      "    if lo < 0 or hi < lo or hi > n:\n"
-      "        raise IndexError(where + \": substring range [\" + str(lo) + \", \" + str(hi) + \") is outside a string of \" + str(n) + \" codepoints (offsets are codepoints, negative indices are not accepted, and ranges are not clamped)\")\n"
-      "    # str.__getitem__ keeps a subclass from redefining slicing; a lone\n"
-      "    # surrogate inside the range raises UnicodeEncodeError here, while one\n"
-      "    # outside the range is never looked at.\n"
-      "    return lo, hi - lo, str.encode(str.__getitem__(v, slice(lo, hi)), \"utf-8\")\n"
-      "def _am_substr_tape(v, lo, hi, where):\n"
-      "    base, hlen, bs = _am_substr(v, lo, hi, where)\n"
-      "    if len(bs) + 16 > _AM_CAP:\n"
-      "        raise OverflowError(where + \": substring exceeds ABI cap (256 MiB)\")\n"
-      "    return _am_q(base) + _am_q(hlen) + bs\n"
-      "def _am_put_substr(out, v, where):\n"
-      "    if type(v) is not tuple or len(v) != 3:\n"
-      "        raise TypeError(where + \": expected a (string, start, end) tuple\")\n"
-      "    base, hlen, bs = _am_substr(v[0], v[1], v[2], where)\n"
-      "    if len(out) + 24 + len(bs) > _AM_CAP:\n"
-      "        raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-      "    out += _am_q(base); out += _am_q(hlen); out += _am_q(len(bs)); out += bs\n"))
-
-  ;; The match tape writer. A pattern's group names never change, so the last pattern's
-  ;; encoded name fragments are worth keeping; everything about the match itself is
-  ;; still read once per call, because that's the caller's data rather than the pattern's.
-  (def- py-match-helper () -> str
-    (cat
-      "_AM_MATCH_NAMES = (None, ())\n"
-      "_am_4q = _am_struct.Struct(\"<4q\").pack\n"
-      "_am_2q = _am_struct.Struct(\"<2q\").pack\n"
-      "def _am_match_tape(v, where):\n"
-      "    global _AM_MATCH_NAMES\n"
-      "    if v is None:\n"
-      "        return _AM_ZERO\n"
-      "    if not isinstance(v, _am_re.Match):\n"
-      "        raise TypeError(where + \": expected re.Match or None (run the host regex first)\")\n"
-      "    regs = v.regs; subject = v.string; pos = v.pos; endpos = v.endpos; pattern = v.re\n"
-      "    if not isinstance(subject, str):\n"
-      "        raise TypeError(where + \": match subject must be str, not bytes\")\n"
-      "    cached = _AM_MATCH_NAMES  # one tuple, replaced whole, so threads can't see half a cache\n"
-      "    if cached[0] is pattern:\n"
-      "        names = cached[1]\n"
-      "    else:\n"
-      "        plain = [\"\"] * (pattern.groups + 1)\n"
-      "        for nm, i in pattern.groupindex.items():\n"
-      "            plain[i] = nm\n"
-      "        names = tuple(_am_q(len(b)) + b for b in (str.encode(nm, \"utf-8\") for nm in plain))\n"
-      "        _AM_MATCH_NAMES = (pattern, names)\n"
-      "    out = bytearray(_am_4q(1, pos, endpos, len(regs)))\n"
-      "    for i in range(len(regs)):\n"
-      "        lo, hi = regs[i]\n"
-      "        out += _am_2q(lo, hi); out += names[i]\n"
-      "        if lo < 0:\n"
-      "            out += _AM_NEG\n"
-      "        else:\n"
-      "            bs = str.encode(str.__getitem__(subject, slice(lo, hi)), \"utf-8\")\n"
-      "            if len(out) + 8 + len(bs) > _AM_CAP:\n"
-      "                raise OverflowError(\"data tape exceeds ABI cap (256 MiB)\")\n"
-      "            out += _am_q(len(bs)); out += bs\n"
-      "    return bytes(out)\n"))
-
-  ;; Generated Python data code, whole: shared helpers, then a schema's worth of code
-  ;; per data export in spec, and the name table the bindings pick wrappers from.
-  (def py-data-runtime ((spec sp/SliceSpec)) -> str
-    (let ((fs (sp/slicespec-exports spec)))
-      (cat (py-helpers) (py-match-helper) (py-exports fs 0 nil)
-           "_AM_WRAPS = {" (wrap-entries fs 0 "_am_w" nil) "}\n"
-           "def _am_wrap(fn, name):\n"
-           "    return _AM_WRAPS[name](fn)\n\n")))
 
   ;; JavaScript statements that read and encode record or tuple fields from i on, one
   ;; read per field, getters included, with field names built only on the error path.
@@ -499,8 +134,8 @@
         (js-enc-fields fs (fx+ i 1) v w ind tuple-p
           (cons (cat read (js-enc fsch fv fw ind)) acc)))))
 
-  ;; JavaScript statements that encode v under schema sch into w[riter]. As in Python,
-  ;; the schema decides the statements in the generator rather than at call time.
+  ;; JavaScript statements that encode v under schema sch into w[riter]. As in the
+  ;; native bridges, the schema decides the statements in the generator rather than at call time.
   (def- js-enc ((sch any) (v str) (w str) (ind str)) -> str
     (let ((k (str (at sch 0))))
       (cond
@@ -569,7 +204,7 @@
               acc))))
 
   ;; JavaScript statements for one pass over a returned tape, under the same contract
-  ;; as Python: the checking pass builds nothing and proves the layout, then the
+  ;; as the native bridges: the checking pass builds nothing and proves the layout, then the
   ;; building pass trusts that proof, since nothing can mutate the buffer between two
   ;; synchronous passes that run no caller code.
   (def- js-dec ((sch any) (r str) (ind str) (build bool)) -> str
@@ -674,7 +309,7 @@
         (js-call-args (cdr ps) i (fx+ j 1)
                       (fx+ at (if (equal ty "substr") 3 1)) (cons arg acc)))))
 
-  ;; One export's JavaScript encoders, decoder, and wrapper, shared by Node and Wasm.
+  ;; One export's JavaScript encoders, decoder, and wrapper, for the Wasm wrapper, the one target without a native bridge.
   (def- js-export ((f sp/FnSpec) (i i64)) -> str
     (let* ((nm (sp/fnspec-host-name f))
            (ret (sp/fnspec-ret-detail f))
@@ -717,7 +352,7 @@
   ;; keeps ordinary lengths and integers out of BigInt entirely.
   (def- js-helpers-p1 () -> str
     (cat
-      "// Data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
+      "// Wasm data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
       "// The generator wrote one encoder and decoder per manifest schema below, because\n"
       "// interpreting a schema per field was where the pilots' time went. Snapshots still\n"
       "// read every declared field once, and a returned tape is still validated whole\n"
@@ -868,7 +503,7 @@
       "  return w.b.slice(0, w.n);\n"
       "}\n"))
 
-  ;; Generated JavaScript data code, whole, shared by the Node and Wasm wrappers.
+  ;; Generated JavaScript data code, whole, for Wasm alone, since Node reads values in its addon.
   (def js-data-runtime ((spec sp/SliceSpec)) -> str
     (let ((fs (sp/slicespec-exports spec)))
       (cat (js-helpers-p1) (js-helpers-p2) (js-match-helper) (js-exports fs 0 nil)

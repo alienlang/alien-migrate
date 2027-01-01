@@ -60,6 +60,9 @@ Core design goals:
     arrays, or either host used names. Python records still carry a
     deliberately bland `dict[str, object]` stub, where tuple stubs and
     TypeScript declarations spell out their fields.
+    The Python and Node bridges carry the per-schema codec in generated
+    Alien-S, so their wrappers don't walk host values, while Wasm keeps the
+    generated JavaScript codec for want of a native bridge.
     `docs/abi.md` starts with the supported scope, because data boundaries
     aren't host objects.
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /

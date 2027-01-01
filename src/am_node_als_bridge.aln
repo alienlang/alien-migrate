@@ -5,6 +5,8 @@
   (export emit-node-als-bridge node-bridge-needs-fp-p)
   (import str :as s)
   (import am_spec :as sp)
+  (import am_data_als :as da)
+  (import am_node_data_als :as ndc)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -58,6 +60,7 @@
   ;; True when compiling the generated .als N-API bridge requires --allow-fp-simd.
   (def node-bridge-needs-fp-p ((spec sp/SliceSpec)) -> bool
     (or (sp/slicespec-allow-fp-simd spec)
+        (da/data-needs-fp-p spec)
         (exports-use-fp-p (sp/slicespec-exports spec))))
 
   ;; True when parameter type ty acquires a TypedArray/Buffer backing pointer.
@@ -215,7 +218,7 @@
                     ((or (equal ty "f32") (equal ty "f64")) (cat "expected number for '" pnm "'"))
                     ((equal ty "bool") (cat "expected boolean for '" pnm "'"))
                     ((equal ty "str") (cat "expected string for '" pnm "'"))
-                    ((sp/data-param-p ty) (cat "expected generated data tape for '" pnm "'"))
+                    ((sp/data-param-p ty) (cat "expected a data value for '" pnm "'"))
                     ((equal ty "str-list") (cat "expected string[] for '" pnm "'"))
                     ((or (equal ty "bytes") (equal ty "mut-bytes"))
                      (cat "expected Buffer or Uint8Array/Int8Array for '" pnm "'"))
@@ -239,7 +242,7 @@
              (cnm (sp/fnspec-c-name f))
              (dpnm (als-escape (short-diag-name pnm)))
              (dcnm (als-escape (short-diag-name cnm)))
-             (nargs (len (sp/fnspec-params f)))
+             (nargs (da/host-arg-count (sp/fnspec-params f) 0))
              (a1 (cons (cat "(const-cstr am_fn_nm_" si " \"" (als-escape pnm) "\")\n") acc))
              (a2 (cons (cat "(const-cstr am_e_argc_" si " \"" dpnm
                             "() takes exactly " (str nargs) " argument(s), got \")\n") a1))
@@ -485,16 +488,6 @@
       "  (if (= (call-leaf am-js-lone-surr env val) 0) (return 1))\n"
       "  (return (call-leaf am-throw env 2 am_e_lone_surr)))\n"
       "\n"
-      "(const-cstr am_e_data_tape \"generated data tape is malformed\")\n"
-      "\n"
-      "(def- am-word-at ((addr i64) (off i64)) -> i64\n"
-      "  (let ((s (slice u8) (slice-from-addr addr (+ off 8))))\n"
-      "    (let ((v i64 0) (i i64 0))\n"
-      "      (while (< i 8)\n"
-      "        (set! v (bit-or v (shl (at s (+ off i)) (* i 8))))\n"
-      "        (set! i (+ i 1)))\n"
-      "      (return v))))\n"
-      "\n"
       "(def- am-get-str-list ((env i64) (obj i64) (out4 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
       "  (alloca-fixed fl (array u8 1) :align 1\n"
       "    (alloca-fixed ln (array u32 1) :align 4\n"
@@ -643,7 +636,7 @@
         (fmt-kcall-args (cdr ps) (fx+ idx 1) (cons frag acc)))))
 
   ;; Emits Node-API boxing for one output-buffer result, checking status and UTF-8 fail-closed.
-  (def- emit-napi-outbuf-box ((f sp/FnSpec) (ptr-e str) (len-e str)) -> str
+  (def- emit-napi-outbuf-box ((f sp/FnSpec) (si str) (ptr-e str) (len-e str)) -> str
     (let ((ret (sp/fnspec-ret f)))
       (cond
         ((equal ret "str-list-out")
@@ -656,6 +649,8 @@
               "  (call-leaf am-throw env 1 am_e_utf8)\n"
               "  (if (!= (np_mk_str_utf8 env " ptr-e " " len-e " am_outp) 0)\n"
               "    (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box))))"))
+        ((sp/data-ret-p ret)
+         (cat "(call-leaf am_dd_" si " env " ptr-e " " len-e " am_outp)"))
         (t
          (cat "(if (!= (np_mk_buf_copy env " len-e " " ptr-e " 0 am_outp) 0)\n"
               "  (progn (ptr-put-i64! am_outp 0 0) (call-leaf am-throw env 0 am_e_box)))")))))
@@ -677,8 +672,8 @@
            (spilled (fx>= (int-words (sp/fnspec-params f) 0) 6))
            (c1-args (if (fx> (len args) 0) (cat args " am_ob 2048") "am_ob 2048"))
            (c2-args (if (fx> (len args) 0) (cat args " am_hb am_need") "am_hb am_need"))
-           (box1 (emit-napi-outbuf-box f "am_ob" "am_res"))
-           (box2 (emit-napi-outbuf-box f "am_hb" "am_res2"))
+           (box1 (emit-napi-outbuf-box f si "am_ob" "am_res"))
+           (box2 (emit-napi-outbuf-box f si "am_hb" "am_res2"))
            (handle2 (wrap-unchanged unch-idx "am_res2"
                       (cat "(if (< am_res2 0) (call-leaf am-throw-i64 env " ek " am_e_ret_" si " am_res2)\n"
                            "  (if (> am_res2 am_need) (call-leaf am-throw env 0 am_e_out_retry)\n"
@@ -849,24 +844,26 @@
                 "      (np_free (ptr-load-i64 lh_" si " 0))\n"
                 "      (np_free (ptr-load-i64 lh_" si " 2)))))"))
           ((sp/data-param-p ty)
-           ;; The generated wrapper made this tape; substr unpacks its 16-byte
-           ;; range header here so the kernel gets text, base, and host length.
-           (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
-                "  (if (!= (call-leaf am-get-bytes-arg env a_" si " bi_" si " " emsg ") 0)\n"
-                (if (equal ty "substr")
-                  (cat "    (let* ((tl_" si " i64 (ptr-load-i64 bi_" si " 1))\n"
-                       "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0)))\n"
-                       "      (if (< tl_" si " 16)\n"
-                       "        (call-leaf am-throw env 0 am_e_data_tape)\n"
-                       "        (let* ((l_" si " i64 (- tl_" si " 16))\n"
-                       "               (p_" si " i64 (if (> l_" si " 0) (+ rp_" si " 16) (load-u64 am_g_empty_ptr 0)))\n"
-                       "               (b_" si " i64 (call-leaf am-word-at rp_" si " 0))\n"
-                       "               (h_" si " i64 (call-leaf am-word-at rp_" si " 8)))\n"
-                       "          " rest ")))))")
-                  (cat "    (let* ((l_" si " i64 (ptr-load-i64 bi_" si " 1))\n"
-                       "           (rp_" si " i64 (ptr-load-i64 bi_" si " 0))\n"
-                       "           (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_empty_ptr 0))))\n"
-                       "      " rest ")))"))))
+           ;; The codec reads the caller's own value and hands back a tape the addon owns,
+           ;; so the kernel sees exactly the layout it always saw and the free below runs
+           ;; on every path, a spilled heap output buffer included.
+           (if (equal ty "substr")
+             (cat "(alloca-fixed lh_" si " (array i64 4) :align 8\n"
+                  "  (if (!= (call-leaf am_de_" fn-si "_" si " env a_" si " a_" si "_b a_" si "_e lh_" si ") 0)\n"
+                  "    (progn\n"
+                  "      (let* ((p_" si " i64 (ptr-load-i64 lh_" si " 0))\n"
+                  "             (l_" si " i64 (ptr-load-i64 lh_" si " 1))\n"
+                  "             (b_" si " i64 (ptr-load-i64 lh_" si " 2))\n"
+                  "             (h_" si " i64 (ptr-load-i64 lh_" si " 3)))\n"
+                  "        " rest ")\n"
+                  "      (np_free (ptr-load-i64 lh_" si " 0)))))")
+             (cat "(alloca-fixed lh_" si " (array i64 2) :align 8\n"
+                  "  (if (!= (call-leaf am_de_" fn-si "_" si " env a_" si " lh_" si ") 0)\n"
+                  "    (progn\n"
+                  "      (let* ((p_" si " i64 (ptr-load-i64 lh_" si " 0))\n"
+                  "             (l_" si " i64 (ptr-load-i64 lh_" si " 1)))\n"
+                  "        " rest ")\n"
+                  "      (np_free (ptr-load-i64 lh_" si " 0)))))")))
           ((or (equal ty "bytes") (equal ty "mut-bytes"))
            (cat "(alloca-fixed bi_" si " (array i64 2) :align 8\n"
                 "  (if (!= (call-leaf am-get-bytes-arg env a_" si " bi_" si " " emsg ") 0)\n"
@@ -892,12 +889,19 @@
                   "      " rest ")))")))
           (t rest)))))
 
-  ;; Emits let* bindings loading argv[0..n-1] into locals a_0..a_{n-1}.
-  (def- emit-arg-loads ((n i64) (i i64) (acc (list str))) -> str
-    (if (fx>= i n)
+  ;; Emits let* bindings for the host arguments ps takes, counting from parameter idx and
+  ;; host argument at. A substring binds its string and both offsets beside it.
+  (def- emit-arg-loads ((ps (list sp/ParamSpec)) (idx i64) (at i64) (acc (list str))) -> str
+    (if (null ps)
       (s/join-nonempty (reverse acc) " ")
-      (emit-arg-loads n (fx+ i 1)
-        (cons (cat "(a_" (str i) " i64 (ptr-load-u64 am_argv " (str i) "))") acc))))
+      (let* ((si (str idx))
+             (sub (equal (sp/paramspec-ty (car ps)) "substr"))
+             (frag (cat "(a_" si " i64 (ptr-load-u64 am_argv " (str at) "))"
+                        (if sub
+                          (cat " (a_" si "_b i64 (ptr-load-u64 am_argv " (str (fx+ at 1)) "))"
+                               " (a_" si "_e i64 (ptr-load-u64 am_argv " (str (fx+ at 2)) "))")
+                          ""))))
+        (emit-arg-loads (cdr ps) (fx+ idx 1) (fx+ at (if sub 3 1)) (cons frag acc)))))
 
   ;; True when buffer type ty is mutable.
   (def- mut-buf-param-p ((ty str)) -> bool
@@ -945,13 +949,13 @@
         (cat "(def- am_napifn_" si " ((env i64) (info i64)) -> i64\n"
              "  (return (am_ncust_" si " env info)))\n\n")
         (let* ((ps (sp/fnspec-params f))
-               (n (len ps))
+               (n (da/host-arg-count ps 0))
                (cap (fx+ n 1))
                (kbody (wrap-buf-overlaps (collect-buf-params ps 0 nil) (emit-kernel-call-body f idx mode)))
                (nested (emit-nested-params si ps 0 mode kbody))
                (body (if (fx= n 0)
                        nested
-                       (cat "(let* (" (emit-arg-loads n 0 nil) ")\n  " nested ")"))))
+                       (cat "(let* (" (emit-arg-loads ps 0 0 nil) ")\n  " nested ")"))))
           (cat "(def- am_napifn_" si " ((env i64) (info i64)) -> i64\n"
                "  (alloca-fixed am_argc (array i64 1) :align 8\n"
                "    (alloca-fixed am_argv (array u64 " (str cap) ") :align 8\n"
@@ -1010,7 +1014,8 @@
                           (emit-helpers-str-list)
                           (emit-helpers-out-layouts))
                      a3))
-           (a5 (emit-all-napifns fs 0 mode a4))
+           (a45 (cons (ndc/node-codec-als spec) a4))
+           (a5 (emit-all-napifns fs 0 mode a45))
            (a6 (cons (cat "(def am_napi_api_ver () -> i32\n"
                           "  (attrs (link-name \"node_api_module_get_api_version_v1\"))\n"
                           "  (return 8))\n\n"

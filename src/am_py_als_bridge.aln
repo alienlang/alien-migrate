@@ -5,6 +5,8 @@
   (export emit-als-bridge als-bridge-needs-fp-p)
   (import str :as s)
   (import am_spec :as sp)
+  (import am_data_als :as da)
+  (import am_py_data_als :as pdc)
 
   ;; Appends a forward list of string fragments into one !strbuf in O(N).
   (def- push-parts-loop ((xs (list str)) (sb !strbuf)) -> str
@@ -64,6 +66,7 @@
   ;; True when compiling the generated .als bridge requires --allow-fp-simd.
   (def als-bridge-needs-fp-p ((spec sp/SliceSpec)) -> bool
     (or (sp/slicespec-allow-fp-simd spec)
+        (da/data-needs-fp-p spec)
         (exports-use-fp-p (sp/slicespec-exports spec))))
 
   ;; True when parameter type ty acquires a CPython Py_buffer view.
@@ -235,9 +238,6 @@
                  ((equal ty "str")
                   (cons (cat "(const-cstr am_es_" si "_" sj
                              " \"expected str for parameter '" pnm "'\")\n") acc))
-                 ((sp/data-param-p ty)
-                  (cons (cat "(const-cstr am_eb_" si "_" sj
-                             " \"expected generated data tape for '" pnm "'\")\n") acc))
                  ((equal ty "str-list")
                   (cons (cat "(const-cstr am_el_" si "_" sj
                              " \"expected list[str] for parameter '" pnm "'\")\n") acc))
@@ -273,7 +273,7 @@
              (dpnm (als-escape (short-diag-name pnm)))
              (dcnm (als-escape (short-diag-name cnm)))
              (doc (sp/fnspec-doc f))
-             (nargs (len (sp/fnspec-params f)))
+             (nargs (da/host-arg-count (sp/fnspec-params f) 0))
              (a1 (cons (emit-static-cstr (cat "am_s_mn_" si) pnm) acc))
              (a2 (if (fx> (len doc) 0)
                    (cons (emit-static-cstr (cat "am_s_md_" si) doc) a1)
@@ -445,16 +445,6 @@
       "      (set! i (+ i 1)))\n"
       "    (return v)))\n"
       "\n"
-      "(const-cstr am_e_data_tape \"generated data tape is malformed\")\n"
-      "\n"
-      "(def- am-word-at ((addr i64) (off i64)) -> i64\n"
-      "  (let ((s (slice u8) (slice-from-addr addr (+ off 8))))\n"
-      "    (let ((v i64 0) (i i64 0))\n"
-      "      (while (< i 8)\n"
-      "        (set! v (bit-or v (shl (at s (+ off i)) (* i 8))))\n"
-      "        (set! i (+ i 1)))\n"
-      "      (return v))))\n"
-      "\n"
       "(def- am-get-str-list ((obj i64) (out4 (ptr i64 mut) :borrowed) (msg (slice u8))) -> i64\n"
       "  (if (= (call-leaf am-is-list obj) 0)\n"
       "    (return (call-leaf am-set-exc (extern-addr am_exc_type) msg)))\n"
@@ -560,6 +550,7 @@
       "          (return tup))))))\n"))
 
   ;; Builds safe GIL-release condition: true only when all buffer params are exact immutable bytes.
+  ;; Data tapes are the bridge's own allocations by then, so they need no condition at all.
   (def- gil-imm-cond ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
     (if (null ps)
       (cond
@@ -568,7 +559,7 @@
         (t (cat "(and " (s/join-nonempty (reverse acc) " ") ")")))
       (let ((ty (sp/paramspec-ty (car ps))))
         (cond
-          ((or (equal ty "bytes") (sp/data-param-p ty))
+          ((equal ty "bytes")
            (gil-imm-cond (cdr ps) (fx+ idx 1)
              (cons (cat "(!= (call-leaf am-is-bytes-exact a_" (str idx) ") 0)") acc)))
           ((buf-param-p ty) "nil")
@@ -600,7 +591,7 @@
        (cat "(if " imm " (let ((am_ts i64 (py_gil_save))) " stmt " (py_gil_restore am_ts)) " stmt ")"))))
 
   ;; Emits the boxing statement for one output-buffer result held in buf with length res.
-  (def- emit-outbuf-box ((f sp/FnSpec) (buf str) (res str)) -> str
+  (def- emit-outbuf-box ((f sp/FnSpec) (si str) (buf str) (res str)) -> str
     (let ((ret (sp/fnspec-ret f)))
       (cond
         ((equal ret "str-list-out")
@@ -609,6 +600,8 @@
          (cat "(set! am_out (call-leaf am-mk-pair " buf " " res " "
               (pair-kind (sp/fnspec-ret-a f)) " " (pair-kind (sp/fnspec-ret-b f)) "))"))
         ((equal ret "str-out") (cat "(set! am_out (py_utf8_from_sn " buf " " res "))"))
+        ((sp/data-ret-p ret)
+         (cat "(set! am_out (call-leaf am_dd_" si " am_ds " buf " " res "))"))
         (t (cat "(set! am_out (py_bytes_from_sn " buf " " res "))")))))
 
   ;; Wraps core result handling with the opt-in unchanged signal: -1 returns the original str object.
@@ -634,7 +627,7 @@
            (handle2 (wrap-unchanged unch-idx "am_res2"
                       (cat "(if (< am_res2 0) (call-leaf am-set-exc-i64 (extern-addr " exc-nm ") am_e_ret_" si " am_res2)\n"
                            "  (if (> am_res2 am_need) (call-leaf am-set-exc (extern-addr am_exc_runtime) am_e_out_retry)\n"
-                           "    " (emit-outbuf-box f "am_hb" "am_res2") "))")))
+                           "    " (emit-outbuf-box f si "am_hb" "am_res2") "))")))
            (post2 (if (equal mode "alien-lib")
                     (cat "(let ((am_ep2 i64 (am_lib_last_err)))\n"
                          "  (if (!= (call-leaf am-cstr-nonempty am_ep2) 0)\n"
@@ -650,7 +643,7 @@
                   "      (progn (let ((am_res2 i64 0)) " run2 " " post2 ") (py_mem_free (ptr-addr am_hb))))))"))
            (handle1 (wrap-unchanged unch-idx "am_res"
                       (cat "(if (< am_res 0) (call-leaf am-set-exc-i64 (extern-addr " exc-nm ") am_e_ret_" si " am_res)\n"
-                           "  (if (<= am_res 2048) " (emit-outbuf-box f "am_ob" "am_res") "\n"
+                           "  (if (<= am_res 2048) " (emit-outbuf-box f si "am_ob" "am_res") "\n"
                            "    " retry-branch "))")))
            (post1 (if (equal mode "alien-lib")
                     (cat "(let ((am_ep i64 (am_lib_last_err)))\n"
@@ -792,27 +785,26 @@
                 "      (py_mem_free (ptr-load-i64 lh_" si " 0))\n"
                 "      (py_mem_free (ptr-load-i64 lh_" si " 2)))))"))
           ((sp/data-param-p ty)
-           ;; The generated wrapper made this tape; substr unpacks its 16-byte
-           ;; range header here so the kernel gets text, base, and host length.
-           (cat "(alloca-fixed vb_" si " PyBuffer :align 8\n"
-                "  (if (= (py_get_buf a_" si " vb_" si " 28) 0)\n"
-                "    (progn\n"
-                "      (if (!= (call-leaf am-chk-bytes vb_" si " am_eb_" fn-si "_" si ") 0)\n"
-                (if (equal ty "substr")
-                  (cat "        (let* ((tl_" si " i64 (field-get PyBuffer len vb_" si "))\n"
-                       "               (rp_" si " i64 (field-get PyBuffer buf vb_" si ")))\n"
-                       "          (if (< tl_" si " 16)\n"
-                       "            (call-leaf am-set-exc (extern-addr am_exc_runtime) am_e_data_tape)\n"
-                       "            (let* ((l_" si " i64 (- tl_" si " 16))\n"
-                       "                   (p_" si " i64 (if (> l_" si " 0) (+ rp_" si " 16) (load-u64 am_g_ptrs 24)))\n"
-                       "                   (b_" si " i64 (call-leaf am-word-at rp_" si " 0))\n"
-                       "                   (h_" si " i64 (call-leaf am-word-at rp_" si " 8)))\n"
-                       "              " rest "))))\n")
-                  (cat "        (let* ((l_" si " i64 (field-get PyBuffer len vb_" si "))\n"
-                       "               (rp_" si " i64 (field-get PyBuffer buf vb_" si "))\n"
-                       "               (p_" si " i64 (if (> l_" si " 0) rp_" si " (load-u64 am_g_ptrs 24))))\n"
-                       "          " rest "))\n"))
-                "      (py_rel_buf vb_" si "))))"))
+           ;; The codec reads the caller's own value and hands back a tape the bridge owns,
+           ;; so the kernel sees exactly the layout it always saw and the free below runs
+           ;; on every path, a spilled heap output buffer included.
+           (if (equal ty "substr")
+             (cat "(alloca-fixed lh_" si " (array i64 4) :align 8\n"
+                  "  (if (!= (call-leaf am_de_" fn-si "_" si " am_ds a_" si " a_" si "_b a_" si "_e lh_" si ") 0)\n"
+                  "    (progn\n"
+                  "      (let* ((p_" si " i64 (ptr-load-i64 lh_" si " 0))\n"
+                  "             (l_" si " i64 (ptr-load-i64 lh_" si " 1))\n"
+                  "             (b_" si " i64 (ptr-load-i64 lh_" si " 2))\n"
+                  "             (h_" si " i64 (ptr-load-i64 lh_" si " 3)))\n"
+                  "        " rest ")\n"
+                  "      (py_mem_free (ptr-load-i64 lh_" si " 0)))))")
+             (cat "(alloca-fixed lh_" si " (array i64 2) :align 8\n"
+                  "  (if (!= (call-leaf am_de_" fn-si "_" si " am_ds a_" si " lh_" si ") 0)\n"
+                  "    (progn\n"
+                  "      (let* ((p_" si " i64 (ptr-load-i64 lh_" si " 0))\n"
+                  "             (l_" si " i64 (ptr-load-i64 lh_" si " 1)))\n"
+                  "        " rest ")\n"
+                  "      (py_mem_free (ptr-load-i64 lh_" si " 0)))))")))
           ((buf-param-p ty)
            (let* ((mut-p (or (equal ty "mut-bytes") (equal ty "mut-f32-slice")
                              (equal ty "mut-f64-slice") (equal ty "mut-i64-slice")))
@@ -840,12 +832,19 @@
                   "      (py_rel_buf vb_" si "))))")))
           (t rest)))))
 
-  ;; Emits let* bindings loading args[0..nargs-1] into locals a_0..a_{n-1}.
-  (def- emit-arg-loads ((n i64) (i i64) (acc (list str))) -> str
-    (if (fx>= i n)
+  ;; Emits let* bindings for the host arguments ps takes, counting from parameter idx and
+  ;; host argument at. A substring binds its string and both offsets beside it.
+  (def- emit-arg-loads ((ps (list sp/ParamSpec)) (idx i64) (at i64) (acc (list str))) -> str
+    (if (null ps)
       (s/join-nonempty (reverse acc) " ")
-      (emit-arg-loads n (fx+ i 1)
-        (cons (cat "(a_" (str i) " i64 (ptr-load-u64 args " (str i) "))") acc))))
+      (let* ((si (str idx))
+             (sub (equal (sp/paramspec-ty (car ps)) "substr"))
+             (frag (cat "(a_" si " i64 (ptr-load-u64 args " (str at) "))"
+                        (if sub
+                          (cat " (a_" si "_b i64 (ptr-load-u64 args " (str (fx+ at 1)) "))"
+                               " (a_" si "_e i64 (ptr-load-u64 args " (str (fx+ at 2)) "))")
+                          ""))))
+        (emit-arg-loads (cdr ps) (fx+ idx 1) (fx+ at (if sub 3 1)) (cons frag acc)))))
 
   ;; True when buffer type ty is mutable.
   (def- mut-buf-param-p ((ty str)) -> bool
@@ -893,12 +892,16 @@
         (cat "(def- am_pyfn_" si " ((self i64) (args (ptr u64)) (nargs i64)) -> i64\n"
              "  (return (am_cust_" si " self args nargs)))\n\n")
         (let* ((ps (sp/fnspec-params f))
-               (n (len ps))
+               (n (da/host-arg-count ps 0))
                (kbody (wrap-buf-overlaps (collect-buf-params ps 0 nil) (emit-kernel-call-body f idx mode)))
                (nested (emit-nested-params si ps 0 mode kbody))
-               (body (if (fx= n 0)
-                       nested
-                       (cat "(let* (" (emit-arg-loads n 0 nil) ")\n  " nested ")"))))
+               (raw (if (fx= n 0)
+                      nested
+                      (cat "(let* (" (emit-arg-loads ps 0 0 nil) ")\n  " nested ")")))
+               (body (if (da/fn-data-p f)
+                       (cat "(let ((am_ds i64 (call-leaf am-d-state self)))\n"
+                            "  (if (!= am_ds 0) " raw "))")
+                       raw)))
           (cat "(def- am_pyfn_" si " ((self i64) (args (ptr u64)) (nargs i64)) -> i64\n"
                "  (if (not (= nargs " (str n) "))\n"
                "    (return (call-leaf am-set-exc-i64 (extern-addr am_exc_type) am_e_argc_" si " nargs)))\n"
@@ -962,7 +965,8 @@
                           (emit-helpers-str-list)
                           (emit-helpers-out-layouts))
                      a4))
-           (a6 (emit-all-pyfns fs 0 mode a5))
+           (a55 (cons (pdc/py-codec-als spec) a5))
+           (a6 (emit-all-pyfns fs 0 mode a55))
            (a7 (cons (cat "(def am_py_init_mod () -> i64\n"
                           "  (attrs (link-name \"PyInit_" ext-mod "\"))\n"
                           (if (equal mode "alien-lib")
@@ -970,11 +974,16 @@
                             ""))
                      a6))
            (a8 (emit-init-methods nfn 0 a7))
+           (dsz (pdc/py-state-size spec))
            (a9 (cons (cat "  (put-u64! am_g_moddef 0 1)\n"
                           "  (put-u64! am_g_moddef 40 (load-u64 am_g_ptrs 0))\n"
                           "  (put-u64! am_g_moddef 48 (load-u64 am_g_ptrs 8))\n"
-                          "  (put-u64! am_g_moddef 56 -1)\n"
+                          "  (put-u64! am_g_moddef 56 " (if (fx= dsz 0) "-1" (str dsz)) ")\n"
                           "  (put-u64! am_g_moddef 64 (load-u64 am_g_ptrs 16))\n"
+                          (if (fx= dsz 0)
+                            ""
+                            (cat "  (put-u64! am_g_moddef 88 (load-u64 am_g_data_cbs 0))\n"
+                                 "  (put-u64! am_g_moddef 96 (load-u64 am_g_data_cbs 8))\n"))
                           "  (return (py_mod_create am_g_moddef 3)))\n")
                      a8)))
       (concat-rev a9))))

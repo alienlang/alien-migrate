@@ -1,0 +1,875 @@
+;;; src/am_py_data_als.aln -- The Python half of the native data codec.
+;;; The bridge reads dicts, tuples, ranges, and matches through CPython's own API and builds
+;;; the result the same way, so the generated .py wrapper doesn't walk a value at all.
+(module am_py_data_als
+  (export py-codec-als py-state-size)
+  (import str :as s)
+  (import am_spec :as sp)
+  (import am_data_als :as da)
+
+  ;; CPython declarations and error text the codec needs beyond the bridge's own.
+  (def- py-decls () -> str
+    (cat
+      "(extern-c py_obj_item ((o i64) (k i64)) -> i64 \"PyObject_GetItem\")\n"
+      "(extern-c py_dict_get_err ((d i64) (k i64)) -> i64 \"PyDict_GetItemWithError\")\n"
+      "(extern-c py_dict_new () -> i64 \"PyDict_New\")\n"
+      "(extern-c py_dict_set ((d i64) (k i64) (v i64)) -> i32 \"PyDict_SetItem\")\n"
+      "(extern-c py_mapping_keys ((o i64)) -> i64 \"PyMapping_Keys\")\n"
+      "(extern-c py_tuple_item ((o i64) (i i64)) -> i64 \"PyTuple_GetItem\")\n"
+      "(extern-c py_tuple_size ((o i64)) -> i64 \"PyTuple_Size\")\n"
+      "(extern-c py_obj_length ((o i64)) -> i64 \"PyObject_Length\")\n"
+      "(extern-c py_long_overflow ((o i64) (ov (ptr i32 mut))) -> i64 \"PyLong_AsLongLongAndOverflow\")\n"
+      "(extern-c py_err_clear () -> void \"PyErr_Clear\")\n"
+      "(extern-c py_err_matches ((e i64)) -> i32 \"PyErr_ExceptionMatches\")\n"
+      "(extern-c py_uni_len ((o i64)) -> i64 \"PyUnicode_GetLength\")\n"
+      "(extern-c py_uni_sub ((o i64) (a i64) (b i64)) -> i64 \"PyUnicode_Substring\")\n"
+      "(extern-c py_uni_from_s ((s (ptr u8))) -> i64 \"PyUnicode_FromString\")\n"
+      "(extern-c py_bytes_sn ((o i64) (p (ptr i64 mut)) (n (ptr i64 mut))) -> i32 \"PyBytes_AsStringAndSize\")\n"
+      "(extern-c py_ba_string ((o i64)) -> i64 \"PyByteArray_AsString\")\n"
+      "(extern-c py_ba_size ((o i64)) -> i64 \"PyByteArray_Size\")\n"
+      "(extern-c py_get_attr ((o i64) (k i64)) -> i64 \"PyObject_GetAttr\")\n"
+      "(extern-c py_get_attr_s ((o i64) (k (ptr u8))) -> i64 \"PyObject_GetAttrString\")\n"
+      "(extern-c py_import_mod ((nm (ptr u8))) -> i64 \"PyImport_ImportModule\")\n"
+      "(extern-c py_mod_state ((m i64)) -> (ptr i64 mut) \"PyModule_GetState\")\n"
+      "(extern-data am_py_long_ty \"PyLong_Type\")\n"
+      "(extern-data am_py_bool_ty \"PyBool_Type\")\n"
+      "(extern-data am_py_float_ty \"PyFloat_Type\")\n"
+      "(extern-data am_py_dict_ty \"PyDict_Type\")\n"
+      "(extern-data am_py_tuple_ty \"PyTuple_Type\")\n"
+      "(extern-data am_py_ba_ty \"PyByteArray_Type\")\n"
+      "(extern-data am_exc_key \"PyExc_KeyError\")\n"
+      "(const-cstr am_d_e_int \": expected int\")\n"
+      "(const-cstr am_d_e_intr \": int is outside the i64 range\")\n"
+      "(const-cstr am_d_e_bool \": expected bool\")\n"
+      "(const-cstr am_d_e_float \": expected float\")\n"
+      "(const-cstr am_d_e_str \": expected str\")\n"
+      "(const-cstr am_d_e_bytes \": expected bytes or bytearray\")\n"
+      "(const-cstr am_d_e_missing \": missing field\")\n"
+      "(const-cstr am_d_e_list \": expected list\")\n"
+      "(const-cstr am_d_e_listcap \": list exceeds ABI cap (16777216 records or tuples)\")\n"
+      "(const-cstr am_d_e_offsets \": substring offsets must be int codepoint indices\")\n"
+      "(const-cstr am_d_e_range_a \": substring range [\")\n"
+      "(const-cstr am_d_e_range_b \", \")\n"
+      "(const-cstr am_d_e_range_c \") is outside a string of \")\n"
+      "(const-cstr am_d_e_range_d \" codepoints (offsets are codepoints, negative indices are not accepted, and ranges are not clamped)\")\n"
+      "(const-cstr am_d_e_range_o \": substring range is outside a string of \")\n"
+      "(const-cstr am_d_e_subtuple \": expected a (string, start, end) tuple\")\n"
+      "(const-cstr am_d_e_subcap \": substring exceeds ABI cap (256 MiB)\")\n"
+      "(const-cstr am_d_e_match \": expected re.Match or None (run the host regex first)\")\n"
+      "(const-cstr am_d_e_matchstr \": match subject must be str, not bytes\")\n"
+      "(const-cstr am_d_e_matchgrp \": match groups and indices disagree\")\n"
+      "(const-cstr am_d_e_state \"data codec module state is missing\")\n"))
+  ;; Type checks and cached keys. Field names live in module state, because creating a
+  ;; Python string per field would cost more than the rest of a small record put together.
+  (def- py-type-helpers () -> str
+    (cat
+      ";; The type object of o, read the same way the bridge's own string check reads it.\n"
+      "(def- am-d-type-of ((o i64)) -> i64\n"
+      "  (let ((os (slice u8) (slice-from-addr o 16)))\n"
+      "    (return (load-u64 os 8))))\n"
+      "\n"
+      ";; True when o is exactly the type at ty, which is the case worth taking a fast path for.\n"
+      "(def- am-d-exact ((o i64) (ty i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-type-of o) ty) (return 1) (return 0)))\n"
+      "\n"
+      ";; True when o is the type at ty or a subclass of it.\n"
+      "(def- am-d-is ((o i64) (ty i64)) -> i64\n"
+      "  (let ((tp i64 (call-leaf am-d-type-of o)))\n"
+      "    (if (= tp ty) (return 1))\n"
+      "    (if (!= (py_type_sub tp ty) 0) (return 1))\n"
+      "    (return 0)))\n"
+      "\n"
+      ";; Cached field name idx from module state at ctx. The module owns the reference, and its\n"
+      ";; clear and free callbacks below are what give it back.\n"
+      "(def- am-d-key-ctx ((ctx i64) (idx i64)) -> i64\n"
+      "  (let ((s (slice u8) (slice-from-addr ctx (+ 16 (* idx 8)))))\n"
+      "    (return (load-u64 s (+ 8 (* idx 8))))))\n"
+      "\n"
+      ";; None, as a new reference the caller owns.\n"
+      "(def- am-d-none () -> i64\n"
+      "  (let ((o i64 (extern-addr am_py_none)))\n"
+      "    (py_inc_ref o)\n"
+      "    (return o)))\n"))
+  ;; Scalar fields. CPython's own conversions raise for lone surrogates and oversized
+  ;; floats, so those errors keep the type and the detail callers already recognize.
+  (def- py-scalar-helpers ((fp bool)) -> str
+    (cat
+      ";; An i64 field: an int or a subclass of one, but never a bool, since a bool isn't a count.\n"
+      "(def- am-d-e-i64 ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (!= (call-leaf am-d-exact v (extern-addr am_py_bool_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_int)))\n"
+      "  (if (= (call-leaf am-d-is v (extern-addr am_py_long_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_int)))\n"
+      "  (let ((x i64 (py_long_as_ll v)))\n"
+      "    (if (!= (py_err_occ) 0)\n"
+      "      (progn\n"
+      "        (py_err_clear)\n"
+      "        (return (call-leaf am-d-err st 2 am_d_e_intr))))\n"
+      "    (return (call-leaf am-d-word-out st x))))\n"
+      "\n"
+      ";; A bool field, which only a real bool satisfies.\n"
+      "(def- am-d-e-bool ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-exact v (extern-addr am_py_bool_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_bool)))\n"
+      "  (return (call-leaf am-d-word-out st (py_long_as_ll v))))\n"
+      (if fp
+        (cat
+          ";; An f64 field. An int crosses as the float it converts to, and an int too large for one\n"
+          ";; keeps CPython's OverflowError rather than becoming an infinity nobody asked for.\n"
+          "(def- am-d-e-f64 ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+          "  (if (and (= (call-leaf am-d-is v (extern-addr am_py_float_ty)) 0)\n"
+          "           (or (!= (call-leaf am-d-exact v (extern-addr am_py_bool_ty)) 0)\n"
+          "               (= (call-leaf am-d-is v (extern-addr am_py_long_ty)) 0)))\n"
+          "    (return (call-leaf am-d-err st 1 am_d_e_float)))\n"
+          "  (let ((x f64 (py_float_as_d v)))\n"
+          "    (if (!= (py_err_occ) 0) (return 0))\n"
+          "    (return (call-leaf am-d-word-out st (f64->bits x)))))\n")
+        "")
+      ";; A string field. CPython hands over its cached UTF-8, so this copies the bytes once, and\n"
+      ";; a lone surrogate raises UnicodeEncodeError from the Unicode API itself.\n"
+      "(def- am-d-e-str ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-is v (extern-addr am_py_unicode_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_str)))\n"
+      "  (alloca-fixed sl (array i64 1) :align 8\n"
+      "    (let ((p i64 (py_utf8_size v sl)))\n"
+      "      (if (= p 0) (return 0))\n"
+      "      (return (call-leaf am-d-put-len st p (ptr-load-i64 sl 0))))))\n"
+      "\n"
+      ";; A bytes field, from the real buffer of a bytes or bytearray. A memoryview doesn't qualify,\n"
+      ";; because a field shouldn't have to guess which view the caller meant.\n"
+      "(def- am-d-e-bytes ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (!= (call-leaf am-d-is v (extern-addr am_py_bytes_ty)) 0)\n"
+      "    (alloca-fixed bn (array i64 1) :align 8\n"
+      "      (alloca-fixed bl (array i64 1) :align 8\n"
+      "        (if (!= (py_bytes_sn v bn bl) 0) (return 0))\n"
+      "        (return (call-leaf am-d-put-len st (ptr-load-i64 bn 0) (ptr-load-i64 bl 0))))))\n"
+      "  (if (= (call-leaf am-d-is v (extern-addr am_py_ba_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_bytes)))\n"
+      "  (let ((n i64 (py_ba_size v)))\n"
+      "    (if (< n 0) (return 0))\n"
+      "    (return (call-leaf am-d-put-len st (if (> n 0) (py_ba_string v) 0) n))))\n"))
+
+  ;; Substring ranges in codepoints. CPython slices the range itself, so text outside it
+  ;; never gets looked at and a lone surrogate inside it still refuses loudly.
+  (def- py-substr-helpers () -> str
+    (cat
+      ";; One substring offset into out[0], with out[1] marking an int too large for an i64.\n"
+      "(def- am-d-py-index ((st (ptr AmDEnc mut) :borrowed) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (or (!= (call-leaf am-d-exact v (extern-addr am_py_bool_ty)) 0)\n"
+      "          (= (call-leaf am-d-is v (extern-addr am_py_long_ty)) 0))\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_offsets)))\n"
+      "  (alloca-fixed ov (array i32 1) :align 4\n"
+      "    (ptr-put-i64! out 0 (py_long_overflow v ov))\n"
+      "    (ptr-put-i64! out 1 (ptr-load-i32 ov 0))\n"
+      "    (if (!= (py_err_occ) 0) (py_err_clear))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; Checks a range and fills out with its base, host length, sliced string, UTF-8, and byte\n"
+      ";; length. The caller owns the sliced string and gives it back once the bytes are copied.\n"
+      "(def- am-d-substr-range ((st (ptr AmDEnc mut) :borrowed) (v i64) (lo-o i64) (hi-o i64)\n"
+      "                         (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (= (call-leaf am-d-is v (extern-addr am_py_unicode_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_str)))\n"
+      "  (alloca-fixed a (array i64 2) :align 8\n"
+      "    (alloca-fixed b (array i64 2) :align 8\n"
+      "      (if (= (call-leaf am-d-py-index st lo-o a) 0) (return 0))\n"
+      "      (if (= (call-leaf am-d-py-index st hi-o b) 0) (return 0))\n"
+      "      (let* ((lo i64 (ptr-load-i64 a 0)) (hi i64 (ptr-load-i64 b 0))\n"
+      "             (n i64 (py_uni_len v)))\n"
+      "        (if (or (!= (ptr-load-i64 a 1) 0) (!= (ptr-load-i64 b 1) 0))\n"
+      "          (progn\n"
+      "            (call-leaf am-d-add st am_d_e_range_o)\n"
+      "            (call-leaf am-d-add-int st n)\n"
+      "            (call-leaf am-d-add st am_d_e_range_d)\n"
+      "            (return (call-leaf am-d-throw st 3))))\n"
+      "        (if (or (< lo 0) (< hi lo) (> hi n))\n"
+      "          (progn\n"
+      "            (call-leaf am-d-add st am_d_e_range_a)\n"
+      "            (call-leaf am-d-add-int st lo)\n"
+      "            (call-leaf am-d-add st am_d_e_range_b)\n"
+      "            (call-leaf am-d-add-int st hi)\n"
+      "            (call-leaf am-d-add st am_d_e_range_c)\n"
+      "            (call-leaf am-d-add-int st n)\n"
+      "            (call-leaf am-d-add st am_d_e_range_d)\n"
+      "            (return (call-leaf am-d-throw st 3))))\n"
+      "        (let ((sub i64 (py_uni_sub v lo hi)))\n"
+      "          (if (= sub 0) (return 0))\n"
+      "          (alloca-fixed sl (array i64 1) :align 8\n"
+      "            (let ((p i64 (py_utf8_size sub sl)))\n"
+      "              (if (= p 0) (progn (py_dec_ref sub) (return 0)))\n"
+      "              (ptr-put-i64! out 0 lo)\n"
+      "              (ptr-put-i64! out 1 (- hi lo))\n"
+      "              (ptr-put-i64! out 2 sub)\n"
+      "              (ptr-put-i64! out 3 p)\n"
+      "              (ptr-put-i64! out 4 (ptr-load-i64 sl 0))\n"
+      "              (return 1))))))))\n"
+      "\n"
+      ";; A substring field: base and host length, then the range's own UTF-8.\n"
+      "(def- am-d-e-substr ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (or (= (call-leaf am-d-exact v (extern-addr am_py_tuple_ty)) 0)\n"
+      "          (!= (py_tuple_size v) 3))\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_subtuple)))\n"
+      "  (alloca-fixed r (array i64 5) :align 8\n"
+      "    (if (= (call-leaf am-d-substr-range st (py_tuple_item v 0) (py_tuple_item v 1)\n"
+      "             (py_tuple_item v 2) r) 0)\n"
+      "      (return 0))\n"
+      "    (let ((ok i64 (call-leaf am-d-grow st (+ (ptr-load-i64 r 4) 24))))\n"
+      "      (if (!= ok 0)\n"
+      "        (progn\n"
+      "          (call-leaf am-d-word-out st (ptr-load-i64 r 0))\n"
+      "          (call-leaf am-d-word-out st (ptr-load-i64 r 1))\n"
+      "          (set! ok (call-leaf am-d-put-len st (ptr-load-i64 r 3) (ptr-load-i64 r 4)))))\n"
+      "      (py_dec_ref (ptr-load-i64 r 2))\n"
+      "      (return ok))))\n"
+      "\n"
+      ";; A substring parameter. The kernel gets the range's bytes beside its base and length, and\n"
+      ";; it never sees the document those offsets came from.\n"
+      "(def- am-d-enc-substr ((ctx i64) (v i64) (lo i64) (hi i64) (out (ptr i64 mut) :borrowed)\n"
+      "                       (seg (slice u8))) -> i64\n"
+      "  (alloca-fixed st AmDEnc :align 8\n"
+      "    (if (= (call-leaf am-d-enc-init st ctx seg) 0)\n"
+      "      (progn (call-leaf am-d-enc-free st) (return 0)))\n"
+      "    (alloca-fixed r (array i64 5) :align 8\n"
+      "      (if (= (call-leaf am-d-substr-range st v lo hi r) 0)\n"
+      "        (progn (call-leaf am-d-enc-free st) (return 0)))\n"
+      "      (let ((ok i64 1))\n"
+      "        (if (> (ptr-load-i64 r 4) 268435440)\n"
+      "          (set! ok (call-leaf am-d-err st 2 am_d_e_subcap))\n"
+      "          (set! ok (call-leaf am-d-put st (ptr-load-i64 r 3) (ptr-load-i64 r 4))))\n"
+      "        (py_dec_ref (ptr-load-i64 r 2))\n"
+      "        (ptr-put-i64! out 2 (ptr-load-i64 r 0))\n"
+      "        (ptr-put-i64! out 3 (ptr-load-i64 r 1))\n"
+      "        (return (call-leaf am-d-enc-end st ok out))))))\n"))
+  ;; Reading containers once. An exact dict or list takes CPython's direct path, and a
+  ;; subclass keeps its own item access, because that's the accessor a caller wrote.
+  (def- py-container-helpers () -> str
+    (cat
+      ";; One declared dict field as a reference the caller owns, or 0 with an error set. Owning it\n"
+      ";; matters: a nested getter can edit its parent while this field is still being encoded.\n"
+      "(def- am-d-dict-field ((st (ptr AmDEnc mut) :borrowed) (v i64) (idx i64) (opt i64)) -> i64\n"
+      "  (let ((k i64 (call-leaf am-d-key-ctx (field-get AmDEnc ctx st) idx)))\n"
+      "    (let ((o i64 0))\n"
+      "      (if (!= (call-leaf am-d-exact v (extern-addr am_py_dict_ty)) 0)\n"
+      "        (progn\n"
+      "          (set! o (py_dict_get_err v k))\n"
+      "          (if (!= o 0) (progn (py_inc_ref o) (return o)))\n"
+      "          (if (!= (py_err_occ) 0) (return 0)))\n"
+      "        (progn\n"
+      "          (set! o (py_obj_item v k))\n"
+      "          (if (!= o 0) (return o))\n"
+      "          (let ((es (slice u8) (slice-from-addr (extern-addr am_exc_key) 8)))\n"
+      "            (if (= (py_err_matches (load-u64 es 0)) 0) (return 0)))\n"
+      "          (py_err_clear)))\n"
+      "      (if (!= opt 0) (return (call-leaf am-d-none)))\n"
+      "      (call-leaf am-d-err st 1 am_d_e_missing)\n"
+      "      (return 0))))\n"
+      "\n"
+      ";; One tuple position from storage, owned by the caller like every other field.\n"
+      "(def- am-d-tuple-item ((v i64) (i i64)) -> i64\n"
+      "  (let ((o i64 (py_tuple_item v i)))\n"
+      "    (if (= o 0) (return 0))\n"
+      "    (py_inc_ref o)\n"
+      "    (return o)))\n"
+      "\n"
+      ";; How many records a list holds, snapshotted before any element is read. A subclass keeps\n"
+      ";; its own length, just as it keeps its own item access below.\n"
+      "(def- am-d-list-count ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-is v (extern-addr am_py_list_ty)) 0)\n"
+      "    (progn (call-leaf am-d-err st 1 am_d_e_list) (return -1)))\n"
+      "  (let ((n i64 (if (!= (call-leaf am-d-exact v (extern-addr am_py_list_ty)) 0)\n"
+      "                 (py_list_size v)\n"
+      "                 (py_obj_length v))))\n"
+      "    (if (< n 0) (return -1))\n"
+      "    (if (> n 16777216)\n"
+      "      (progn (call-leaf am-d-err st 2 am_d_e_listcap) (return -1)))\n"
+      "    (return n)))\n"
+      "\n"
+      ";; One list element, read once and owned by the caller. A list a getter shrank under us\n"
+      ";; raises CPython's IndexError here, which is what indexing it in Python would do.\n"
+      "(def- am-d-list-item ((v i64) (i i64)) -> i64\n"
+      "  (if (!= (call-leaf am-d-exact v (extern-addr am_py_list_ty)) 0)\n"
+      "    (let ((o i64 (py_list_item v i)))\n"
+      "      (if (= o 0) (return 0))\n"
+      "      (py_inc_ref o)\n"
+      "      (return o)))\n"
+      "  (let ((k i64 (py_long_from_ll i)))\n"
+      "    (if (= k 0) (return 0))\n"
+      "    (let ((o i64 (py_obj_item v k)))\n"
+      "      (py_dec_ref k)\n"
+      "      (return o))))\n"))
+  ;; The match tape, with the regex staying on the host. Attributes are read once each and
+  ;; held for the whole encode, so group text can't disagree with the span beside it.
+  (def- py-match-helpers () -> str
+    (cat
+      ";; One attribute of o by cached name, as a reference the caller owns.\n"
+      "(def- am-d-attr ((st (ptr AmDEnc mut) :borrowed) (o i64) (idx i64)) -> i64\n"
+      "  (return (py_get_attr o (call-leaf am-d-key-ctx (field-get AmDEnc ctx st) idx))))\n"
+      "\n"
+      ";; Group names by index, as references the caller gives back with am-d-match-names-free.\n"
+      ";; A pattern's groupindex is a mapping proxy rather than a dict, so its keys come through\n"
+      ";; the mapping protocol and each name is read from it once.\n"
+      "(def- am-d-match-names-free ((names (ptr i64 mut)) (n i64)) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i n)\n"
+      "      (if (!= (ptr-load-i64 names i) 0) (py_dec_ref (ptr-load-i64 names i)))\n"
+      "      (set! i (+ i 1))))\n"
+      "  (am_d_free (ptr-addr names))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Reads the group names for n groups, leaving unnamed positions empty.\n"
+      "(def- am-d-match-names ((st (ptr AmDEnc mut) :borrowed) (gi i64) (n i64)) -> (ptr i64 mut)\n"
+      "  (let ((p (ptr void mut) (am_d_malloc (* n 8))))\n"
+      "    (if (ptr-null? p)\n"
+      "      (progn (call-leaf am-d-oom st) (return (null-ptr (ptr i64 mut)))))\n"
+      "    (let ((names (ptr i64 mut) (ptr-cast p (ptr i64 mut))) (i i64 0) (ok i64 1))\n"
+      "      (while (< i n) (ptr-put-i64! names i 0) (set! i (+ i 1)))\n"
+      "      (let ((keys i64 (py_mapping_keys gi)))\n"
+      "        (if (= keys 0)\n"
+      "          (progn\n"
+      "            (am_d_free (ptr-addr names))\n"
+      "            (return (null-ptr (ptr i64 mut)))))\n"
+      "        (set! i 0)\n"
+      "        (while (and (!= ok 0) (< i (py_list_size keys)))\n"
+      "          (let* ((k i64 (py_list_item keys i)) (v i64 (py_obj_item gi k)))\n"
+      "            (if (= v 0)\n"
+      "              (set! ok 0)\n"
+      "              (let ((idx i64 (py_long_as_ll v)))\n"
+      "                (py_dec_ref v)\n"
+      "                (if (or (!= (py_err_occ) 0) (< idx 0) (>= idx n)\n"
+      "                        (!= (ptr-load-i64 names idx) 0))\n"
+      "                  (progn\n"
+      "                    (if (!= (py_err_occ) 0) (py_err_clear))\n"
+      "                    (set! ok (call-leaf am-d-err st 1 am_d_e_matchgrp)))\n"
+      "                  (progn\n"
+      "                    (py_inc_ref k)\n"
+      "                    (ptr-put-i64! names idx k))))))\n"
+      "          (set! i (+ i 1)))\n"
+      "        (py_dec_ref keys)\n"
+      "        (if (= ok 0)\n"
+      "          (progn\n"
+      "            (call-leaf am-d-match-names-free names n)\n"
+      "            (return (null-ptr (ptr i64 mut)))))\n"
+      "        (return names)))))\n"
+      ";; One group: its span in codepoints, its name even when it didn't participate, and its text\n"
+      ";; sliced from the snapshotted subject rather than read from the match a second time.\n"
+      "(def- am-d-match-group ((st (ptr AmDEnc mut) :borrowed) (regs i64) (subject i64)\n"
+      "                        (names i64) (i i64)) -> i64\n"
+      "  (let ((span i64 (py_tuple_item regs i)))\n"
+      "    (if (or (= span 0) (!= (py_tuple_size span) 2))\n"
+      "      (return (call-leaf am-d-err st 1 am_d_e_matchgrp)))\n"
+      "    (let* ((lo i64 (py_long_as_ll (py_tuple_item span 0)))\n"
+      "           (hi i64 (py_long_as_ll (py_tuple_item span 1))))\n"
+      "      (if (!= (py_err_occ) 0) (return 0))\n"
+      "      (if (= (call-leaf am-d-word-out st lo) 0) (return 0))\n"
+      "      (if (= (call-leaf am-d-word-out st hi) 0) (return 0))\n"
+      "      (let ((ns (slice u8) (slice-from-addr names (+ 8 (* i 8)))))\n"
+      "        (if (= (load-u64 ns (* i 8)) 0)\n"
+      "          (if (= (call-leaf am-d-word-out st 0) 0) (return 0))\n"
+      "          (if (= (call-leaf am-d-e-str st (load-u64 ns (* i 8))) 0) (return 0))))\n"
+      "      (if (< lo 0) (return (call-leaf am-d-word-out st -1)))\n"
+      "      (if (or (< hi lo) (> hi (py_uni_len subject)))\n"
+      "        (return (call-leaf am-d-err st 1 am_d_e_matchgrp)))\n"
+      "      (let ((sub i64 (py_uni_sub subject lo hi)))\n"
+      "        (if (= sub 0) (return 0))\n"
+      "        (alloca-fixed sl (array i64 1) :align 8\n"
+      "          (let ((p i64 (py_utf8_size sub sl)) (ok i64 0))\n"
+      "            (if (!= p 0)\n"
+      "              (set! ok (call-leaf am-d-put-len st p (ptr-load-i64 sl 0))))\n"
+      "            (py_dec_ref sub)\n"
+      "            (return ok)))))))\n"))
+
+  ;; The match body, with this spec's cached attribute names folded in. Everything it
+  ;; borrows sits in one array, so the caller can give it all back on every path.
+  (def- py-match-run ((keys (list str))) -> str
+    (let* ((k-regs (str (da/index-of-str keys "regs" 0)))
+           (k-string (str (da/index-of-str keys "string" 0)))
+           (k-pos (str (da/index-of-str keys "pos" 0)))
+           (k-endpos (str (da/index-of-str keys "endpos" 0)))
+           (k-re (str (da/index-of-str keys "re" 0)))
+           (k-groups (str (da/index-of-str keys "groups" 0)))
+           (k-gi (str (da/index-of-str keys "groupindex" 0))))
+      (cat
+      ";; Reads a match's attributes once into a, then writes its header and groups.\n"
+      "(def- am-d-match-body ((st (ptr AmDEnc mut) :borrowed) (v i64) (a (ptr i64 mut) :borrowed)) -> i64\n"
+        "  (ptr-put-i64! a 0 (call-leaf am-d-attr st v " k-regs "))\n"
+        "  (if (= (ptr-load-i64 a 0) 0) (return 0))\n"
+        "  (ptr-put-i64! a 1 (call-leaf am-d-attr st v " k-string "))\n"
+        "  (if (= (ptr-load-i64 a 1) 0) (return 0))\n"
+        "  (ptr-put-i64! a 2 (call-leaf am-d-attr st v " k-pos "))\n"
+        "  (if (= (ptr-load-i64 a 2) 0) (return 0))\n"
+        "  (ptr-put-i64! a 3 (call-leaf am-d-attr st v " k-endpos "))\n"
+        "  (if (= (ptr-load-i64 a 3) 0) (return 0))\n"
+        "  (ptr-put-i64! a 4 (call-leaf am-d-attr st v " k-re "))\n"
+        "  (if (= (ptr-load-i64 a 4) 0) (return 0))\n"
+        "  (ptr-put-i64! a 5 (call-leaf am-d-attr st (ptr-load-i64 a 4) " k-groups "))\n"
+        "  (if (= (ptr-load-i64 a 5) 0) (return 0))\n"
+        "  (ptr-put-i64! a 6 (call-leaf am-d-attr st (ptr-load-i64 a 4) " k-gi "))\n"
+        "  (if (= (ptr-load-i64 a 6) 0) (return 0))\n"
+      "  (if (= (call-leaf am-d-is (ptr-load-i64 a 1) (extern-addr am_py_unicode_ty)) 0)\n"
+      "    (return (call-leaf am-d-err st 1 am_d_e_matchstr)))\n"
+      "  (let* ((pos i64 (py_long_as_ll (ptr-load-i64 a 2)))\n"
+      "         (endpos i64 (py_long_as_ll (ptr-load-i64 a 3)))\n"
+      "         (groups i64 (py_long_as_ll (ptr-load-i64 a 5)))\n"
+      "         (n i64 (py_tuple_size (ptr-load-i64 a 0))))\n"
+      "    (if (!= (py_err_occ) 0) (return 0))\n"
+      "    (if (or (< n 1) (!= (+ groups 1) n))\n"
+      "      (return (call-leaf am-d-err st 1 am_d_e_matchgrp)))\n"
+      "    (let ((names (ptr i64 mut) (call-leaf am-d-match-names st (ptr-load-i64 a 6) n)) (ok i64 1))\n"
+      "      (if (ptr-null? names) (return 0))\n"
+      "      (if (= (call-leaf am-d-word-out st 1) 0) (set! ok 0))\n"
+      "      (if (!= ok 0) (set! ok (call-leaf am-d-word-out st pos)))\n"
+      "      (if (!= ok 0) (set! ok (call-leaf am-d-word-out st endpos)))\n"
+      "      (if (!= ok 0) (set! ok (call-leaf am-d-word-out st n)))\n"
+      "      (let ((i i64 0))\n"
+      "        (while (and (!= ok 0) (< i n))\n"
+      "          (set! ok (call-leaf am-d-match-group st (ptr-load-i64 a 0) (ptr-load-i64 a 1) (ptr-addr names) i))\n"
+      "          (set! i (+ i 1))))\n"
+      "      (call-leaf am-d-match-names-free names n)\n"
+      "      (return ok))))\n"
+      "\n"
+      ";; A match parameter: None, or the tape for a search the host already ran.\n"
+      "(def- am-d-enc-match ((ctx i64) (v i64) (seg (slice u8)) (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (alloca-fixed st AmDEnc :align 8\n"
+      "    (if (= (call-leaf am-d-enc-init st ctx seg) 0)\n"
+      "      (progn (call-leaf am-d-enc-free st) (return 0)))\n"
+      "    (let ((ok i64 1))\n"
+      "      (if (= v (extern-addr am_py_none))\n"
+      "        (set! ok (call-leaf am-d-word-out st 0))\n"
+      "        (if (= (call-leaf am-d-is v (call-leaf am-d-match-ty ctx)) 0)\n"
+      "          (set! ok (call-leaf am-d-err st 1 am_d_e_match))\n"
+      "          (alloca-fixed a (array i64 7) :align 8\n"
+      "            (set! ok (call-leaf am-d-match-body st v a))\n"
+      "            (let ((i i64 0))\n"
+      "              (while (< i 7)\n"
+      "                (if (!= (ptr-load-i64 a i) 0) (py_dec_ref (ptr-load-i64 a i)))\n"
+      "                (set! i (+ i 1)))))))\n"
+      "      (return (call-leaf am-d-enc-end st ok out)))))\n")))
+
+  ;; Building scalars. The checking pass already proved this layout fits the buffer
+  ;; exactly, so these read their word and go straight to the object.
+  (def- py-build-helpers ((fp bool)) -> str
+    (cat
+      ";; The next tape word, with the cursor past it.\n"
+      "(def- am-d-next ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (let ((v i64 (call-leaf am-d-word buf (field-get AmDDec p st))))\n"
+      "    (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+      "    (return v)))\n"
+      "\n"
+      ";; An i64 as a Python int.\n"
+      "(def- am-d-b-i64 ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (return (py_long_from_ll (call-leaf am-d-next st buf))))\n"
+      "\n"
+      ";; A boolean the check already proved is 0 or 1.\n"
+      "(def- am-d-b-bool ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (return (py_bool_from_l (call-leaf am-d-next st buf))))\n"
+      (if fp
+        (cat
+          ";; An f64, bits and all, so a NaN the kernel wrote stays the NaN it wrote.\n"
+          "(def- am-d-b-f64 ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+          "  (return (py_float_from_d (bits->f64 (call-leaf am-d-next st buf)))))\n")
+        "")
+      ";; A string whose UTF-8 the check already proved.\n"
+      "(def- am-d-b-str ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (let ((n i64 (call-leaf am-d-next st buf)) (p i64 (field-get AmDDec p st)))\n"
+      "    (field-put! AmDDec p st (+ p n))\n"
+      "    (return (py_utf8_from_sn (ptr-add buf p) n))))\n"
+      "\n"
+      ";; Plain bytes, copied and never decoded as text.\n"
+      "(def- am-d-b-bytes ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (let ((n i64 (call-leaf am-d-next st buf)) (p i64 (field-get AmDDec p st)))\n"
+      "    (field-put! AmDDec p st (+ p n))\n"
+      "    (return (py_bytes_from_sn (ptr-add buf p) n))))\n"))
+
+
+  ;; Field names in fs from i on, with the names nested inside them after each one.
+  (def- fields-keys ((fs any) (i i64) (record-p bool) (acc (list str))) -> (list str)
+    (if (fx>= i (len fs))
+      acc
+      (fields-keys fs (fx+ i 1) record-p
+        (append acc
+          (append (if record-p (list (str (at (at fs i) 0))) nil)
+                  (schema-keys (at (at fs i) 1)))))))
+
+  ;; Every dict key sch can need. Tuple positions need none, which is part of their point.
+  (def- schema-keys ((sch any)) -> (list str)
+    (let ((k (str (at sch 0))))
+      (cond
+        ((or (equal k "optional") (equal k "record-list")) (schema-keys (at sch 1)))
+        ((equal k "record") (fields-keys (at sch 2) 0 t nil))
+        ((equal k "tuple") (fields-keys (at sch 2) 0 nil nil))
+        (t nil))))
+
+  ;; Keys a schema literal needs, when there is one.
+  (def- detail-keys ((detail str)) -> (list str)
+    (if (fx> (len detail) 0) (schema-keys (da/decode-schema detail)) nil))
+
+  ;; True when any parameter in ps is a match.
+  (def- params-match-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((equal (sp/paramspec-ty (car ps)) "match") t)
+      (t (params-match-p (cdr ps)))))
+
+  ;; True when any export in fs takes a match, so the bridge needs the re type.
+  (def- exports-match-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((params-match-p (sp/fnspec-params (car fs))) t)
+      (t (exports-match-p (cdr fs)))))
+
+  ;; Keys the parameters in ps need.
+  (def- params-keys ((ps (list sp/ParamSpec)) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (params-keys (cdr ps) (append acc (detail-keys (sp/paramspec-detail (car ps)))))))
+
+  ;; Keys every export in fs needs, parameters and returns alike.
+  (def- exports-keys ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (exports-keys (cdr fs)
+        (append acc (append (params-keys (sp/fnspec-params (car fs)) nil)
+                            (detail-keys (sp/fnspec-ret-detail (car fs))))))))
+
+  ;; The module's cached names: each field once, plus a match's attributes when one crosses.
+  (def- spec-keys ((spec sp/SliceSpec)) -> (list str)
+    (da/dedupe-strs
+      (append (exports-keys (sp/slicespec-exports spec) nil)
+              (if (exports-match-p (sp/slicespec-exports spec))
+                (list "regs" "string" "pos" "endpos" "re" "groups" "groupindex")
+                nil))
+      nil))
+
+  ;; Bytes of module state the codec needs: a ready flag, the keys, and the match type.
+  ;; A slice with no data boundary keeps the old shared module and asks for none.
+  (def py-state-size ((spec sp/SliceSpec)) -> i64
+    (if (da/spec-has-data-p spec) (fx* (fx+ (len (spec-keys spec)) 2) 8) 0))
+
+  ;; Constants for the cached names in keys.
+  (def- key-consts ((keys (list str)) (i i64) (acc (list str))) -> str
+    (if (null keys)
+      (s/join-nonempty (reverse acc) "")
+      (key-consts (cdr keys) (fx+ i 1)
+        (cons (da/als-const (cat "am_dk_" (str i)) (car keys)) acc))))
+
+  ;; Statements that create each cached name once, giving the earlier ones back on failure.
+  (def- key-inits ((keys (list str)) (i i64) (acc (list str))) -> str
+    (if (null keys)
+      (s/join-nonempty (reverse acc) "")
+      (key-inits (cdr keys) (fx+ i 1)
+        (cons (cat "  (ptr-put-i64! ds " (str (fx+ i 1)) " (py_uni_from_s am_dk_" (str i) "))\n"
+                   "  (if (= (ptr-load-i64 ds " (str (fx+ i 1)) ") 0)\n"
+                   "    (progn (call-leaf am-d-state-clear ds) (return 0)))\n")
+              acc))))
+
+  ;; Module state: cached names and the re.Match type, created on the first data call and
+  ;; given back by the module's own clear and free callbacks. Nothing here is process-global,
+  ;; so a second interpreter gets its own names rather than borrowing another one's objects.
+  (def- py-state ((spec sp/SliceSpec) (keys (list str))) -> str
+    (let* ((n (len keys))
+           (match (exports-match-p (sp/slicespec-exports spec))))
+      (cat (key-consts keys 0 nil)
+           (if match "(const-cstr am_d_re \"re\")\n(const-cstr am_d_match_nm \"Match\")\n" "")
+           "\n"
+           ";; Gives back every cached object in ds and marks it unready.\n"
+           "(def- am-d-state-clear ((ds (ptr i64 mut) :borrowed)) -> i64\n"
+           "  (let ((i i64 1))\n"
+           "    (while (< i " (str (fx+ n 2)) ")\n"
+           "      (if (!= (ptr-load-i64 ds i) 0)\n"
+           "        (progn (py_dec_ref (ptr-load-i64 ds i)) (ptr-put-i64! ds i 0)))\n"
+           "      (set! i (+ i 1))))\n"
+           "  (ptr-put-i64! ds 0 0)\n"
+           "  (return 1))\n\n"
+           ";; The module's clear callback. A call after a clear builds the names again, since a\n"
+           ";; function a caller still holds shouldn't find the codec half taken apart.\n"
+           "(def- am-d-mod-clear ((m i64)) -> i32\n"
+           "  (let ((ds (ptr i64 mut) (py_mod_state m)))\n"
+           "    (if (not (ptr-null? ds)) (call-leaf am-d-state-clear ds))\n"
+           "    (return 0)))\n\n"
+           ";; The module's free callback, which CPython hands the module like the clear one.\n"
+           "(def- am-d-mod-free ((m i64)) -> void\n"
+           "  (let ((ds (ptr i64 mut) (py_mod_state m)))\n"
+           "    (if (not (ptr-null? ds)) (call-leaf am-d-state-clear ds))))\n\n"
+           "(static-data am_g_data_cbs (c-struct AmDataCbs (c c-ptr) (f c-ptr))\n"
+           "  ((leaf-addr am-d-mod-clear) (leaf-addr am-d-mod-free)) :ro)\n\n"
+           (if match
+             (cat ";; The re.Match type the module cached, for the isinstance check a match needs.\n"
+                  "(def- am-d-match-ty ((ctx i64)) -> i64\n"
+                  "  (let ((s (slice u8) (slice-from-addr ctx " (str (fx* (fx+ n 2) 8)) ")))\n"
+                  "    (return (load-u64 s " (str (fx* (fx+ n 1) 8)) "))))\n\n")
+             "")
+           ";; This module's codec state, ready to use or 0 with an error set.\n"
+           "(def- am-d-state ((m i64)) -> i64\n"
+           "  (let ((ds (ptr i64 mut) (py_mod_state m)))\n"
+           "    (if (ptr-null? ds)\n"
+           "      (return (call-leaf am-set-exc (extern-addr am_exc_runtime) am_d_e_state)))\n"
+           "    (if (!= (ptr-load-i64 ds 0) 0) (return (ptr-addr ds)))\n"
+           (key-inits keys 0 nil)
+           (if match
+             (cat "  (let ((mod i64 (py_import_mod am_d_re)))\n"
+                  "    (if (= mod 0) (progn (call-leaf am-d-state-clear ds) (return 0)))\n"
+                  "    (ptr-put-i64! ds " (str (fx+ n 1)) " (py_get_attr_s mod am_d_match_nm))\n"
+                  "    (py_dec_ref mod)\n"
+                  "    (if (= (ptr-load-i64 ds " (str (fx+ n 1)) ") 0)\n"
+                  "      (progn (call-leaf am-d-state-clear ds) (return 0))))\n")
+             "")
+           "  (ptr-put-i64! ds 0 1)\n"
+           "  (return (ptr-addr ds))))\n\n")))
+
+
+  ;; Call that encodes v under sch, where prefix names sch's own leaf when it has one.
+  (def- enc-call ((sch any) (prefix str) (v str)) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "i64") (cat "(call-leaf am-d-e-i64 st " v ")"))
+        ((equal k "bool") (cat "(call-leaf am-d-e-bool st " v ")"))
+        ((equal k "f64") (cat "(call-leaf am-d-e-f64 st " v ")"))
+        ((equal k "str") (cat "(call-leaf am-d-e-str st " v ")"))
+        ((equal k "bytes") (cat "(call-leaf am-d-e-bytes st " v ")"))
+        ((equal k "substr") (cat "(call-leaf am-d-e-substr st " v ")"))
+        (t (cat "(call-leaf " prefix " st " v ")")))))
+
+  ;; Statements that read and encode fields from i on. Each field is read exactly once and
+  ;; held while it encodes, and its name reaches the path before the read so a missing or
+  ;; mistyped field can say which one it was.
+  (def- enc-fields ((fs any) (i i64) (prefix str) (tuple-p bool) (keys (list str))
+                    (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (let* ((fld (at fs i))
+             (fsch (at fld 1))
+             (fp (cat prefix "_f" (str i)))
+             (read (if tuple-p
+                     (cat "(call-leaf am-d-tuple-item v " (str i) ")")
+                     (cat "(call-leaf am-d-dict-field st v "
+                          (str (da/index-of-str keys (str (at fld 0)) 0)) " "
+                          (if (da/schema-optional-p fsch) "1" "0") ")"))))
+        (enc-fields fs (fx+ i 1) prefix tuple-p keys
+          (cons (cat "  (if (= (call-leaf am-d-push st " fp "_p) 0) (return 0))\n"
+                     "  (let ((fv i64 " read "))\n"
+                     "    (if (= fv 0) (return 0))\n"
+                     "    (let ((ok i64 " (enc-call fsch fp "fv") "))\n"
+                     "      (py_dec_ref fv)\n"
+                     "      (call-leaf am-d-pop st)\n"
+                     "      (if (= ok 0) (return 0))))\n")
+                acc)))))
+
+  ;; Constants and nested leaves for fields from i on.
+  (def- enc-field-fns ((fs any) (i i64) (prefix str) (keys (list str)) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (let ((fp (cat prefix "_f" (str i))))
+        (enc-field-fns fs (fx+ i 1) prefix keys
+          (cons (cat (da/als-const (cat fp "_p") (cat "." (str (at (at fs i) 0))))
+                     (enc-fns (at (at fs i) 1) fp keys))
+                acc)))))
+
+  ;; Generated encoder leaves for sch and everything nested in it. The schema decides the
+  ;; code here, in the generator, so the bridge never dispatches on a type name at call time.
+  (def- enc-fns ((sch any) (prefix str) (keys (list str))) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((not (da/composite-p sch)) "")
+        ((equal k "optional")
+         (cat "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+              "  (if (= v (extern-addr am_py_none)) (return (call-leaf am-d-word-out st 0)))\n"
+              "  (if (= (call-leaf am-d-word-out st 1) 0) (return 0))\n"
+              "  (return " (enc-call (at sch 1) (cat prefix "_o") "v") "))\n\n"
+              (enc-fns (at sch 1) (cat prefix "_o") keys)))
+        ((equal k "record-list")
+         (cat "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+              "  (let ((cnt i64 (call-leaf am-d-list-count st v)))\n"
+              "    (if (< cnt 0) (return 0))\n"
+              "    (if (= (call-leaf am-d-word-out st cnt) 0) (return 0))\n"
+              "    (let ((i i64 0))\n"
+              "      (while (< i cnt)\n"
+              "        (if (= (call-leaf am-d-push-index st i) 0) (return 0))\n"
+              "        (let ((fv i64 (call-leaf am-d-list-item v i)))\n"
+              "          (if (= fv 0) (return 0))\n"
+              "          (let ((ok i64 " (enc-call (at sch 1) (cat prefix "_e") "fv") "))\n"
+              "            (py_dec_ref fv)\n"
+              "            (call-leaf am-d-pop st)\n"
+              "            (if (= ok 0) (return 0))))\n"
+              "        (set! i (+ i 1))))\n"
+              "    (return 1)))\n\n"
+              (enc-fns (at sch 1) (cat prefix "_e") keys)))
+        ((equal k "record")
+         (cat (da/als-const (cat prefix "_e")
+                (cat ": expected dict for record " (str (at sch 1))))
+              "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+              "  (if (= (call-leaf am-d-is v (extern-addr am_py_dict_ty)) 0)\n"
+              "    (return (call-leaf am-d-err st 1 " prefix "_e)))\n"
+              (enc-fields (at sch 2) 0 prefix nil keys nil)
+              "  (return 1))\n\n"
+              (enc-field-fns (at sch 2) 0 prefix keys nil)))
+        (t
+         ;; Tuple storage directly, so a named tuple works and an overridden length can't
+         ;; show validation one tuple and encoding another. An optional still owns its spot.
+         (cat (da/als-const (cat prefix "_e")
+                (cat ": expected tuple for tuple " (str (at sch 1))))
+              (da/als-const (cat prefix "_a")
+                (cat ": expected a tuple of " (str (len (at sch 2))) " fields for "
+                     (str (at sch 1)) ", got "))
+              "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+              "  (if (= (call-leaf am-d-is v (extern-addr am_py_tuple_ty)) 0)\n"
+              "    (return (call-leaf am-d-err st 1 " prefix "_e)))\n"
+              "  (if (!= (py_tuple_size v) " (str (len (at sch 2))) ")\n"
+              "    (return (call-leaf am-d-err-i st 1 " prefix "_a (py_tuple_size v))))\n"
+              (enc-fields (at sch 2) 0 prefix t keys nil)
+              "  (return 1))\n\n"
+              (enc-field-fns (at sch 2) 0 prefix keys nil))))))
+
+  ;; Call that builds sch's value from a tape the check already proved.
+  (def- b-call ((sch any) (prefix str)) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "i64") "(call-leaf am-d-b-i64 st buf)")
+        ((equal k "bool") "(call-leaf am-d-b-bool st buf)")
+        ((equal k "f64") "(call-leaf am-d-b-f64 st buf)")
+        ((equal k "str") "(call-leaf am-d-b-str st buf)")
+        ((equal k "bytes") "(call-leaf am-d-b-bytes st buf)")
+        (t (cat "(call-leaf " prefix " st buf)")))))
+
+  ;; Statements that build fields from i on into obj. A failure partway through gives the
+  ;; container back, and the container gives back every field it already holds.
+  (def- b-fields ((fs any) (i i64) (prefix str) (tuple-p bool) (keys (list str))
+                  (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (let* ((fsch (at (at fs i) 1))
+             (fp (cat prefix "_f" (str i)))
+             (put (if tuple-p
+                    (cat "      (if (!= (py_tuple_set obj " (str i) " fv) 0)\n"
+                         "        (progn (py_dec_ref obj) (return 0))))\n")
+                    (cat "      (let ((r i32 (py_dict_set obj (call-leaf am-d-key-ctx "
+                         "(field-get AmDDec ctx st) "
+                         (str (da/index-of-str keys (str (at (at fs i) 0)) 0)) ") fv)))\n"
+                         "        (py_dec_ref fv)\n"
+                         "        (if (!= r 0) (progn (py_dec_ref obj) (return 0)))))\n"))))
+        (b-fields fs (fx+ i 1) prefix tuple-p keys
+          (cons (cat "    (let ((fv i64 " (b-call fsch fp) "))\n"
+                     "      (if (= fv 0) (progn (py_dec_ref obj) (return 0)))\n"
+                     put)
+                acc)))))
+
+  ;; Nested building leaves for fields from i on.
+  (def- b-field-fns ((fs any) (i i64) (prefix str) (keys (list str)) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (b-field-fns fs (fx+ i 1) prefix keys
+        (cons (b-fns (at (at fs i) 1) (cat prefix "_f" (str i)) keys) acc))))
+
+  ;; Generated building leaves for sch. Records come back as plain dicts and tuples as plain
+  ;; tuples, whatever subclass crossed on the way in.
+  (def- b-fns ((sch any) (prefix str) (keys (list str))) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((not (da/composite-p sch)) "")
+        ((equal k "optional")
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (if (= (call-leaf am-d-next st buf) 0) (return (call-leaf am-d-none)))\n"
+              "  (return " (b-call (at sch 1) (cat prefix "_o")) "))\n\n"
+              (b-fns (at sch 1) (cat prefix "_o") keys)))
+        ((equal k "record-list")
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (let* ((cnt i64 (call-leaf am-d-next st buf)) (obj i64 (py_list_new cnt)))\n"
+              "    (if (= obj 0) (return 0))\n"
+              "    (let ((i i64 0))\n"
+              "      (while (< i cnt)\n"
+              "        (let ((fv i64 " (b-call (at sch 1) (cat prefix "_e")) "))\n"
+              "          (if (= fv 0) (progn (py_dec_ref obj) (return 0)))\n"
+              "          (if (!= (py_list_set obj i fv) 0) (progn (py_dec_ref obj) (return 0))))\n"
+              "        (set! i (+ i 1))))\n"
+              "    (return obj)))\n\n"
+              (b-fns (at sch 1) (cat prefix "_e") keys)))
+        ((equal k "record")
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (let ((obj i64 (py_dict_new)))\n"
+              "    (if (= obj 0) (return 0))\n"
+              (b-fields (at sch 2) 0 prefix nil keys nil)
+              "    (return obj)))\n\n"
+              (b-field-fns (at sch 2) 0 prefix keys nil)))
+        (t
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (let ((obj i64 (py_tuple_new " (str (len (at sch 2))) ")))\n"
+              "    (if (= obj 0) (return 0))\n"
+              (b-fields (at sch 2) 0 prefix t keys nil)
+              "    (return obj)))\n\n"
+              (b-field-fns (at sch 2) 0 prefix keys nil))))))
+
+  ;; One data parameter's encoder, named by export and parameter the way the bridge calls it.
+  (def- param-codec ((p sp/ParamSpec) (i i64) (j i64) (keys (list str))) -> str
+    (let* ((nm (cat "am_de_" (str i) "_" (str j)))
+           (ty (sp/paramspec-ty p))
+           (detail (sp/paramspec-detail p)))
+      (cond
+        ((equal ty "substr")
+         (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
+              "(def- " nm " ((ctx i64) (v i64) (lo i64) (hi i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+              "  (return (call-leaf am-d-enc-substr ctx v lo hi out " nm "_s)))\n\n"))
+        ((equal ty "match")
+         (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
+              "(def- " nm " ((ctx i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+              "  (return (call-leaf am-d-enc-match ctx v " nm "_s out)))\n\n"))
+        ((fx> (len detail) 0)
+         (let ((sch (da/decode-schema detail)))
+           (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
+                "(def- " nm " ((ctx i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+                "  (alloca-fixed st AmDEnc :align 8\n"
+                "    (if (= (call-leaf am-d-enc-init st ctx " nm "_s) 0)\n"
+                "      (progn (call-leaf am-d-enc-free st) (return 0)))\n"
+                "    (return (call-leaf am-d-enc-end st " (enc-call sch (cat nm "_n") "v") " out))))\n\n"
+                (enc-fns sch (cat nm "_n") keys))))
+        (t ""))))
+
+  ;; Encoders for the data parameters among ps.
+  (def- params-codec ((ps (list sp/ParamSpec)) (i i64) (j i64) (keys (list str))
+                      (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (reverse acc) "")
+      (params-codec (cdr ps) i (fx+ j 1) keys
+        (cons (param-codec (car ps) i j keys) acc))))
+
+  ;; One export's data return: validate the whole tape, land exactly on its end, and only
+  ;; then build anything. The second pass trusts the first, because the buffer is the
+  ;; bridge's own and no caller code runs between the two.
+  (def- return-codec ((f sp/FnSpec) (i i64) (keys (list str))) -> str
+    (let ((detail (sp/fnspec-ret-detail f)))
+      (if (fx= (len detail) 0)
+        ""
+        (let* ((sch (da/decode-schema detail))
+               (nm (cat "am_dd_" (str i))))
+          (cat "(def- " nm " ((ctx i64) (buf (ptr u8) :borrowed) (n i64)) -> i64\n"
+               "  (alloca-fixed st AmDDec :align 8\n"
+               "    (field-put! AmDDec n st n)\n"
+               "    (field-put! AmDDec ctx st ctx)\n"
+               "    (if (= " (da/ck-call sch (cat "am_dc_" (str i) "_n")) " 0) (return 0))\n"
+               "    (if (!= (field-get AmDDec p st) n) (return (call-leaf am-d-bad-ctx ctx)))\n"
+               "    (field-put! AmDDec p st 0)\n"
+               "    (return " (b-call sch (cat "am_db_" (str i) "_n")) ")))\n\n"
+               (da/ck-fns sch (cat "am_dc_" (str i) "_n"))
+               (b-fns sch (cat "am_db_" (str i) "_n") keys))))))
+
+  ;; Codec leaves for every export, keeping export indexes stable for the bridge.
+  (def- exports-codec ((fs (list sp/FnSpec)) (i i64) (keys (list str)) (acc (list str))) -> str
+    (if (null fs)
+      (s/join-nonempty (reverse acc) "")
+      (exports-codec (cdr fs) (fx+ i 1) keys
+        (cons (cat (params-codec (sp/fnspec-params (car fs)) i 0 keys nil)
+                   (return-codec (car fs) i keys))
+              acc))))
+
+  ;; The whole Python codec for spec, or nothing when no export crosses the data boundary.
+  (def py-codec-als ((spec sp/SliceSpec)) -> str
+    (if (not (da/spec-has-data-p spec))
+      ""
+      (let ((keys (spec-keys spec))
+            (fp (da/data-needs-fp-p spec)))
+        (cat (da/common-als "py") (py-decls) (py-type-helpers) (py-scalar-helpers fp)
+             (py-substr-helpers) (py-container-helpers)
+             (if (exports-match-p (sp/slicespec-exports spec))
+               (cat (py-match-helpers) (py-match-run keys))
+               "")
+             (py-build-helpers fp) (py-state spec keys)
+             (exports-codec (sp/slicespec-exports spec) 0 keys nil)))))
+)

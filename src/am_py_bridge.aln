@@ -1,5 +1,6 @@
 ;;; src/am_py_bridge.aln -- Pure-Alien Python wrapper (.py) and PEP 484 stub (.pyi) generator.
 ;;; Native extension bridges are compiled from zero-C Typed Alien-S via src/am_py_als_bridge.aln.
+;;; This wrapper only loads and binds them, since the bridge reads data values itself.
 (module am_py_bridge
   (export emit-py-wrapper emit-pyi-stub)
   (import str :as s)
@@ -90,9 +91,7 @@
       acc
       (let* ((f (car fs)) (pnm (sp/fnspec-host-name f)))
         (emit-py-bindings (cdr fs) src-var
-          (cons (if (sp/fn-has-data-p f)
-                  (cat "    " pnm " = _am_wrap(" src-var "." pnm ", \"" pnm "\") if BACKEND == \"alien\" else " src-var "." pnm "\n")
-                  (cat "    " pnm " = " src-var "." pnm "\n"))
+          (cons (cat "    " pnm " = " src-var "." pnm "\n")
                 acc)))))
 
   ;; Collects quoted Python export names for __all__.
@@ -117,7 +116,6 @@
                           "ALIEN_SLICE = \"" nm "\"\n"
                           "FALLBACK_ENV = \"" fbe "\"\n"
                           "_USE_FALLBACK = os.environ.get(FALLBACK_ENV, \"\") == \"1\"\n\n"
-                          (if (db/spec-has-data-p spec) (db/py-data-runtime spec) "")
                           "def _load_native():\n"
                           "    _dir = os.path.dirname(os.path.abspath(__file__))\n"
                           "    for _sfx in importlib.machinery.EXTENSION_SUFFIXES:\n"

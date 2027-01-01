@@ -1,0 +1,541 @@
+;;; src/am_data_als.aln -- Shared native data-codec generation for the Python and Node bridges.
+;;; The tape, the error path, and the whole-tape check are the same on both hosts, so they live
+;;; here once. Only reading and building host values differs, and that stays in the host modules.
+(module am_data_als
+  (export decode-schema schema-optional-p host-arg-count data-needs-fp-p spec-has-data-p
+          fn-data-p als-const common-als index-of-str dedupe-strs composite-p ck-call ck-fns)
+  (import str :as s)
+  (import sjson :as j)
+  (import am_spec :as sp)
+
+  ;; Decodes a schema literal the manifest parser already validated.
+  (def decode-schema ((detail str)) -> any
+    (let ((d (j/decode detail)))
+      (if (eq (car d) 'ok) (cdr d) (vec "str"))))
+
+  ;; True when a decoded schema is an optional, whose record field may simply be absent.
+  (def schema-optional-p ((sch any)) -> bool
+    (equal (str (at sch 0)) "optional"))
+
+  ;; True when f crosses the data boundary, so its native function needs the codec.
+  (def fn-data-p ((f sp/FnSpec)) -> bool
+    (sp/fn-has-data-p f))
+
+  ;; True when any export in fs crosses the data boundary.
+  (def- exports-data-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((sp/fn-has-data-p (car fs)) t)
+      (t (exports-data-p (cdr fs)))))
+
+  ;; True when spec needs the native data codec in its bridge at all.
+  (def spec-has-data-p ((spec sp/SliceSpec)) -> bool
+    (exports-data-p (sp/slicespec-exports spec)))
+
+  ;; Host arguments ps takes, counting a substring range as the three arguments it is.
+  (def host-arg-count ((ps (list sp/ParamSpec)) (n i64)) -> i64
+    (if (null ps)
+      n
+      (host-arg-count (cdr ps)
+        (fx+ n (if (equal (sp/paramspec-ty (car ps)) "substr") 3 1)))))
+
+  ;; True when any field in fs holds an f64 somewhere inside it.
+  (def- fields-fp-p ((fs any) (i i64)) -> bool
+    (cond
+      ((fx>= i (len fs)) nil)
+      ((schema-fp-p (at (at fs i) 1)) t)
+      (t (fields-fp-p fs (fx+ i 1)))))
+
+  ;; True when sch holds an f64, however deeply the manifest nested it.
+  (def- schema-fp-p ((sch any)) -> bool
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "f64") t)
+        ((or (equal k "optional") (equal k "record-list")) (schema-fp-p (at sch 1)))
+        ((or (equal k "record") (equal k "tuple")) (fields-fp-p (at sch 2) 0))
+        (t nil))))
+
+  ;; True when a schema literal is present and holds an f64.
+  (def- detail-fp-p ((detail str)) -> bool
+    (and (fx> (len detail) 0) (schema-fp-p (decode-schema detail))))
+
+  ;; True when any parameter in ps carries an f64 field.
+  (def- params-fp-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((detail-fp-p (sp/paramspec-detail (car ps))) t)
+      (t (params-fp-p (cdr ps)))))
+
+  ;; True when any export in fs carries an f64 across the data boundary.
+  (def- exports-fp-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((or (params-fp-p (sp/fnspec-params (car fs)))
+           (detail-fp-p (sp/fnspec-ret-detail (car fs)))) t)
+      (t (exports-fp-p (cdr fs)))))
+
+  ;; True when compiling the bridge needs floating point for the codec's sake alone. A kernel
+  ;; tape never holds a host float, but reading one and building one both go through the host API.
+  (def data-needs-fp-p ((spec sp/SliceSpec)) -> bool
+    (exports-fp-p (sp/slicespec-exports spec)))
+
+  ;; Index of x in xs, counting from i, or -1 when xs doesn't hold it.
+  (def index-of-str ((xs (list str)) (x str) (i i64)) -> i64
+    (cond
+      ((null xs) -1)
+      ((equal (car xs) x) i)
+      (t (index-of-str (cdr xs) x (fx+ i 1)))))
+
+  ;; xs with repeats dropped, keeping the order each name first appeared in.
+  (def dedupe-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx>= (index-of-str acc (car xs) 0) 0) (dedupe-strs (cdr xs) acc))
+      (t (dedupe-strs (cdr xs) (cons (car xs) acc)))))
+
+  ;; Escapes backslash and quote inside a generated string literal.
+  (def- esc-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (esc-loop s0 (fx+ i 1) n
+          (cond
+            ((fx= b 92) (strbuf-push-str! sb "\\\\"))
+            ((fx= b 34) (strbuf-push-str! sb "\\\""))
+            (t (strbuf-push-byte! sb b)))))))
+
+  ;; One named constant the generated codec reads, with its text escaped for Alien-S.
+  (def als-const ((nm str) (txt str)) -> str
+    (cat "(const-cstr " nm " \"" (esc-loop txt 0 (len txt) (strbuf-new (len txt))) "\")\n"))
+
+  ;; Codec declarations and constants. The host names its own allocator, since Python
+  ;; objects and their buffers belong to CPython's, while Node's come from the C library.
+  (def- common-decls ((host str)) -> str
+    (let ((py (equal host "py")))
+      (cat
+      ";;; Native data codec: the bridge reads and builds host values itself, per manifest schema.\n"
+      ";;; A returned tape still gets validated whole before any host value exists, and every declared\n"
+      ";;; field still gets read exactly once. docs/abi.md defines the tape this code writes and reads.\n"
+      "(struct-layout AmDEnc\n"
+      "  (tape (ptr u8 mut)) (n i64) (cap i64)\n"
+      "  (path (ptr u8 mut)) (pn i64) (pcap i64)\n"
+      "  (depth i64) (ctx i64) (saved (ptr i64 mut)) (bad i64))\n"
+      "(struct-layout AmDDec\n"
+      "  (p i64) (n i64) (ctx i64))\n"
+      "(const-cstr am_d_e_cap \"data tape exceeds ABI cap (256 MiB)\")\n"
+      "(const-cstr am_d_e_bad \"kernel returned a malformed data tape\")\n"
+      "(const-cstr am_d_e_oom \"out of memory in the data codec\")\n"
+      "(const-cstr am_d_lb \"[\")\n"
+      "(const-cstr am_d_rb \"]\")\n"
+      "(const-cstr am_d_group \" group \")\n"
+        "(extern-c am_d_malloc ((n i64)) -> (ptr void mut) \"" (if py "PyMem_Malloc" "malloc") "\")\n"
+        "(extern-c am_d_realloc ((p (ptr void mut)) (n i64)) -> (ptr void mut) \""
+        (if py "PyMem_Realloc" "realloc") "\")\n"
+        "(extern-c am_d_free ((p i64)) -> void \"" (if py "PyMem_Free" "free") "\")\n"
+        "(extern-c am_d_memcpy ((d i64) (s i64) (n i64)) -> i64 \"memcpy\")\n\n")))
+
+  ;; The three errors both hosts raise the same way, in whatever type each host calls them.
+  ;; Kind 1 is a type error, 2 is overflow or range, 3 is an index, and the rest is runtime.
+  (def- common-throw ((host str)) -> str
+    (if (equal host "py")
+      (cat
+      ";; Sets the Python exception kind names, unless caller code already raised its own.\n"
+      "(def- am-d-throw-addr ((ctx i64) (kind i64) (addr i64)) -> i64\n"
+      "  (if (!= (py_err_occ) 0) (return 0))\n"
+      "  (if (= kind 1) (return (call-leaf am-set-exc-p (extern-addr am_exc_type) addr)))\n"
+      "  (if (= kind 2) (return (call-leaf am-set-exc-p (extern-addr am_exc_overflow) addr)))\n"
+      "  (if (= kind 3) (return (call-leaf am-set-exc-p (extern-addr am_exc_index) addr)))\n"
+      "  (return (call-leaf am-set-exc-p (extern-addr am_exc_runtime) addr)))\n"
+      "\n"
+      ";; Reports a failed allocation the way CPython itself does.\n"
+      "(def- am-d-oom-ctx ((ctx i64)) -> i64\n"
+      "  (py_err_no_mem)\n"
+      "  (return 0))\n"
+      "\n"
+      ";; Reports a tape past the ABI cap, which Python calls an overflow.\n"
+      "(def- am-d-cap-ctx ((ctx i64)) -> i64\n"
+      "  (return (call-leaf am-set-exc (extern-addr am_exc_overflow) am_d_e_cap)))\n"
+      "\n"
+      ";; Reports a tape whose layout doesn't add up.\n"
+      "(def- am-d-bad-ctx ((ctx i64)) -> i64\n"
+      "  (return (call-leaf am-set-exc (extern-addr am_exc_runtime) am_d_e_bad)))\n")
+      (cat
+      ";; Throws the JavaScript error kind names, unless caller code already threw its own. An index and\n"
+      ";; an overflow are both a RangeError here, because JavaScript doesn't split them.\n"
+      "(def- am-d-throw-addr ((ctx i64) (kind i64) (addr i64)) -> i64\n"
+      "  (alloca-fixed fl (array u8 1) :align 1\n"
+      "    (np_pending ctx fl)\n"
+      "    (if (!= (ptr-load-u8 fl 0) 0) (return 0))\n"
+      "    (let ((ms (slice u8) (slice-from-addr addr 1)))\n"
+      "      (return (call-leaf am-throw ctx (if (= kind 1) 1 (if (= kind 0) 0 2)) ms)))))\n"
+      "\n"
+      ";; Reports a failed allocation.\n"
+      "(def- am-d-oom-ctx ((ctx i64)) -> i64\n"
+      "  (return (call-leaf am-throw ctx 0 am_d_e_oom)))\n"
+      "\n"
+      ";; Reports a tape past the ABI cap, which JavaScript calls a RangeError.\n"
+      "(def- am-d-cap-ctx ((ctx i64)) -> i64\n"
+      "  (return (call-leaf am-throw ctx 2 am_d_e_cap)))\n"
+      "\n"
+      ";; Reports a tape whose layout doesn't add up.\n"
+      "(def- am-d-bad-ctx ((ctx i64)) -> i64\n"
+      "  (return (call-leaf am-throw ctx 0 am_d_e_bad)))\n")))
+
+  ;; The error path. The encoder keeps the name of what it's reading as plain bytes,
+  ;; so naming a bad field costs a few bytes of copying rather than a host string per field.
+  (def- common-path () -> str
+    (cat
+      ";; Marks st failed and reports the allocation that didn't happen. Later error code checks the\n"
+      ";; mark, so a message it couldn't finish never replaces the real reason the call failed.\n"
+      "(def- am-d-oom ((st (ptr AmDEnc mut) :borrowed)) -> i64\n"
+      "  (field-put! AmDEnc bad st 1)\n"
+      "  (return (call-leaf am-d-oom-ctx (field-get AmDEnc ctx st))))\n"
+      "\n"
+      ";; Makes room for need more path bytes, plus the terminator the host's error call wants.\n"
+      "(def- am-d-path-grow ((st (ptr AmDEnc mut) :borrowed) (need i64)) -> i64\n"
+      "  (let ((want i64 (+ (+ (field-get AmDEnc pn st) need) 1)))\n"
+      "    (if (<= want (field-get AmDEnc pcap st)) (return 1))\n"
+      "    (let ((nc i64 (if (> (field-get AmDEnc pcap st) 0) (field-get AmDEnc pcap st) 256)))\n"
+      "      (while (< nc want) (set! nc (* nc 2)))\n"
+      "      (let ((p (ptr void mut) (am_d_realloc (ptr-cast (field-get AmDEnc path st) (ptr void mut)) nc)))\n"
+      "        (if (ptr-null? p) (return (call-leaf am-d-oom st)))\n"
+      "        (field-put! AmDEnc path st (ptr-cast p (ptr u8 mut)))\n"
+      "        (field-put! AmDEnc pcap st nc)\n"
+      "        (return 1)))))\n"
+      "\n"
+      ";; Appends a constant piece of the path or the message, without its terminator.\n"
+      "(def- am-d-add ((st (ptr AmDEnc mut) :borrowed) (s (slice u8))) -> i64\n"
+      "  (let ((n i64 (- (len s) 1)))\n"
+      "    (if (= (call-leaf am-d-path-grow st n) 0) (return 0))\n"
+      "    (let ((i i64 0))\n"
+      "      (while (< i n)\n"
+      "        (ptr-put-u8! (field-get AmDEnc path st) (+ (field-get AmDEnc pn st) i) (at s i))\n"
+      "        (set! i (+ i 1))))\n"
+      "    (field-put! AmDEnc pn st (+ (field-get AmDEnc pn st) n))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; Appends a decimal integer, which is how indexes and counts reach a message.\n"
+      "(def- am-d-add-int ((st (ptr AmDEnc mut) :borrowed) (val i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-path-grow st 24) 0) (return 0))\n"
+      "  (alloca-fixed digs (array u8 24) :align 1\n"
+      "    (let ((pos i64 (field-get AmDEnc pn st)))\n"
+      "      (if (< val 0)\n"
+      "        (progn (ptr-put-u8! (field-get AmDEnc path st) pos 45) (set! pos (+ pos 1))))\n"
+      "      (let* ((q0 i64 (/ val 10))\n"
+      "             (d0 i64 (if (< val 0) (- 0 (- val (* q0 10))) (- val (* q0 10))))\n"
+      "             (rem i64 (if (< val 0) (- 0 q0) q0))\n"
+      "             (dn i64 1))\n"
+      "        (ptr-put-u8! digs 0 (+ d0 48))\n"
+      "        (while (> rem 0)\n"
+      "          (let ((q i64 (/ rem 10)))\n"
+      "            (ptr-put-u8! digs dn (+ (- rem (* q 10)) 48))\n"
+      "            (set! dn (+ dn 1))\n"
+      "            (set! rem q)))\n"
+      "        (while (> dn 0)\n"
+      "          (set! dn (- dn 1))\n"
+      "          (ptr-put-u8! (field-get AmDEnc path st) pos (ptr-load-u8 digs dn))\n"
+      "          (set! pos (+ pos 1))))\n"
+      "      (field-put! AmDEnc pn st pos)\n"
+      "      (return 1))))\n"
+      "\n"
+      ";; Remembers where the path ended, so leaving a field can put it back exactly there.\n"
+      "(def- am-d-mark ((st (ptr AmDEnc mut) :borrowed)) -> i64\n"
+      "  (ptr-put-i64! (field-get AmDEnc saved st) (field-get AmDEnc depth st) (field-get AmDEnc pn st))\n"
+      "  (field-put! AmDEnc depth st (+ (field-get AmDEnc depth st) 1))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Enters a named field.\n"
+      "(def- am-d-push ((st (ptr AmDEnc mut) :borrowed) (s (slice u8))) -> i64\n"
+      "  (call-leaf am-d-mark st)\n"
+      "  (return (call-leaf am-d-add st s)))\n"
+      "\n"
+      ";; Enters a list element, whose index is what an error has to name.\n"
+      "(def- am-d-push-index ((st (ptr AmDEnc mut) :borrowed) (i i64)) -> i64\n"
+      "  (call-leaf am-d-mark st)\n"
+      "  (if (= (call-leaf am-d-add st am_d_lb) 0) (return 0))\n"
+      "  (if (= (call-leaf am-d-add-int st i) 0) (return 0))\n"
+      "  (return (call-leaf am-d-add st am_d_rb)))\n"
+      "\n"
+      ";; Enters one regex group.\n"
+      "(def- am-d-push-group ((st (ptr AmDEnc mut) :borrowed) (i i64)) -> i64\n"
+      "  (call-leaf am-d-mark st)\n"
+      "  (if (= (call-leaf am-d-add st am_d_group) 0) (return 0))\n"
+      "  (return (call-leaf am-d-add-int st i)))\n"
+      "\n"
+      ";; Leaves whatever the encoder just finished reading.\n"
+      "(def- am-d-pop ((st (ptr AmDEnc mut) :borrowed)) -> i64\n"
+      "  (field-put! AmDEnc depth st (- (field-get AmDEnc depth st) 1))\n"
+      "  (field-put! AmDEnc pn st (ptr-load-i64 (field-get AmDEnc saved st) (field-get AmDEnc depth st)))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Raises the path as it stands, which by now carries the whole message.\n"
+      "(def- am-d-throw ((st (ptr AmDEnc mut) :borrowed) (kind i64)) -> i64\n"
+      "  (if (!= (field-get AmDEnc bad st) 0) (return 0))\n"
+      "  (ptr-put-u8! (field-get AmDEnc path st) (field-get AmDEnc pn st) 0)\n"
+      "  (return (call-leaf am-d-throw-addr (field-get AmDEnc ctx st) kind\n"
+      "            (ptr-addr (field-get AmDEnc path st)))))\n"
+      "\n"
+      ";; Raises kind with the current path and one suffix naming what was wrong.\n"
+      "(def- am-d-err ((st (ptr AmDEnc mut) :borrowed) (kind i64) (s (slice u8))) -> i64\n"
+      "  (call-leaf am-d-add st s)\n"
+      "  (return (call-leaf am-d-throw st kind)))\n"
+      "\n"
+      ";; The same, with a count or an index at the end.\n"
+      "(def- am-d-err-i ((st (ptr AmDEnc mut) :borrowed) (kind i64) (s (slice u8)) (v i64)) -> i64\n"
+      "  (call-leaf am-d-add st s)\n"
+      "  (call-leaf am-d-add-int st v)\n"
+      "  (return (call-leaf am-d-throw st kind)))\n"))
+  ;; The tape writer. It grows by doubling and checks the cap against what a field
+  ;; actually needs, so a tape exactly at the cap still crosses.
+  (def- common-tape () -> str
+    (cat
+      ";; Makes room for need more tape bytes. The allocation carries a few bytes past the usable\n"
+      ";; cap, because a host string copy wants room for its terminator after the last tape byte.\n"
+      "(def- am-d-grow ((st (ptr AmDEnc mut) :borrowed) (need i64)) -> i64\n"
+      "  (let ((n i64 (field-get AmDEnc n st)))\n"
+      "    (if (> need (- 268435456 n))\n"
+      "      (progn\n"
+      "        (field-put! AmDEnc bad st 1)\n"
+      "        (return (call-leaf am-d-cap-ctx (field-get AmDEnc ctx st)))))\n"
+      "    (if (<= (+ n need) (field-get AmDEnc cap st)) (return 1))\n"
+      "    (let ((want i64 (+ n need))\n"
+      "          (nc i64 (if (> (field-get AmDEnc cap st) 0) (field-get AmDEnc cap st) 512)))\n"
+      "      (while (< nc want)\n"
+      "        (set! nc (if (> nc 134217728) 268435456 (* nc 2))))\n"
+      "      (let ((p (ptr void mut) (am_d_realloc (ptr-cast (field-get AmDEnc tape st) (ptr void mut)) (+ nc 8))))\n"
+      "        (if (ptr-null? p) (return (call-leaf am-d-oom st)))\n"
+      "        (field-put! AmDEnc tape st (ptr-cast p (ptr u8 mut)))\n"
+      "        (field-put! AmDEnc cap st nc)\n"
+      "        (return 1)))))\n"
+      "\n"
+      ";; Writes one little-endian word, which is every count, tag, length, and scalar in the tape.\n"
+      "(def- am-d-word-out ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-grow st 8) 0) (return 0))\n"
+      "  (let* ((p (ptr u8 mut) (field-get AmDEnc tape st))\n"
+      "         (n i64 (field-get AmDEnc n st)) (i i64 0))\n"
+      "    (while (< i 8)\n"
+      "      (ptr-put-u8! p (+ n i) (bit-and (shr v (* i 8)) 255))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (field-put! AmDEnc n st (+ n 8))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; Copies n bytes from addr onto the tape.\n"
+      "(def- am-d-put ((st (ptr AmDEnc mut) :borrowed) (addr i64) (n i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-grow st n) 0) (return 0))\n"
+      "  (if (> n 0)\n"
+      "    (am_d_memcpy (+ (ptr-addr (field-get AmDEnc tape st)) (field-get AmDEnc n st)) addr n))\n"
+      "  (field-put! AmDEnc n st (+ (field-get AmDEnc n st) n))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Writes a length and then the bytes it counts, checking the pair against the cap together.\n"
+      "(def- am-d-put-len ((st (ptr AmDEnc mut) :borrowed) (addr i64) (n i64)) -> i64\n"
+      "  (if (= (call-leaf am-d-grow st (+ n 8)) 0) (return 0))\n"
+      "  (if (= (call-leaf am-d-word-out st n) 0) (return 0))\n"
+      "  (return (call-leaf am-d-put st addr n)))\n"
+      "\n"
+      ";; Starts an encoder for the parameter seg names. The state itself lives on the caller's\n"
+      ";; stack, so nothing here is shared between threads or between calls.\n"
+      "(def- am-d-enc-init ((st (ptr AmDEnc mut) :borrowed) (ctx i64) (seg (slice u8))) -> i64\n"
+      "  (field-put! AmDEnc ctx st ctx)\n"
+      "  (let ((sv (ptr void mut) (am_d_malloc 128)))\n"
+      "    (if (ptr-null? sv) (return (call-leaf am-d-oom st)))\n"
+      "    (field-put! AmDEnc saved st (ptr-cast sv (ptr i64 mut))))\n"
+      "  (return (call-leaf am-d-add st seg)))\n"
+      "\n"
+      ";; Frees everything the encoder still owns.\n"
+      "(def- am-d-enc-free ((st (ptr AmDEnc mut) :borrowed)) -> i64\n"
+      "  (if (not (ptr-null? (field-get AmDEnc tape st)))\n"
+      "    (am_d_free (ptr-addr (field-get AmDEnc tape st))))\n"
+      "  (if (not (ptr-null? (field-get AmDEnc path st)))\n"
+      "    (am_d_free (ptr-addr (field-get AmDEnc path st))))\n"
+      "  (if (not (ptr-null? (field-get AmDEnc saved st)))\n"
+      "    (am_d_free (ptr-addr (field-get AmDEnc saved st))))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Hands the finished tape to the caller and frees the rest. An empty range still gets a\n"
+      ";; real allocation, so the kernel never receives a null pointer it didn't declare.\n"
+      "(def- am-d-enc-finish ((st (ptr AmDEnc mut) :borrowed) (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (ptr-null? (field-get AmDEnc tape st))\n"
+      "    (if (= (call-leaf am-d-grow st 1) 0)\n"
+      "      (progn (call-leaf am-d-enc-free st) (return 0))))\n"
+      "  (ptr-put-i64! out 0 (ptr-addr (field-get AmDEnc tape st)))\n"
+      "  (ptr-put-i64! out 1 (field-get AmDEnc n st))\n"
+      "  (field-put! AmDEnc tape st (null-ptr (ptr u8 mut)))\n"
+      "  (call-leaf am-d-enc-free st)\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Ends an encoder: the tape crosses when ok, and nothing leaks when it doesn't.\n"
+      "(def- am-d-enc-end ((st (ptr AmDEnc mut) :borrowed) (ok i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
+      "  (if (= ok 0)\n"
+      "    (progn (call-leaf am-d-enc-free st) (return 0)))\n"
+      "  (return (call-leaf am-d-enc-finish st out)))\n"))
+  ;; The checking pass. It builds no host value at all, which is what lets a tape that's
+  ;; malformed at its very end fail before anything a caller could observe exists.
+  (def- common-check ((host str)) -> str
+    (cat
+      ";; One little-endian word from a tape the codec only reads.\n"
+      "(def- am-d-word ((p (ptr u8) :borrowed) (off i64)) -> i64\n"
+      "  (let ((v i64 0) (i i64 0))\n"
+      "    (while (< i 8)\n"
+      "      (set! v (bit-or v (shl (ptr-load-u8 p (+ off i)) (* i 8))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return v)))\n"
+      "\n"
+      ";; True when the n bytes at bs are strict UTF-8: no overlong forms, no surrogates, and\n"
+      ";; nothing past U+10FFFF, which is exactly what both hosts' strict decoders accept.\n"
+      "(def- am-d-utf8-valid ((bs (ptr u8) :borrowed) (n i64)) -> i64\n"
+      "  (if (<= n 0) (return 1))\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i n)\n"
+      "      (let ((b0 i64 (ptr-load-u8 bs i)))\n"
+      "        (if (< b0 128)\n"
+      "          (set! i (+ i 1))\n"
+      "          (if (and (>= b0 194) (<= b0 223))\n"
+      "            (if (or (>= (+ i 1) n) (!= (bit-and (ptr-load-u8 bs (+ i 1)) 192) 128)) (return 0) (set! i (+ i 2)))\n"
+      "            (if (and (>= b0 224) (<= b0 239))\n"
+      "              (if (>= (+ i 2) n) (return 0)\n"
+      "                (let ((b1 i64 (ptr-load-u8 bs (+ i 1))) (b2 i64 (ptr-load-u8 bs (+ i 2))))\n"
+      "                  (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128)\n"
+      "                          (and (= b0 224) (< b1 160)) (and (= b0 237) (>= b1 160)))\n"
+      "                    (return 0) (set! i (+ i 3)))))\n"
+      "              (if (and (>= b0 240) (<= b0 244))\n"
+      "                (if (>= (+ i 3) n) (return 0)\n"
+      "                  (let ((b1 i64 (ptr-load-u8 bs (+ i 1))) (b2 i64 (ptr-load-u8 bs (+ i 2))) (b3 i64 (ptr-load-u8 bs (+ i 3))))\n"
+      "                    (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128) (!= (bit-and b3 192) 128)\n"
+      "                            (and (= b0 240) (< b1 144)) (and (= b0 244) (>= b1 144)))\n"
+      "                      (return 0) (set! i (+ i 4)))))\n"
+      "                (return 0)))))))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; Refuses a layout that runs past the buffer the kernel said it filled.\n"
+      "(def- am-d-ck-room ((st (ptr AmDDec mut) :borrowed) (need i64)) -> i64\n"
+      "  (if (> need (- (field-get AmDDec n st) (field-get AmDDec p st)))\n"
+      "    (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Checks one fixed-size word. Its value can't be wrong, so only its room matters.\n"
+      "(def- am-d-ck-skip ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+      "  (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+      "  (return 1))\n"
+      "\n"
+      ";; Checks a boolean, where anything other than the whole word 0 or 1 is malformed.\n"
+      "(def- am-d-ck-bool ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+      "  (let ((v i64 (call-leaf am-d-word buf (field-get AmDDec p st))))\n"
+      "    (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+      "    (if (and (!= v 0) (!= v 1))\n"
+      "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+      "    (return 1)))\n"
+      "\n"
+      ";; Checks length-prefixed bytes, which carry no text rule on either side.\n"
+      "(def- am-d-ck-bytes ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+      "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+      "  (let ((n i64 (call-leaf am-d-word buf (field-get AmDDec p st))))\n"
+      "    (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+      "    (if (or (< n 0) (> n (- (field-get AmDDec n st) (field-get AmDDec p st))))\n"
+      "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+      "    (field-put! AmDDec p st (+ (field-get AmDDec p st) n))\n"
+      "    (return 1)))\n"
+      (if (equal host "py")
+        (cat
+          ";; Checks a string's bytes without building one. Only a string that already failed goes to\n"
+          ";; CPython, and it goes there so callers still see a UnicodeDecodeError with its position.\n"
+          "(def- am-d-ck-str ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+          "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+          "  (let ((n i64 (call-leaf am-d-word buf (field-get AmDDec p st))))\n"
+          "    (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+          "    (if (or (< n 0) (> n (- (field-get AmDDec n st) (field-get AmDDec p st))))\n"
+          "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+          "    (if (= (call-leaf am-d-utf8-valid (ptr-add buf (field-get AmDDec p st)) n) 0)\n"
+          "      (let ((o i64 (py_utf8_from_sn (ptr-add buf (field-get AmDDec p st)) n)))\n"
+          "        (if (!= o 0)\n"
+          "          (progn\n"
+          "            (py_dec_ref o)\n"
+          "            (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st)))))\n"
+          "        (return 0)))\n"
+          "    (field-put! AmDDec p st (+ (field-get AmDDec p st) n))\n"
+          "    (return 1)))\n")
+        (cat
+          ";; Checks a string's bytes without building one. JavaScript's strict decoder called this a\n"
+          ";; malformed tape, so the native check keeps saying exactly that.\n"
+          "(def- am-d-ck-str ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+          "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+          "  (let ((n i64 (call-leaf am-d-word buf (field-get AmDDec p st))))\n"
+          "    (field-put! AmDDec p st (+ (field-get AmDDec p st) 8))\n"
+          "    (if (or (< n 0) (> n (- (field-get AmDDec n st) (field-get AmDDec p st))))\n"
+          "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+          "    (if (= (call-leaf am-d-utf8-valid (ptr-add buf (field-get AmDDec p st)) n) 0)\n"
+          "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+          "    (field-put! AmDDec p st (+ (field-get AmDDec p st) n))\n"
+          "    (return 1)))\n"))))
+
+  ;; True when sch needs its own generated leaf rather than a shared scalar helper.
+  (def composite-p ((sch any)) -> bool
+    (let ((k (str (at sch 0))))
+      (or (equal k "optional") (equal k "record") (equal k "tuple")
+          (equal k "record-list"))))
+
+  ;; Call that checks sch's part of a returned tape.
+  (def ck-call ((sch any) (prefix str)) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((or (equal k "i64") (equal k "f64")) "(call-leaf am-d-ck-skip st buf)")
+        ((equal k "bool") "(call-leaf am-d-ck-bool st buf)")
+        ((equal k "str") "(call-leaf am-d-ck-str st buf)")
+        ((equal k "bytes") "(call-leaf am-d-ck-bytes st buf)")
+        (t (cat "(call-leaf " prefix " st buf)")))))
+
+  ;; Statements that check fields from i on, in declaration order.
+  (def- ck-fields ((fs any) (i i64) (prefix str) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (ck-fields fs (fx+ i 1) prefix
+        (cons (cat "  (if (= " (ck-call (at (at fs i) 1) (cat prefix "_f" (str i))) " 0) (return 0))\n")
+              acc))))
+
+  ;; Nested checking leaves for fields from i on.
+  (def- ck-field-fns ((fs any) (i i64) (prefix str) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) "")
+      (ck-field-fns fs (fx+ i 1) prefix
+        (cons (ck-fns (at (at fs i) 1) (cat prefix "_f" (str i))) acc))))
+
+  ;; Generated checking leaves for sch. A record and a tuple check the same way, because
+  ;; they write the same tape and only the building pass knows which form the host wanted.
+  (def ck-fns ((sch any) (prefix str)) -> str
+    (let ((k (str (at sch 0))))
+      (cond
+        ((not (composite-p sch)) "")
+        ((equal k "optional")
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+              "  (let ((tag i64 (call-leaf am-d-next st buf)))\n"
+              "    (if (= tag 1) (return " (ck-call (at sch 1) (cat prefix "_o")) "))\n"
+              "    (if (!= tag 0) (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+              "    (return 1)))\n\n"
+              (ck-fns (at sch 1) (cat prefix "_o"))))
+        ((equal k "record-list")
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              "  (if (= (call-leaf am-d-ck-room st 8) 0) (return 0))\n"
+              "  (let ((cnt i64 (call-leaf am-d-next st buf)))\n"
+              "    (if (or (< cnt 0) (> cnt 16777216))\n"
+              "      (return (call-leaf am-d-bad-ctx (field-get AmDDec ctx st))))\n"
+              "    (let ((i i64 0))\n"
+              "      (while (< i cnt)\n"
+              "        (if (= " (ck-call (at sch 1) (cat prefix "_e")) " 0) (return 0))\n"
+              "        (set! i (+ i 1))))\n"
+              "    (return 1)))\n\n"
+              (ck-fns (at sch 1) (cat prefix "_e"))))
+        (t
+         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
+              (ck-fields (at sch 2) 0 prefix nil)
+              "  (return 1))\n\n"
+              (ck-field-fns (at sch 2) 0 prefix nil))))))
+
+
+  ;; Everything both native codecs share, for the host named.
+  (def common-als ((host str)) -> str
+    (cat (common-decls host) (common-throw host) (common-path) (common-tape)
+         (common-check host)))
+)

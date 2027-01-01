@@ -1,5 +1,6 @@
 ;;; src/am_node_bridge.aln -- Pure-Alien Node.js wrapper (.js) and TypeScript declaration (.d.ts) generator.
 ;;; Native addons (_<slice>_alien.node) are compiled from zero-C Typed Alien-S via src/am_node_als_bridge.aln.
+;;; These wrappers only load and bind them, since the addon reads data values itself.
 (module am_node_bridge
   (export emit-node-wrapper emit-node-esm-wrapper emit-node-dts)
   (import str :as s)
@@ -85,12 +86,9 @@
                      (t (cat nm ": " (ts-param-type ty))))))
         (fmt-ts-params (cdr ps) (cons decl acc)))))
 
-  ;; Public function for f: the data wrapper around the native function, or the fallback as written.
+  ;; Public function for f, which is the native function itself or the fallback as written.
   (def- js-fn-expr ((f sp/FnSpec)) -> str
-    (let ((nm (sp/fnspec-host-name f)))
-      (if (sp/fn-has-data-p f)
-        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\") : _impl[\"" nm "\"])")
-        (cat "_impl[\"" nm "\"]"))))
+    (cat "_impl[\"" (sp/fnspec-host-name f) "\"]"))
 
   ;; Emits CommonJS export assignments for each function in fs into reversed acc.
   (def- emit-js-bindings ((fs (list sp/FnSpec)) (acc (list str))) -> (list str)
@@ -135,7 +133,7 @@
                           "_impl = require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
            (a1 (cons "module.exports = {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n"
-                     (list (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime spec) "") loader))))
+                     (list (cat hdr loader))))
            (a2 (emit-js-bindings fs a1)))
       (concat-rev (cons "};\n" a2))))
 
@@ -191,7 +189,7 @@
                           "}\n"
                           "_impl = _require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
-           (a1 (emit-esm-exports fs (cons (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime spec) "") loader) nil)))
+           (a1 (emit-esm-exports fs (cons (cat hdr loader) nil)))
            (a2 (cons "\nexport default {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n" a1))
            (a3 (cons "};\n" (emit-esm-default-names fs a2))))
       (concat-rev a3)))
