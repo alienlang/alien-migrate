@@ -4,10 +4,12 @@ This pilot migrates the computation in `diff-match-patch-python/diff-match-patch
 at `04718dbabea66c3cc156684656f6651160cb148d`, the conditional pick from the
 [selection evidence](compute-pilot-selection-evidence.md). Correctness and the
 measurement procedure came first, while the data boundary was still moving, and
-the numbers below were run afterward on the native Python bridge that will ship.
-Python-Markdown at 0.98x and marked at 0.50x remain the evidence for ordinary
-libraries. This repository was deliberately selected for the opposite shape, so
-its result isn't representative and nobody should quote it as one.
+the numbers below were run afterward on the native Python bridge that ships.
+Python-Markdown's coarse stage at 1.00x core and 1.02x with extensions, and
+marked's data stage at 0.22x with ranges at 0.59x, remain the evidence for
+ordinary libraries. This repository was deliberately selected for the
+opposite shape, so its result isn't representative and nobody should quote
+it as one.
 
 ## At a Glance
 
@@ -131,10 +133,14 @@ untouched tuple, and code that depends on that identity isn't in this scope.
   buffer cap go upstream. The kernel also returns a fallback signal if its explicit
   task stack or diff list fills, rather than trapping or truncating a diff.
 
-Initialization, null-input exceptions, and the scanner's unresolved implicit
-`__doc__` import also remain as they were. The last one matters to the selection
-claim: 8 of 9 imports resolve against a preregistered 90% floor, so the pick is
-still conditional however green this pilot gets. Only CPython 3.14 under Linux
+Initialization and null-input exceptions also remain as they were. The import
+that made the pick conditional deserves its dates kept apart. At selection
+time, 8 of 9 imports resolved against a preregistered 90% floor, because the
+scanner couldn't resolve the implicit `__doc__` import. It has since learned
+the module data Python itself provides and resolves all nine in the
+integrated tree, which I checked by rescanning the shipped package. Nobody
+rescored any candidate, though, so the floor was missed when the pick was
+made and the pick is still conditional however green this pilot gets. Only CPython 3.14 under Linux
 x86-64 runs here, and the pilot makes no old-host or other-platform claim.
 
 ## How the Clock Works
@@ -290,10 +296,14 @@ ledger path, and then checks parity before it runs the upstream suite at each st
 I ran it on CPython 3.14 under Linux x86-64 against an unmodified checkout of the
 pinned commit, and it finished green.
 
-- **The scan still says what the selection said.** The shipped package has 36 nodes
-  and 1,927 node lines, calls resolve at 84.2% of 404, and imports resolve at 88.9%
-  of 9. The five-node recursion cycle sits together at call wave 3, which is the
-  component the collapsed seam carries.
+- **The scan says what the selection said, apart from the import the scanner
+  has since learned.** The shipped package has 36 nodes and 1,927 node lines,
+  and calls resolve at 84.2% of 404, exactly as they did when the pilot lane
+  ran it. Imports resolved at 88.9% of 9 in that lane. Rescanning the same
+  package with the integrated scanner resolves all 9, because module data
+  landed beside this pilot rather than before it. That doesn't rescore the
+  selection, where the floor was missed. The five-node recursion cycle sits
+  together at call wave 3, which is the component the collapsed seam carries.
 - **Parity held on 26,791 direct comparisons.** The harness compares every migrated
   method with upstream running with all stages removed, since calling a saved
   function while the shims are still installed would let its own calls dispatch back

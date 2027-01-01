@@ -125,11 +125,14 @@ or in a hand-written `custom-als` materializer.
 - **Rich errors.** The kernel error channel carries a negative code and a
   fixed exception type. It can't format a message, name a class, or attach a
   position, so a shim still raises anything that needs detail.
-- **Host services inside the kernel.** There's no clock, so a deadline a
-  loop checks as it runs can't move with the loop, and there's no Unicode
-  database, so alphanumeric and whitespace classes, normalization, and case
-  folding stay where the interpreter's tables are. Generating tables from
-  whichever interpreter built a slice isn't a substitute, since they'd
+- **Host services inside the kernel.** There's no clock and no Unicode
+  database. Diff-match-patch shows the bounded shim answers one library can
+  carry: the host translates a deadline into a calibrated work budget, with
+  an approximate cut point when that deadline expires mid-diff, and it passes
+  alphanumeric and whitespace classes for the distinct non-ASCII characters
+  in the call. Neither becomes a boundary capability. Normalization and case
+  folding stay where the interpreter's tables are, and generating tables
+  from whichever interpreter built a slice isn't a substitute, since they'd
   drift from the interpreter that runs it.
 - **Mutable input with an output buffer, and other combinations.** `mut-*`
   slices can't combine with any output-buffer return, records included,
@@ -487,9 +490,10 @@ didn't come out the same way.
   0.52x against upstream's 4.8 ms. The placeholder search ran **2.30x
   faster** (34.0 ms to 14.8 ms over 4,566 searches, shim and host regex
   included), which is still only 0.09x, because upstream does that search in
-  1.3 ms. Those stage numbers in the pilot report aren't rewritten here. The
-  library hasn't been rerun end to end on this code, and a faster node doesn't
-  tell you what the converter does.
+  1.3 ms. Those stage numbers in the pilot report aren't rewritten here,
+  because that dated Python-codec run is the evidence for this step. The
+  shipped combination got its own end-to-end rerun, which the native-codec
+  bullet below and the pilot report carry.
 - **Tokens and tuples moved more, because a list amortizes the crossing.**
   Raising the depth of 1,000 marked-shaped tokens took **3.41x less time**
   through Python (9.8 ms to 2.9 ms) and about **3.3x less** through Node and
@@ -535,8 +539,10 @@ didn't come out the same way.
   6.2 ms, or 1.10x against upstream's 6.8 ms), and the placeholder search
   took **2.20x less time** (14.8 ms to 6.7 ms) while remaining only 0.19x,
   because upstream still needs 1.3 ms and the host regex plus shim haven't
-  gone anywhere. I didn't rerun Markdown end to end, so its stage numbers in
-  the pilot report aren't rewritten from these nodes.
+  gone anywhere. Markdown has since been rerun end to end on this shipped
+  codec, where stage 6 reached 1.00x core and 1.02x with extensions and the
+  chatty stage 7 ran at 0.97x core, so nobody has to guess the converter's
+  answer from these nodes. See `docs/pilot-markdown.md`.
 - **The token floor is about a microsecond now.** Raising 1,000 tokens took
   **3.65x less time** through Python (2.84 ms to 0.78 ms, against 0.22 ms for
   the host loop that does only that), and 2,187 diff tuples took **5.01x
@@ -699,10 +705,12 @@ preceding newline.
 - **Parity held.** The pilot compares that node on 2,074 documents at five tab
   lengths, including every documentation file, and the unmodified upstream
   suite still has 1,238 tests passed and 52 skipped, out of 1,290 total.
-- **The converter didn't become fast.** Its core documentation run measured
-  136.945 ms against 134.586 ms upstream, so the migration remains slower
-  overall. Normalizing whitespace was worth about 0.4 ms of a 135 ms run, while
-  the chatty escapers had already cost more than that.
+- **The converter didn't become fast in that release.** Its core
+  documentation run measured 136.945 ms against 134.586 ms upstream.
+  Normalizing whitespace was worth about 0.4 ms of a 135 ms run, while the
+  chatty escapers had already cost more than that. The v0.8.0 rerun above
+  brought the coarse stage to about even, and it didn't move the element
+  tree where a fast version of this library would have to come from.
 
 That split is the useful part. A coarse document node wins modestly against
 several CPython C builtins and a regex, even with a sizing pass and a buffer

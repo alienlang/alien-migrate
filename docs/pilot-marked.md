@@ -29,14 +29,14 @@ replaced, and the newest stage runs slowest of all.
   `0.227 ms` for 400 long URLs, from 1,800 Node-API crossings down to 400).
   The collapsed version still runs at **0.74x** the JavaScript original,
   though, because one crossing per URL still copies the whole URL.
-- **Whole library, end to end through Node:** the final tree parses a
+- **Whole library in v0.7.0, end to end through Node:** that tree parsed a
   79 KB document at **0.50x** baseline (`5.512 ms` to `11.002 ms`), a
   50 KB autolink-heavy document at **0.52x**, and a 43 KB escape-heavy
   one at **0.89x**. Wave 0 alone was near neutral on the 79 KB document
   (**0.99x**) and the escape document (**1.02x**), but it wasn't neutral
   everywhere: the autolink document ran at **0.79x**, which is 26.1 percent
   more latency.
-- **Where native code does win:** one coarse call to `escapeHtmlEntities`
+- **Where native code did win there:** one coarse call to `escapeHtmlEntities`
   on a 73 KB string runs **1.37x faster** than V8, guard included. The
   kernels aren't slow. The boundary is chatty, and the strings are small.
 - **How much migrated:** **14 of the 99 Wave-0 and Wave-1 library nodes**
@@ -46,8 +46,9 @@ replaced, and the newest stage runs slowest of all.
   That was the v0.6.0 split; the v0.7.0 section below explains why every
   string-taking wrapper now has a fallback.
 - **Correctness:** 452 unmodified upstream unit tests passed at every
-  stage, 2,228 upstream spec inputs produced identical HTML, and 136,442
-  seeded differential kernel checks found no mismatch.
+  stage in this release too, and ranges and data each matched baseline on
+  all 2,228 upstream spec inputs. The data tree also passed 322,152
+  differential and custom-rule checks plus 19 lone-surrogate checks.
 
 ## What v0.7.0 Integration Changed
 
@@ -707,8 +708,10 @@ alien-run --lib-dir "$ALIEN_DIR/lib" --lib-dir src --lib-dir examples/marked_pil
 
 Pass `--marked-dir` to use a checkout you already have, which is how this
 run worked in an offline environment, and `--rounds 0` to skip timing.
-You'll need Node 22.18 or a later 22, since the pilot relies on built-in
-TypeScript type stripping by default in place of the upstream esbuild step.
-The full CI suite pins that same range. Older Node belongs to the plain
-JavaScript host-version probe, which hasn't run live yet and wouldn't cover
-this pilot in any case.
+Use Node 22.18 or a later 22, because that's the range this pilot ran in
+and the range the full CI suite pins. The pilot relies on built-in
+TypeScript type stripping by default in place of the upstream esbuild step,
+which starts at 22.18 in the Node 22 line, so older Node can't run it this
+way. Later majors aren't known to be broken; nobody has tested them here.
+Older Node belongs to the plain JavaScript host-version probe, which hasn't
+run live yet and wouldn't cover this pilot in any case.

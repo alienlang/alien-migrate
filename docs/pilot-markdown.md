@@ -1,40 +1,47 @@
 # Pilot Report: Wave 0 and Wave 1 of Python-Markdown
 
 I took a real public Python repository through the static waves using only the generated
-ABI, and the honest result is that it got slightly slower. Python-Markdown ended up 1.5%
-slower end to end, because the nodes the current ABI can express aren't where the
-converter spends its time. That finding is the point of this pilot, since it says which
-ABI work would change the answer and which wouldn't.
+ABI, and the first honest result was that it got slightly slower. Python-Markdown ended
+up 1.5% slower end to end, because the nodes that ABI could express weren't where the
+converter spends its time. v0.8.0 reran it on ranges, tuples, records, and host-run
+matches, and the coarse stage now sits at about even. Both results are the point of this
+pilot, since together they say which ABI work changed the answer and which crossings
+still aren't worth making.
 
 ## At a Glance
 
-The pilot migrated 26 of the 230 Wave-0 and Wave-1 nodes, kept the public API unchanged,
+The pilot first migrated 26 of the 230 Wave-0 and Wave-1 nodes, kept the public API unchanged,
 and passed the unmodified upstream suite. Most of what's left needs a host object or a
-receiver, but the computation worth having sits behind `list[str]` and a second return
-value.
+receiver. The computation worth having then sat behind `list[str]` and a second return
+value, and the later sections follow what happened when those boundaries, and then
+ranges and records, arrived.
 
-- **End to end, upstream's own documentation:** the full migration ran at 0.98x on the
+- **The first run, end to end on upstream's own documentation:** the full migration ran at 0.98x on the
   core converter (134.7 ms to 136.8 ms) and 0.99x with ten extensions (197.6 ms to
   200.5 ms), over 68 files and 312,396 characters. Every stage produced output identical
   to upstream.
 - **Seam collapse:** `is_blocked` reached 1.56x once it absorbed `rule_of_3`, up from
   1.45x with the boundary still between them. A delimiter-heavy document couldn't see
   that gain, though, and it ran at 0.97x overall.
-- **Coverage:** 6 of 62 Wave-0 nodes and 20 of 168 Wave-1 nodes moved. Four more nodes
+- **Coverage in that run:** 6 of 62 Wave-0 nodes and 20 of 168 Wave-1 nodes moved. Four more nodes
   were expressible and I abandoned them anyway, while 12 stubs hold no computation and
   don't count either way.
 - **Correctness:** 1,238 upstream tests passed and 52 skipped, out of 1,290 total, the
-  same as upstream, and 108,046 direct comparisons against the original functions matched.
-- **The useful gaps:** `list[str]` blocked 10 nodes and 243 upstream lines, and a single
+  same as upstream, at the final stage of each run. Direct comparisons against the
+  original functions grew from 108,046 in the first run to 171,485 in the v0.8.0 rerun.
+- **The useful gaps then:** `list[str]` blocked 10 nodes and 243 upstream lines, and a single
   return value blocked another 10. Those two groups hold real text transforms, which is
   more than I can say for the 78 nodes that need a host object.
 - **One of those nodes now runs:** `NormalizeWhitespace.run` migrated through the new
   `str-list` ABI at **1.10x** end to end through Python. The whole converter still
-  isn't faster, which the next section doesn't try to soften.
-- **The v0.8.0 rerun separates the boundary types.** Coarse native lists took
-  the extension workload to **1.01x**, record lists gave most of that back,
-  and a match tape per tiny call dropped the library to **0.83x** core and
-  **0.90x** with extensions. That section follows the v0.7.0 one below.
+  wasn't faster in that release, which the next section doesn't try to soften.
+- **The v0.8.0 rerun separates the boundary types.** On the shipped native
+  codec, stage 6 ran at **1.00x** on the core converter and **1.02x** with
+  extensions, and that's a migration someone could ship. The chatty stage 7
+  ran at **0.97x** core and **1.00x** with extensions, because the
+  placeholder search still replays at only **0.18x**. The dated first-codec
+  run stays in the report too, where stage 7 had fallen to **0.83x** core,
+  because it's the evidence the codec work came from.
 
 ## What v0.7.0 Integration Changed
 

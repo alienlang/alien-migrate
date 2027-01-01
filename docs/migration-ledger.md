@@ -518,8 +518,10 @@ Linux x86-64. They aren't synthetic size claims.
 
 - **Python-Markdown:** `plan` froze 1,476 nodes (417 code and 1,059 test)
   across 9 call waves in 0.443 s. `next` took 0.079 s, and a clean `status`
-  rescan took 0.451 s. Call wave 0 holds 182 code nodes, and 115 of them have
-  unresolved calls, so the queue keeps confirmed leaves in front and labels
+  rescan took 0.451 s. Those timings are the original run's. Rescanning the
+  same checkout with the v0.8.0 scanner still finds 1,476 nodes and 182 code
+  nodes in call wave 0, while module data drops the unresolved ones there
+  from 115 to 113, so the queue keeps confirmed leaves in front and labels
   the rest as unknowns.
 - **marked:** `plan` froze 332 nodes (257 code and 75 test) across 7 call
   waves in 0.654 s. `next` took 0.447 s, and a clean `status` rescan took

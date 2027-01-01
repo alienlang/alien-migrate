@@ -20,16 +20,19 @@ interpreter.
   100% of loop-bearing lines behind strings and diff records, its 28
   standard-library tests pass untouched, and upstream ships the speed-test
   texts and harness. It scored 83 of 100, well ahead of the next candidate.
-- **The gate it missed:** the scanner resolved 88.9% of imports against a 90%
-  floor, because it can't resolve the implicit module attribute in
-  `from .diff_match_patch import __doc__`. That's one import in nine and a
-  scanner gap rather than hidden dispatch, but the floor was written before
-  the scan, so a reader who wants a clean pass should read the answer as
-  "none" until the scanner resolves implicit module attributes.
-- **Two blockers inside the seam matter more than the import.** The Myers
+- **The gate it missed:** at selection time the scanner resolved 88.9% of
+  imports against a 90% floor, because it couldn't resolve the implicit
+  module attribute in `from .diff_match_patch import __doc__`. That's one
+  import in nine and a scanner gap rather than hidden dispatch. The scanner
+  has since learned module data and resolves all nine, but the floor was
+  written before the scan and nobody rescored any candidate, so the pick
+  stays conditional and a reader who wants a clean pass should still read
+  the selection's answer as "none".
+- **Two blockers inside the seam mattered more than the import.** The Myers
   loop reads the wall clock to enforce a deadline, and semantic cleanup asks
   Unicode whether boundary characters are alphanumeric or whitespace.
-  Substrings and records alone won't move those nodes.
+  Substrings and records alone wouldn't have moved those nodes. The pilot
+  settled both for its own code, and the update below says how.
 - **The widening is part of the result.** I added five repositories once, in
   the same shapes and under the same gates, after the original seven produced
   no good candidate. There wasn't a second widening.
@@ -75,8 +78,9 @@ The diff record is where names stopped being enough, and it no longer is:
   that count rather than at a rounder one. A trivial echo of a similar
   2,187-tuple list took 2.1 ms through Python against 0.043 ms for a host
   copy, which is the same lesson tokens taught. Expressibility came back,
-  and the pilot still needs real work per coarse crossing before the boundary
-  pays for itself.
+  and the pilot still needed real work per coarse crossing before the
+  boundary paid for itself. Its trivial record readers later confirmed that
+  at about 0.19x.
 - **Identity and in-place mutation didn't come back with it.** The ABI returns
   a new list, while several cleanup passes mutate the list they were handed
   and callers may keep a reference to that exact list. A shim has to decide
@@ -102,8 +106,10 @@ The diff record is where names stopped being enough, and it no longer is:
 Integration by itself didn't settle the two blockers this file already named, and
 the tuple work didn't touch them either. There's still no clock a kernel can
 check and no Unicode database in the boundary. The pilot settled both for its own
-code instead, and the outcome below says how. The scanner still can't resolve the
-implicit `__doc__` import, so the import floor remains missed. The
+code instead, and the outcome below says how. The scanner couldn't resolve
+the implicit `__doc__` import when this check ran, either; the dated note
+next records when that changed, and the import floor was missed at selection
+time regardless. The
 host-version matrix is configured for Python 3.11 through 3.14, and its data
 slice now calls tuples and bytes directly, but it hasn't run live yet and it
 doesn't run upstream test suites in any case. Every candidate suite here ran
@@ -536,16 +542,18 @@ had to pass the same gates, and it didn't.
 
 ## The Conditional Pick and Its Pilot Contract
 
-I pick `diff-match-patch-python/diff-match-patch` for the pilot, on
-conditions that have to be settled before anyone writes a kernel. First, the
-scanner should resolve implicit module attributes such as `__doc__`, or the
-release should say plainly that its selection gate wasn't met. Second, the
-pilot needs a written answer for the wall clock and for Unicode boundary
-classes, because substrings and records don't answer either question.
-Integration briefly added a third condition the selection couldn't have
-known, since upstream diffs are tuples and records were dicts. The tuple form
-has since joined the ABI, so that condition is settled and the two original
-ones are what's left.
+I picked `diff-match-patch-python/diff-match-patch` for the pilot, on
+conditions that had to be settled before anyone wrote a kernel. The release
+says plainly that its import gate wasn't met at selection time, even though
+the scanner has since learned implicit module attributes such as `__doc__`.
+The pilot also needed a written answer for the wall clock and for Unicode
+boundary classes, because substrings and records don't answer either
+question. Integration briefly added a third condition the selection couldn't
+have known, since upstream diffs are tuples and records were dicts. The
+tuple form joined the ABI, the host now calibrates a work budget for finite
+deadlines, and the running interpreter supplies the Unicode classes. The
+contract below stays as the brief the pilot worked from, with the outcome
+named where it changed.
 
 The repository earns the pick on substance rather than on a flattering
 corner. Diff, fuzzy matching, and patching are three real stages, the largest
@@ -554,7 +562,7 @@ passes and the Myers bisect at the top without a profile. Its one upstream
 speed test is a single pair of texts, which is a limitation to state in the
 pilot, but upstream chose the pair and the configuration.
 
-### Exact shapes the pilot needs
+### Exact shapes the pilot needed
 
 - **A diff record** is a fixed pair of an operation and a string, in a list.
   Operations are -1, 0, and 1 in valid diffs, although callers can hand the
@@ -564,7 +572,7 @@ pilot, but upstream chose the pair and the configuration.
   matters even when tuples get replaced. The shipped wrapper now accepts this
   shape as a tuple list and refuses wrong arity and wrong types by name. It
   doesn't constrain the operation to -1, 0, or 1, though, and it returns a
-  new list, so the pilot still owns the domain guards and the identity
+  new list, so the pilot owned the domain guards and the identity
   question at every seam.
 - **Substrings carry codepoint offsets.** Common prefixes and suffixes, the
   five pieces of a half match, line-array entries, bisect split points, and
@@ -576,14 +584,14 @@ pilot, but upstream chose the pair and the configuration.
 - **`diff_linesToChars` returns three values,** two encoded strings and a
   list of line strings whose first entry is empty. Worse, the encoded strings
   use line numbers as codepoints, so a document with enough unique lines
-  produces lone surrogates. A collapsed seam should keep line numbers as
+  produces lone surrogates. The collapsed seam does keep line numbers as
   integers internally instead of pretending that string can cross the ABI.
 - **Patch objects stay in the host.** A patch holds a list of diff records
   beside optional starts and lengths, and a patch list therefore nests
   records inside records, and the patch itself is an attribute object rather
   than a dict or a tuple. The criteria didn't count that as a pending record,
   and neither does the shipped ABI, since a record can't hold a list even
-  though optionals and bytes fields now exist. The pilot shouldn't smuggle it
+  though optionals and bytes fields now exist. The pilot didn't smuggle it
   through bytes.
 - **Scalar configuration is genuinely scalar.** A shim may extract the
   timeout, edit cost, match threshold and distance, patch thresholds, margin,
@@ -596,40 +604,42 @@ pilot, but upstream chose the pair and the configuration.
 the default timeout is one second. Upstream's speed test disables that
 timeout, so a native bisect scoped to an infinite deadline would make the
 headline workload fast while ordinary default calls still ran the Python
-loop. The pilot may choose that scope, but only if it documents finite
-timeouts as unsupported up front and publishes the default-timeout run on the
-same upstream texts beside the speed-test number. A clock capability in the
-generated boundary would be better, and this selection is the evidence for
+loop. The pilot didn't choose that scope. Finite deadlines run natively
+through a work budget the host calibrates, expired and infinite deadlines
+stay exact, and the report publishes the default-timeout run beside the
+headline without calling it a ratio. A clock capability in the generated
+boundary would still be better, and this selection is the evidence for
 asking.
 
 Semantic cleanup has the quieter version of the same problem. Its boundary
 score asks whether characters are alphanumeric or whitespace, and upstream
-doesn't carry tables that answer those questions. Leaving
-`diff_cleanupSemanticLossless` in Python is honest piecemeal migration.
-Generating Unicode tables from whatever interpreter built the pilot isn't,
-since the tables would drift from the interpreter that runs it.
+doesn't carry tables that answer those questions. The shim asks the running
+interpreter about the distinct non-ASCII characters in each call instead of
+leaving `diff_cleanupSemanticLossless` in Python. Generating Unicode tables
+from whatever interpreter built the pilot still wouldn't do, since the
+tables would drift from the interpreter that runs it.
 
 ### Starting order and frozen workload
 
-The first stage should follow `call_wave`, not taste. Common prefix, suffix,
+The stages did follow `call_wave`, not taste. Common prefix, suffix,
 and overlap come first with the record readers `diff_xIndex`, `diff_text1`,
 `diff_text2`, and `diff_levenshtein`, followed by `diff_cleanupMerge` and
 `match_bitap`, then `diff_cleanupEfficiency` and the half match. The
 recursive component holding `diff_main`, `diff_compute`, `diff_lineMode`,
-`diff_bisect`, and `diff_bisectSplit` moves together or not at all, and its
-recursion depth and stack use need bounds before a kernel exists.
+`diff_bisect`, and `diff_bisectSplit` moved together, with an explicit task stack and scratch bounds in the kernel.
 
 The headline workload is frozen as upstream wrote it: `speedtest1.txt` at
 12,979 bytes and `speedtest2.txt` at 11,918 bytes, `Diff_Timeout = 0.0`, one
 reverse warmup, and `diff_main(text1, text2, False)` timed end to end through
-Python. The pilot may repeat that call for a stable median, but it may not
+Python. The pilot repeated that call for stable medians, and it didn't
 choose an edit rate, a larger text, or a friendlier pair. A default-timeout
-run on the same pair is a required honesty check rather than a second
-headline, and the 28 untouched tests have to pass at every stage.
+run on the same pair was a required honesty check rather than a second
+headline, and the 28 untouched tests passed at every stage.
 
-Unsupported scope belongs in the pilot documentation before the code. That
-list starts with finite deadlines unless the boundary gains a clock, Unicode
-boundary classes, nested patch objects, the match alphabet as a dict,
+Unsupported scope belongs in the pilot documentation before the code, and
+the pilot report puts it there. Finite deadlines and Unicode boundary
+classes got the bounded shim answers above rather than boundary
+capabilities. The remaining list starts with nested patch objects, the match alphabet as a dict,
 lone-surrogate inputs and line encodings, string and list subclasses whose
 identity upstream preserves, explicit deadline objects that aren't numbers,
 and malformed diff records beyond the arity and type checks the wrapper now
@@ -638,17 +648,19 @@ this file doesn't widen it.
 
 ## What This Selection Doesn't Show
 
-This pilot won't say that ordinary libraries become fast, because the
+This pilot doesn't say that ordinary libraries become fast, because the
 selection went looking for an algorithm behind two strings after Markdown
-and marked showed the opposite shape. It also won't support a broad claim if
-the native code only runs with the timeout disabled, if the shim walks
-containers, or if the timing leaves out the host boundary. A single
-upstream text pair can show whether a coarse diff seam pays, and that's all
-it can show.
+and marked showed the opposite shape. The native code does run with the
+default timeout, through a calibrated work budget, but that run isn't a
+speedup ratio, since upstream gave up where the migrated seam finished. The
+shim also doesn't walk containers into a tape by hand, and the timing
+includes the host boundary. A single upstream text pair can show whether a
+coarse diff seam pays, and that's all it can show.
 
-If the scanner keeps missing `__doc__` and the release insists on a clean
-gate pass, then this selection has no pick and the pilot should wait. I don't
-think that would be the better engineering call, since the unresolved import
-hides no code and the real risks are the clock and Unicode. The distinction
-still belongs to the release, not to a selection file that quietly rewrites
-its own criteria after seeing the numbers.
+The scanner has since learned `__doc__`, and the release ran the conditional
+pick rather than insisting on a clean gate pass after the fact. I still think
+that was the better engineering call, since the unresolved import hid no
+code and the real risks were the clock and Unicode. The distinction belongs
+to the release, though, not to a selection file that quietly rewrites its
+own criteria after seeing the numbers. The floor was missed at selection
+time, and this selection still has no clean pick.

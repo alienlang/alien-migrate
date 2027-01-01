@@ -699,7 +699,7 @@
         (cond
           ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
           ((or (equal cmd "--version") (equal cmd "-V") (equal cmd "version"))
-           (progn (write-stdout "alien-migrate 0.7.0\n") 0))
+           (progn (write-stdout "alien-migrate 0.8.0\n") 0))
           ((equal cmd "scan")
            (let ((pr (parse-flags-strict rest (list "--target" "--repo" "--static" "--workload" "--config" "--exclude" "--pythonpath" "--json" "--python" "--node") (make-map))))
              (if (at pr 0) (cmd-scan (at pr 1)) (flag-err (at pr 2)))))

@@ -8,7 +8,9 @@ all `744` BurntSushi `toml-test` valid and invalid files).
 
 Both Slice 1 and Slice 2 build with `CC=/nonexistent/cc`: zero `.c` files, zero
 `cc`, zero `Python.h`, and zero `datetime.h`, linked directly with bare `ld`
-into portable CPython 3.11+ `.abi3.so` extensions.
+into CPython `.abi3.so` extensions that target the 3.11+ stable API.
+Nobody has run this pilot on 3.11, though, and the configured host-version
+matrix hasn't run live yet, so the measurements below speak for 3.14 alone.
 
 ## At a Glance
 
@@ -67,7 +69,7 @@ Running `alien-migrate scan` against `hukkin/tomli` on `benchmark/data.toml`
     `(als-extra "tomli_materializer.als")` and `(custom-als "am_pyfn_loads_fast")`)
     walks the event tape in native code with stack-first `FlagMap` and `KeyBuf`
     structures, single-key / flat-array / flat-inline-table fast paths, 8-byte
-    SWAR `\r` scanning, and portable CPython 3.11+ `abi3` calls (zero `cc`,
+    SWAR `\r` scanning, and CPython `abi3` calls aimed at the declared 3.11+ floor (zero `cc`,
     zero `Python.h`, zero `datetime.h`).
   - On negative lexer return codes, syntax/semantic errors, lone surrogates, or
     custom `parse_float` callbacks, the bridge delegates cleanly to upstream

@@ -305,7 +305,8 @@
                             "- Rationale: " (j/jget-str adv "reason" "") "\n"
                             "- Optimization levers:\n")))
            (with-levs (fmt-lever-lines levs 0 (len levs) head))
-           (tail (cons (cat "- Acceptance gates: verify_mismatches=0, suite_parity_required=true, "
+           (tail (cons (cat "- Seams that shouldn't cross: tiny per-token or per-match decisions, constants, identity methods, a comparison after a host regex, and trivial record readers stay cheaper in the host. Records buy expressibility where the work is trivial, and a substring range can rescue a native seam that's copying a large suffix without being a reason to move indexOf out of JavaScript.\n"
+                            "- Acceptance gates: verify_mismatches=0, suite_parity_required=true, "
                             "min_coarse_speedup_x=3.0, max_cv_pct=10.0\n"
                             "\nSuggested migrate.sexp template:\n"
                             (j/jget-str adv "manifest_template" ""))
@@ -322,14 +323,14 @@
               "- Valid param types: i64, int, u64, i32, u32, f32, f64, bool, bytes, mut-bytes, str, str-list, substr, match, (record ...), (tuple ...), (record-list ...), (tuple-list ...), (optional T), f32-slice, mut-f32-slice, f64-slice, mut-f64-slice, i64-slice, mut-i64-slice.\n"
               "- Valid return types: i64, int, u64, i32, u32, f32, f64, bool, void, err-i64, bytes-out, str-out, str-list-out, (pair <str-out|i64|bool> <str-out|i64|bool>), (record ...), (tuple ...), (record-list ...), (tuple-list ...), (optional T); see docs/abi.md for the supported scope, layouts, and measured copy costs.\n"
               "- Never put leading underscores in slice or fn names; avoid Python/JS/C/wrapper keywords (then, BACKEND, memory, etc.).\n"
-              "- Data types (substr, match, records, tuples, their lists, optionals) require (mode alien-s) and cannot combine with custom-als. A record is a dict or object and a tuple is a Python tuple or a JavaScript array, over the same tape. Verify refuses a match export, so a match node needs a domain harness and cannot be accepted yet.\n"
+              "- Data types (substr, match, records, tuples, their lists, optionals) require (mode alien-s) and cannot combine with custom-als, under ABI fingerprint v6 (v3 to v5 receipts are stale). A record is a dict or object and a tuple is a Python tuple or a JavaScript array, over the same tape. Python handles every shape in its native bridge. Node keeps records, their lists, nested tuples, ranges, and matches in JavaScript on purpose, because the JIT beat public Node-API there, while its addon keeps optional leaves and flat tuples. Verify refuses a match export, so a match node needs a domain harness and cannot be accepted yet.\n"
               "- (gil-release t) is rejected on writable mut-* buffer parameters.\n"
               "- Include (fallback-env \"ALIEN_MIGRATE_FALLBACK\") on python/node (omitted on wasm) and (verify-ir t).\n"))
         ((equal t0 "alien-s")
          (cat "Typed Alien-S (.als) optimization rules:\n"
               "- Zero GC, zero libc, zero TLS, zero C compiler (100% Pure Alien-S abi3/N-API/wasm32 bridges).\n"
-              "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF, and Wasm32.\n"
-              "- Use substr when a kernel needs a range of a large string, flat records, tuples, and optionals for declared data, and match when the host should run its own regex (docs/abi.md). Records, matches, and small lists buy expressibility, not speed on trivial work: marked's tokens and rule consumers reached only 0.22x, so keep tiny per-token decisions in the host and measure the boundary before moving even a range.\n"
+              "- Use portable v128 SIMD primitives (load-v128-u8, v128-splat-u8, v128-i8x16-eq, v128-u8x16-or, v128-extract-i32) with (allow-fp-simd t) across x86-64, AArch64, Apple Silicon, Win64 COFF kernels, and Wasm32. A COFF kernel isn't Windows support: the pinned compiler refuses both generated bridges, so native .pyd and .node builds still fail closed.\n"
+              "- Use substr when a kernel needs a range of a large string, flat records, tuples, and optionals for declared data, and match when the host should run its own regex (docs/abi.md). Records, matches, and small lists buy expressibility, not speed on trivial work: marked's data stage reached only 0.22x with ranges at 0.59x, Markdown's coarse stage ran 1.00x core and 1.02x with extensions while its placeholder search replayed at 0.18x, and diff-match-patch's 23.22x to 23.49x came from a deliberately computation-heavy pick that isn't representative. Keep tiny decisions in the host, and measure the library rather than the kernel.\n"
               "- Pass caller-owned scratch slices instead of (local-buf ...) inside framed functions that call-leaf.\n"
               "- Use explicit iterative stacks for nested parsers to avoid worker-thread stack overflow.\n"))
         ((equal t0 "alien-lib")
@@ -340,7 +341,7 @@
               "- Note: fixnum domain for i64 in alien-lib is signed 61-bit (-(1<<60)..(1<<60)-1).\n"))
         ((equal t0 "event-tape")
          (cat "Coalesced event-tape pattern (best for parsers/codecs):\n"
-              "- Never call native scanners per token or per line from Python/Node (chatty FFI caps gains near 1.1x).\n"
+              "- Never call native scanners per token or per line from Python/Node (marked reached 0.22x that way, and even tomli leaf scanners only reached 1.10x).\n"
               "- Scan the whole document in one GIL-free Alien-S call writing flat fixed-width records into a tape buffer.\n"
               "- Materialize host dict/list/str objects in a single zero-C Typed Alien-S loop via (als-extra \"...\") and (custom-als \"...\").\n"
               "- Fall back cleanly to the reference implementation on syntax errors, lone surrogates, or custom callbacks.\n"))
@@ -359,4 +360,6 @@
               "- Topics: overview, manifest, alien-s, alien-lib, event-tape, optimize-loop.\n"
               "- Core rule: start from confirmed leaves, verify unknowns and semantic cliffs, and promote callers by call_wave. For long work, freeze the graph with migrate_plan and take packets from migrate_next.\n"
               "- Always keep ALIEN_MIGRATE_FALLBACK=1 rollback working.\n"
-              "- Typical targets: 0 verify mismatches, full suite parity, CV <= 10%.\n"))))))
+              "- Typical targets: 0 verify mismatches, full suite parity, CV <= 10%.\n"
+              "- Node 18 and Python 3.11 are declared floors nobody has watched pass yet, because their CI matrix hasn't run live. Erasable TypeScript as its own reference needs type stripping by default, which starts at 22.18 in the Node 22 line; the suite pins that 22 range and marked ran there, while later majors are untested.\n"
+              "- Don't quote a timeout as a speedup when one side gave up and the other finished. That isn't comparable work, whatever the times look like.\n"))))))

@@ -32,9 +32,13 @@ Add `alien-migrate` to your MCP client configuration:
 }
 ```
 
-When `alien`, `python3` (3.11+), and optionally `node` are already on `PATH`,
+When `alien`, `python3`, and optionally `node` are already on `PATH`,
 and `alien-pit` is installed at `$HOME/.local/bin/alien-pit` or on `PATH`,
-the `env` block is optional. Set `ALIEN_PIT_BIN` (or pass `--pit-bin` / `pit_bin`)
+the `env` block is optional. Python 3.11 and Node 18 are declared floors
+nobody has watched pass yet, because their CI matrix hasn't run live.
+Erasable TypeScript as its own verify reference needs type stripping by
+default, which starts at 22.18 in the Node 22 line; the suite pins that 22
+range, and later majors are untested. Set `ALIEN_PIT_BIN` (or pass `--pit-bin` / `pit_bin`)
 to pin a specific `alien-pit` executable.
 
 ## Exposed MCP Tools (17)

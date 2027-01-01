@@ -20,7 +20,7 @@
   (import am_ledger :as led)
 
   ;; Returns MCP server semantic version string.
-  (def- server-version () -> str "0.7.0")
+  (def- server-version () -> str "0.8.0")
 
   ;; Returns concise MCP server instructions guiding agents to convert and optimize.
   (def- server-instructions () -> str

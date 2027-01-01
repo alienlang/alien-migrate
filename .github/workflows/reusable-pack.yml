@@ -16,9 +16,9 @@ on:
         required: true
         type: string
       alien_migrate_version:
-        description: "alien-migrate release tag to download (e.g. v0.7.0), or 'local' to build from caller repo"
+        description: "alien-migrate release tag to download (e.g. v0.8.0), or 'local' to build from caller repo"
         required: false
-        default: "v0.7.0"
+        default: "v0.8.0"
         type: string
       alien_rev:
         description: "Pinned 40-hex commit SHA of alienlang/alien compiler toolchain"
