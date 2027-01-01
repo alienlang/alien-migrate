@@ -34,6 +34,69 @@ interpreter.
   the same shapes and under the same gates, after the original seven produced
   no good candidate. There wasn't a second widening.
 
+## What Integration Changed, and What It Didn't
+
+This section was written when the selection met the finished data ABI and
+the host-version CI described in [docs/abi.md](abi.md) and
+[docs/migration-ledger.md](migration-ledger.md). The criteria file hasn't
+changed, and neither have the gates, labels, or scores below. "Expressible
+now" still means the v0.7.0 ABI at selection time, while "pending" still
+means the substring or record shapes the criteria allowed before anyone knew
+which ones would ship. Rescoring twelve repositories after seeing the ABI
+would defeat the reason for committing criteria first, so this section does
+the narrower job of checking the pick against the code that exists.
+
+Some of the contract landed exactly as the selection needed it. A `substr`
+parameter takes the parent string with a start and an end in Python
+codepoints, and it doesn't clamp, doesn't accept negative indices, and
+refuses a lone surrogate inside the range instead of replacing it. Flat
+records, lists of records, optionals around one stated type, and a tape for
+a match the host already ran are all in the tree, the fingerprint is v5, and
+a v4 receipt reads as stale rather than as a mysterious mismatch.
+
+The diff record is where names stop being enough, and it's a third condition
+beside the clock and Unicode rather than a detail a pilot should discover in
+a kernel:
+
+- **Upstream diffs are tuples, and generated Python records are dicts.** A
+  diff is `(-1, "text")` in a list, while the wrapper accepts a `dict` for a
+  record and returns a new plain `dict`, with `dict[str, object]` in the
+  stub because it doesn't invent a `TypedDict` per schema. A tuple doesn't
+  become a record because its shape is fixed. A shim could convert every
+  tuple on the way in and every dict on the way out, but that's the container
+  walk the criteria forbade, since it would measure hand-written Python
+  serialization while claiming to test the generated boundary. Records also
+  buy expressibility rather than speed on trivial work: raising the depth of
+  1,000 tokens took 9.5 ms through Python against 0.21 ms for the host loop
+  that does only that, so even a tuple form would need real work per coarse
+  crossing before it paid.
+- **The headline seam therefore isn't covered as it stands.** Common prefix,
+  suffix, and overlap can cross as strings or ranges, but `diff_main`
+  returns a list of tuples, the cleanup passes and record readers take lists
+  of tuples, and several of them mutate the list in place while the ABI
+  returns a new list with no identity. Before anyone writes a kernel, the
+  pilot needs one of two written answers: a tuple record form joins the ABI
+  in its own scope, or the pilot stays with the string kernels and documents
+  that the public seam and the cleanup stages don't move. Quiet conversion in
+  a shim isn't a third answer under these criteria.
+- **The other named shapes mostly stay blocked.** A record can't hold a list,
+  so `diff_linesToChars` still can't return its two encoded strings beside
+  the line list, and a patch still can't nest its diffs, although its optional
+  starts and lengths would be expressible on their own. Record fields don't
+  include `bytes`, which the criteria had allowed in a pending record, and
+  data types need `(mode alien-s)` and can't combine with `custom-als`. The
+  match tape doesn't rescue the internal blank-line regexes either, because
+  the host has to run the pattern first and `verify` refuses a match export,
+  so using one would keep the loop in Python.
+
+Nothing in integration settled the two blockers this file already named.
+There's still no clock a kernel can check and no Unicode database, and the
+scanner still can't resolve the implicit `__doc__` import, so the import
+floor remains missed. The host-version matrix is configured for Python 3.11
+through 3.14, but it hasn't run live yet, and it doesn't run upstream test
+suites in any case. Every candidate suite here ran on CPython 3.14 alone, so
+a pilot shouldn't claim diff-match-patch on 3.11 from either file.
+
 ## How the Evidence Was Collected
 
 Every repository was scanned with `alien-migrate scan --target python
@@ -415,12 +478,16 @@ had to pass the same gates, and it didn't.
 
 ## The Conditional Pick and Its Pilot Contract
 
-I pick `diff-match-patch-python/diff-match-patch` for the pilot, on two
+I pick `diff-match-patch-python/diff-match-patch` for the pilot, on
 conditions that have to be settled before anyone writes a kernel. First, the
 scanner should resolve implicit module attributes such as `__doc__`, or the
 release should say plainly that its selection gate wasn't met. Second, the
 pilot needs a written answer for the wall clock and for Unicode boundary
-classes, because substrings and records don't answer either question.
+classes, because substrings and records don't answer either question. The
+integration section above adds a third condition the selection couldn't have
+known: upstream diffs are tuples and generated Python records are dicts, so
+the pilot also needs a tuple record form in scope or a scope that doesn't
+cross diff lists at all.
 
 The repository earns the pick on substance rather than on a flattering
 corner. Diff, fuzzy matching, and patching are three real stages, the largest
@@ -435,13 +502,17 @@ pilot, but upstream chose the pair and the configuration.
   Operations are -1, 0, and 1 in valid diffs, although callers can hand the
   cleanup functions other integers and malformed records, so the guards
   belong in the contract rather than in a later bug report. Several cleanup
-  functions mutate the list in place, which means list identity matters even
-  when tuples get replaced.
+  functions mutate the list in place, which means list identity
+  matters even when tuples get replaced. The shipped wrapper doesn't accept
+  this shape: Python records are dicts in and new plain dicts out, and the
+  tuple case is pinned by a test so it fails by name rather than by surprise.
 - **Substrings carry codepoint offsets.** Common prefixes and suffixes, the
   five pieces of a half match, line-array entries, bisect split points, and
-  shifted cleanup text all count Python codepoints. A byte-offset substring
-  type doesn't cover them until the kernel owns the conversion, and lone
-  surrogates have to fall back to upstream because UTF-8 can't carry them.
+  shifted cleanup text all count Python codepoints. The shipped `substr`
+  uses exactly those units and gives the kernel the range's UTF-8 beside its
+  codepoint start and length, so a kernel that reports an index still owns
+  counting codepoints in that range. Lone surrogates have to fall back to
+  upstream because UTF-8 can't carry them.
 - **`diff_linesToChars` returns three values,** two encoded strings and a
   list of line strings whose first entry is empty. Worse, the encoded strings
   use line numbers as codepoints, so a document with enough unique lines
@@ -450,7 +521,8 @@ pilot, but upstream chose the pair and the configuration.
 - **Patch objects stay in the host.** A patch holds a list of diff records
   beside optional starts and lengths, and a patch list therefore nests
   records inside records. The criteria didn't count that as a pending record,
-  and the pilot shouldn't smuggle it through bytes.
+  and neither does the shipped ABI, since a record can't hold a list even
+  though optionals now exist. The pilot shouldn't smuggle it through bytes.
 - **Scalar configuration is genuinely scalar.** A shim may extract the
   timeout, edit cost, match threshold and distance, patch thresholds, margin,
   and maximum bits. It may not build the Bitap alphabet, walk diffs to repair
@@ -498,8 +570,9 @@ list starts with finite deadlines unless the boundary gains a clock, Unicode
 boundary classes, nested patch objects, the match alphabet as a dict,
 lone-surrogate inputs and line encodings, string and list subclasses whose
 identity upstream preserves, explicit deadline objects that aren't numbers,
-and malformed diff records. Nothing here promises that the incoming
-substring and record ABI covers a shape until its documentation says so.
+malformed diff records, and tuple diff records unless a tuple form joins the
+ABI first. [docs/abi.md](abi.md) is the contract for which shapes exist, and
+this file doesn't widen it.
 
 ## What This Selection Doesn't Show
 

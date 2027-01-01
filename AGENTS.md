@@ -36,6 +36,10 @@ before making changes:
 - **Verification commands:**
   - `make ALIEN_DIR=/path/to/alien check`
   - `make ALIEN_DIR=/path/to/alien test`
+  - `make ALIEN_DIR=/path/to/alien test-host-versions` for the bounded
+    ledger and data probe, which only speaks for the `PYTHON3` and `NODE`
+    binaries it's handed; don't claim an older host from a local run or from
+    a configured CI leg that hasn't run live.
   - Optional live `hukkin/tomli` pilot:
     `alien-run --lib-dir "$ALIEN_DIR/lib" --lib-dir src --lib-dir examples/tomli_pilot examples/tomli_pilot/run_pilot.aln --tomli-dir /path/to/tomli --out /tmp/tomli-out --alien-dir "$ALIEN_DIR"`
 

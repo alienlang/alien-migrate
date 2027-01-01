@@ -88,13 +88,28 @@ or in a hand-written `custom-als` materializer.
   manifest names, so an arbitrary `dict[str, str]`, a set, a list inside a
   record, nested token lists, and variable-length numeric lists stay out.
   There's no `object`, and the only union is an optional around one stated
-  type.
+  type. Record fields don't include `bytes` either, and an optional can't
+  wrap another optional or a record list.
+- **Python tuples and attribute objects as records.** A Python record is a
+  `dict`, and a returned record is a new plain `dict`. A tuple, a named
+  tuple, and an object whose fields live in attributes don't become records
+  because their shape is fixed, so libraries whose records are
+  `(operation, text)` tuples can't hand those lists to a kernel as they
+  stand. Converting every tuple in a shim is a container walk with its own
+  cost, not the generated boundary this page describes, and a pilot that
+  needs the tuple form should say so before it writes kernels.
 - **Three or more pair returns.** A pair holds exactly two values drawn from
   `str-out`, `i64`, and `bool`. A flat record return covers named results,
   but anonymous tuples and lists inside records aren't pair components.
 - **Rich errors.** The kernel error channel carries a negative code and a
   fixed exception type. It can't format a message, name a class, or attach a
   position, so a shim still raises anything that needs detail.
+- **Host services inside the kernel.** There's no clock, so a deadline a
+  loop checks as it runs can't move with the loop, and there's no Unicode
+  database, so alphanumeric and whitespace classes, normalization, and case
+  folding stay where the interpreter's tables are. Generating tables from
+  whichever interpreter built a slice isn't a substitute, since they'd
+  drift from the interpreter that runs it.
 - **Mutable input with an output buffer, and other combinations.** `mut-*`
   slices can't combine with any output-buffer return, records included,
   because growing the buffer runs the kernel a second time. Data types
@@ -419,8 +434,11 @@ the output buffer to every buffer return. A kernel whose signature drifts from
 the manifest fails the build with the parameter that doesn't match.
 
 The ABI fingerprint covers every data schema as well, so a packaged slice can't
-quietly reuse a receipt from a different contract. Adding those fields moved
-the fingerprint from v4 to v5. A build, verify, or bench receipt that still
+quietly reuse a receipt from a different contract. The host-version probe
+asserts that both its ledger bridge and its data slice carry `v5|`, although
+that assertion only becomes old-host evidence when the live CI matrix runs.
+Adding those fields moved the fingerprint from v4 to v5. A build, verify,
+or bench receipt that still
 carries v3 or v4 is stale, and the ledger says exactly which receipt it was,
 which fingerprint it carries, and that this build writes v5. It doesn't call
 the receipt a contract mismatch and leave you to work out why.

@@ -50,10 +50,15 @@ Core design goals:
     optional `(esm t)` (`node`), optimization level, `--verify-ir` setting,
     rollback env var, and typed `exports` (including optional `(custom-als "<sym>")`
     and `(py-sig ...)` / `(ts-sig ...)`). Generated exports can carry string
-    lists, substring ranges, flat records, optionals, lists of records, and
-    host regex matches, and they can return those data shapes, a pair, or an
-    unchanged string. `docs/abi.md` starts with the supported scope, because
-    data boundaries aren't host objects.
+    lists across either mode, while substring ranges, flat records,
+    optionals, lists of records, and matches from a regex the host ran need
+    `(mode alien-s)`. Returns cover records, record lists, and optionals
+    beside pairs and unchanged strings, but a range and a match are inputs
+    only, and `verify` refuses a match export because it doesn't know the
+    caller's pattern. Python records are dicts with a deliberately bland
+    `dict[str, object]` stub, where TypeScript declarations name every field.
+    `docs/abi.md` starts with the supported scope, because data boundaries
+    aren't host objects.
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /
     `(custom-c ...)` under the Zero-C Rule.
 - **Stage 3: Zero-C Native Bridge Generation and Build (`src/am_py_als_bridge.aln`, `src/am_node_als_bridge.aln`, `src/am_abi_check.aln`, `src/am_build.aln`):**
@@ -140,7 +145,7 @@ Core design goals:
 
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
-- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.98x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the new `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes.
+- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.98x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes. Substring ranges, flat records, optionals, and host-run matches have since joined the ABI, but neither library has been rerun on them, and the synthetic record measurement in `docs/abi.md` says records buy expressibility rather than speed on trivial work.
 - **Chatty per-item FFI and tiny linear-memory copies do not win:** Crossing Python
   or V8 N-API thousands of times for short strings (`1.10x` on `tomli` Slice 1,
   `0.44x-0.68x` on 200x short V8 strings), or copying 64 KiB into Wasm linear memory
@@ -150,9 +155,18 @@ Core design goals:
   loops, `2.40x` vs CPython C `bytes.count` and `60.57x` vs `sum(buf)`, `1.82x-1.90x`
   on Node TOML vs `smol-toml`, `13.06x-19.96x` on Node 64 KiB byte buffers, and
   `5.46x-8.03x` on Wasm32 SIMD128 64 KiB byte scans) is where large wins materialize.
-- **CI coverage:** GitHub Actions CI runs `CC=/nonexistent/cc` across Linux `x86-64`,
-  Linux `aarch64`, and macOS Apple Silicon (`aarch64-apple-darwin`) for code changes,
-  with a fast docs/SVG check path for documentation-only commits. Native Windows doesn't ship: the pinned compiler cross-compiles kernels but
-  refuses both generated bridges, so there's nothing to link yet. See
-  `docs/windows.md` for the exact compiler messages and what a Windows job
-  would have to prove.
+- **CI coverage:** For code changes, GitHub Actions is configured to run
+  `CC=/nonexistent/cc` across Linux `x86-64`, Linux `aarch64`, and macOS Apple
+  Silicon (`aarch64-apple-darwin`), with the full suite pinned to Node 22.18
+  or a later 22 because erasable TypeScript needs type stripping by default.
+  A separate Linux x86-64 matrix is configured for Node 18, 20, and 22 and
+  Python 3.11 through 3.14, and each leg runs the ledger proof path on a small
+  bytes bridge plus a directly called data slice under fingerprint v5.
+  Configuring that matrix isn't testing those hosts, though, so the older
+  floors stay unproven until it runs green live, and even a green run wouldn't
+  cover later majors, other architectures, or packaging. Documentation-only
+  commits take a fast docs and SVG check path that runs none of it. Native
+  Windows doesn't ship: the pinned compiler cross-compiles kernels but refuses
+  both generated bridges, the integrated data bridges included, so there's
+  nothing to link yet. See `docs/windows.md` for the exact compiler messages
+  and what a Windows job would have to prove.

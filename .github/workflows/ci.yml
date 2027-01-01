@@ -1,9 +1,10 @@
 # Multi-platform CI workflow: bootstraps pinned Alien once on Linux x86-64,
 # cross-builds AArch64 Linux tools and Apple Silicon bootstrap seed, then runs
 # make check + make test live with CC=/nonexistent/cc across Linux x86-64,
-# Linux AArch64, and macOS Apple Silicon. A separate Linux x86-64 matrix runs
-# the bounded host-version probe on the Node and Python versions the README
-# claims, because the full suite needs a Node that strips TypeScript types.
+# Linux AArch64, and macOS Apple Silicon. A separate Linux x86-64 matrix is
+# configured for the bounded host-version probe on the Node and Python floors
+# the README declares, because the full suite needs type stripping, and a
+# configured leg isn't evidence until it has run green live.
 
 name: CI
 
@@ -332,15 +333,21 @@ jobs:
             ./build/alien-migrate mutate --target examples/math_stats/stats_s.als --test-cmd "true" --min-score 0 --max 4
           fi
 
-  # The README claims Node 18+ and Python 3.11+, but verify and accept lean
-  # on host internals that a build alone wouldn't touch: V8's inspector and
-  # coverage on Node, and code-object identity, startup modules, and the
-  # bytecode cache on Python. Each leg runs the real plan, build, verify,
-  # bench, and accept path and asserts it was handed the version it claims.
-  # The full suite can't do this job on older Node, since its erasable
-  # TypeScript fixtures need type stripping, so the probe uses plain
-  # JavaScript and floor-level Python and runs on one architecture. It
-  # proves the proof path on these versions rather than every ABI shape.
+  # The README declares Node 18+ and Python 3.11+ floors, but verify and
+  # accept lean on host internals that a build alone wouldn't touch: V8's
+  # inspector and coverage on Node, and code-object identity, startup
+  # modules, and the bytecode cache on Python. Each leg runs the real plan,
+  # build, verify, bench, and accept path on a small bytes bridge, then
+  # builds and directly calls a data slice (a substring range, a record
+  # list, an optional, and a match, under fingerprint v5), because verify
+  # refuses a match export and the ledger cases alone would leave the
+  # generated data wrapper with no old-host leg. Each leg also asserts it
+  # was handed the version it claims. The full suite can't do this job on
+  # older Node, since its erasable TypeScript fixtures need type stripping,
+  # so the probe uses plain JavaScript and floor-level Python and runs on
+  # one architecture. Configuring this job proves nothing by itself. A
+  # green live matrix is the evidence, and even then it covers the proof
+  # path plus that data slice rather than every ABI shape or packaging.
   host-versions:
     name: Host versions (${{ matrix.label }})
     needs: [bootstrap-alien]

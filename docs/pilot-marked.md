@@ -413,5 +413,8 @@ alien-run --lib-dir "$ALIEN_DIR/lib" --lib-dir src --lib-dir examples/marked_pil
 
 Pass `--marked-dir` to use a checkout you already have, which is how this
 run worked in an offline environment, and `--rounds 0` to skip timing.
-You'll need Node 22 or newer, since the pilot relies on built-in TypeScript
-type stripping in place of the upstream esbuild step.
+You'll need Node 22.18 or a later 22, since the pilot relies on built-in
+TypeScript type stripping by default in place of the upstream esbuild step.
+The full CI suite pins that same range. Older Node belongs to the plain
+JavaScript host-version probe, which hasn't run live yet and wouldn't cover
+this pilot in any case.

@@ -31,7 +31,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 
 1. Run `migrate_doctor` to verify zero-C readiness, then run `migrate_scan` on the repository (omit `workload` for the static graph, or supply `workload` for optional runtime profiling). Put aliases and excludes in `alien-migrate.sexp` at the repo root when the setup needs them, and read the diagnostics before you trust a leaf. `docs/support.md` in the alien-migrate repo says what the scanner resolves, refuses, and doesn't claim.
 2. Order work by `call_wave`, and read `wave_reason` on every node you take. Conservative Wave 1 isn't the first ring of callers, because it mixes true callers with functions whose callees the scanner couldn't confirm. A node with `unresolved-calls` is an unknown to verify, not a leaf. Migrate mutual-recursion groups together, and leave async, generator, and dynamic boundaries as thin host adapters.
-3. The MCP reply is a summary, so pass `json_out` when you need every node and edge, then hand that path to `migrate_advise` as `scan_path` or `migrate_init` as `scan`. For string outputs, declare `(return str-out)` or `(return bytes-out)`, `str-list` for a flat list of strings, `substr` for a range of a large string, flat records and optionals for declared data, and `match` when the host should run its own regex. See `docs/abi.md` for the supported scope and measured copy costs; records lose on trivial work, so measure the boundary.
+3. The MCP reply is a summary, so pass `json_out` when you need every node and edge, then hand that path to `migrate_advise` as `scan_path` or `migrate_init` as `scan`. For string outputs, declare `(return str-out)` or `(return bytes-out)`, `str-list` for a flat list of strings, `substr` for a range of a large string, flat records and optionals for declared data, and `match` when the host should run its own regex. Data types need `(mode alien-s)`, Python records are dicts rather than tuples, and Python stubs are blander than TypeScript ones. See `docs/abi.md` for the supported scope and measured copy costs; records buy expressibility and lose on trivial work, so measure the boundary.
 4. Check the shape of the work against the real pilots before you promise a gain. Coarse kernels can be several times faster, but the expressible nodes of Python-Markdown ran at 0.98x overall and marked at 0.50x, because chatty string helpers crossed the boundary thousands of times. Prefer a coarse document or buffer seam, and measure the whole library, not only the kernel.
 
 ## Phase 2: Choose Architecture and Mode
@@ -55,7 +55,7 @@ never claim a speedup without an interleaved A/B JSON receipt.
 
 ## Phase 4: Differential Equivalence, Suite Parity, and Mutation Gate
 
-1. Run `migrate_verify` and require `mismatches == 0`.
+1. Run `migrate_verify` and require `mismatches == 0`. A `match` export can't produce that receipt, since verify doesn't know the caller's regex, so it needs a domain harness that runs the real pattern and the ledger won't record it yet. A `custom-als` export has no automatic fuzzing either.
 2. Run `migrate_suite_parity` on the repository's real test suite under both `fallback=1` and `fallback=0`.
 3. Optionally run `migrate_mutate` (if `alien-pit` is installed) and harden tests against any `survived_mutants`.
 

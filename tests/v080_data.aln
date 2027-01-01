@@ -345,7 +345,7 @@
       "assert m.options_score({\"breaks\": False, \"gfm\": False}) == 0\n"
       "for bad in [dict(TOK, depth=True), dict(TOK, ordered=1), dict(TOK, type=3),\n"
       "            {k: v for k, v in TOK.items() if k != \"raw\"}, dict(TOK, span={\"lo\": 0}),\n"
-      "            dict(TOK, text=\"\\ud800\"), [\"not\", \"a\", \"dict\"]]:\n"
+      "            dict(TOK, text=\"\\ud800\"), [\"not\", \"a\", \"dict\"], (-1, \"tuple record\")]:\n"
       "    assert raises(lambda bad=bad: m.token_bump(bad, 1), (TypeError, UnicodeEncodeError)), bad\n"
       "assert raises(lambda: m.token_bump(dict(TOK, depth=1 << 63), 0), OverflowError)\n"
       "# An accessor-backed dict is read once per field, even when it changes its answer.\n"

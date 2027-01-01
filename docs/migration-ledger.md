@@ -38,8 +38,10 @@ your repo today.
   which rules out compiled output and JSX or TypeScript that needs a build
   step. The ledger can still plan and track those nodes, and a standalone
   `verify` still works; it just can't tie compiled bytes back to the source
-  they came from. Erasable TypeScript doesn't have this problem, since
-  Node's type stripping loads the `.ts` file itself.
+  they came from. Erasable TypeScript doesn't have this problem where Node
+  strips types by default, which starts at 22.18 in the Node 22 line, since
+  that Node loads the `.ts` file itself. Older Node can't make a `.ts` file
+  its own reference.
 - **State outside the recorded span.** A module constant a function reads
   isn't part of its span, so changing that constant isn't drift and
   `status` stays quiet. The same goes for anything else the scanner didn't
@@ -80,25 +82,38 @@ your repo today.
   definition site the driver can record. Neither does any JavaScript function
   when Node's inspector wouldn't open. A standalone `verify` still runs all
   of them; `accept` won't guess which definition they were. Definition sites
-  also stop at line granularity, because that's what a node's span knows. Definitions the scanner lists that
-  share a line refuse as ambiguous, but a same-line definition it doesn't
-  list as a node can't trigger that refusal. A JavaScript function returned
+  also stop at line granularity, because that's what a node's span knows.
+  Definitions the scanner lists that share a line refuse as ambiguous, but a
+  same-line definition it doesn't list as a node can't trigger that refusal. A JavaScript function returned
   from inside a node's span and exported under that node's name can still look
   like the node itself.
-- **Host versions past the probe, and TypeScript acceptance on older
-  Node.** The proof path leans on host internals, so CI carries a bounded
-  version probe (`tests/test_host_versions.aln`) rather than trusting a green
-  build. On Linux x86-64 it runs plan, next, build, verify, bench, accept,
-  and status on Node 18, 20, and 22 for plain JavaScript and Wasm, including
-  the inspector definition site, an ES module callee that only V8 coverage
-  names, required JSON, a receiver, and a bound function that accept has to
-  refuse. Python gets 3.11, 3.12, 3.13, and 3.14, because code-object
-  identity starts at the 3.11 floor and startup modules and the bytecode
-  cache belong to each interpreter. That probe covers the proof path with a
-  small generated bridge, not every ABI shape on every version. It also
-  doesn't use TypeScript on older Node: a `.ts` file can only be its own
-  reference where Node strips types by default, which starts at 22.18, so
-  the full suite pins Node 22.18 or a later 22 across its three platforms.
+- **Host versions past the probe, TypeScript acceptance on older Node, and
+  old hosts before live CI has run.** The proof path leans on host internals,
+  so the workflow configures a bounded version probe
+  (`tests/test_host_versions.aln`) rather than trusting a green build.
+  Configuring a job isn't testing anything, though. Until that matrix has
+  run green live, Node 18 and Python 3.11 are declared floors with a probe
+  written for them, not versions anyone here has watched pass, and this
+  page shouldn't be read as claiming otherwise.
+  On Linux x86-64, each leg is configured to run plan, next, build, verify,
+  bench, accept, and status on a small bytes bridge: Node 18, 20, and 22
+  for plain JavaScript and Wasm, including the inspector definition site, an
+  ES module callee that only V8 coverage names, required JSON, a receiver,
+  and a bound function that accept has to refuse, and Python 3.11, 3.12,
+  3.13, and 3.14, because code-object identity starts at the 3.11 floor and
+  startup modules and the bytecode cache belong to each interpreter. The
+  ledger cases alone would never touch the generated data wrapper, which is
+  the newest host code in the tree, so each leg also builds a data slice
+  under ABI fingerprint v5 and calls it directly: a substring range in the
+  host's own offsets, a record list with an optional field, a top-level
+  optional, a match the host ran, and a lone surrogate each host has to
+  refuse. Direct calls are a deliberate limit rather than a shortcut, since
+  `verify` refuses a match export, so a green probe wouldn't show a data
+  node going through verify and accept on an old host. It also doesn't use
+  TypeScript on older Node, doesn't pack or assemble anything, and doesn't
+  cover every ABI shape: a `.ts` file can only be its own reference where
+  Node strips types by default, which starts at 22.18, so the full suite
+  pins Node 22.18 or a later 22 across its three platforms for code changes.
   Later Node majors, Python past 3.14, and the older hosts on AArch64 or
   macOS aren't in the probe. The full suite keeps each runner's Python, so
   don't read it as version evidence either. Free-threaded CPython still
@@ -121,9 +136,13 @@ your repo today.
   statement is recorded so a reviewer can see what was actually measured.
   Treat the ledger like the code around it: the trust boundary is review.
 - **Slices that `verify` can't fuzz.** A `custom-als` export has no
-  automatic differential fuzzing today, so it can't produce the receipt
-  `accept` requires. The ledger can still plan and track the node, and it
-  won't record the migration until that proof exists.
+  automatic differential fuzzing today, and neither does a `match` export,
+  because `verify` doesn't know the caller's regex, including a rule a
+  caller replaced. It refuses the second by name and asks for a domain
+  harness that runs the real pattern, but a harness isn't the receipt
+  `accept` requires. The ledger can still plan and track either node, and
+  it won't record the migration until that proof exists. Substring ranges,
+  records, record lists, and optionals do fuzz from the manifest schema.
 - **Skipping or deferring a node.** States are `pending` and `migrated`,
   and there's no "won't migrate" yet. A grade D host boundary therefore
   stays in the queue, `next` warns about it, and `next --id <node>` lets
@@ -225,7 +244,9 @@ both components do, so `tuple[str, str]` drafts
 `(return (pair str-out str-out))` and `[string, bigint]` drafts
 `(return (pair str-out i64))`. A stated optional drafts too, as do a Python
 `re.Match[str]` and an inline TypeScript object type whose fields are flat
-and stated, including a list of those. Everything else becomes `TODO-type`
+and stated, including a list of those. Drafting `match` doesn't make that
+node acceptable, though, since `verify` still refuses it for the reason
+above. Everything else becomes `TODO-type`
 with a plain note, because the drafter would rather stop you than guess:
 
 - A missing annotation, `Any` or `any`, and unions beyond one stated type
