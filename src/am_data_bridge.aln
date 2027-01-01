@@ -1,12 +1,13 @@
-;;; src/am_data_bridge.aln -- Data-boundary types for stubs, plus Wasm's generated codec.
-;;; Python and Node read and build host values in their native bridges now. Wasm has no native
-;;; bridge to do that in, so its wrapper keeps the per-schema JavaScript codec below, which
-;;; reads every declared field once and validates a returned tape whole before building.
+;;; src/am_data_bridge.aln -- Data-boundary types for stubs, plus the JavaScript codec.
+;;; Wasm uses this codec for every shape, since it has no native bridge. Node uses it for
+;;; the shapes where JIT-compiled JavaScript beat public Node-API, with the generator
+;;; choosing per parameter and return from the manifest rather than at runtime.
 (module am_data_bridge
-  (export spec-has-data-p js-data-runtime py-schema-type ts-schema-type)
+  (export spec-has-data-p js-data-runtime node-js-data-runtime py-schema-type ts-schema-type)
   (import str :as s)
   (import sjson :as j)
   (import am_spec :as sp)
+  (import am_data_als :as da)
 
   ;; True when any export in fs uses a data-boundary parameter or return.
   (def- exports-have-data-p ((fs (list sp/FnSpec))) -> bool
@@ -104,11 +105,11 @@
 
 
   ;; Entries mapping data export names to their generated wrappers.
-  (def- wrap-entries ((fs (list sp/FnSpec)) (i i64) (prefix str) (acc (list str))) -> str
+  (def- wrap-entries ((fs (list sp/FnSpec)) (i i64) (prefix str) (node-p bool) (acc (list str))) -> str
     (if (null fs)
       (s/join-nonempty (reverse acc) ", ")
-      (wrap-entries (cdr fs) (fx+ i 1) prefix
-        (if (sp/fn-has-data-p (car fs))
+      (wrap-entries (cdr fs) (fx+ i 1) prefix node-p
+        (if (if node-p (da/node-js-fn-p (car fs)) (sp/fn-has-data-p (car fs)))
           (cons (cat "\"" (sp/fnspec-host-name (car fs)) "\": " prefix (str i)) acc)
           acc))))
 
@@ -274,13 +275,23 @@
                 (js-dec (at sch 1) (cat r "_e") (cat ind "  ") build)
                 ind "}\n"))))))
 
+  ;; True when this JavaScript runtime should encode p, rather than pass its value through.
+  (def- js-param-p ((p sp/ParamSpec) (node-p bool)) -> bool
+    (and (sp/data-param-p (sp/paramspec-ty p))
+         (or (not node-p) (not (da/node-native-param-p p)))))
+
+  ;; True when this JavaScript runtime should decode f's return from a tape.
+  (def- js-ret-p ((f sp/FnSpec) (node-p bool)) -> bool
+    (and (fx> (len (sp/fnspec-ret-detail f)) 0)
+         (or (not node-p) (not (da/node-native-ret-p f)))))
+
   ;; Encoder functions for the schema parameters among ps, named by export and parameter.
-  (def- js-encoders ((ps (list sp/ParamSpec)) (i i64) (j i64) (acc (list str))) -> str
+  (def- js-encoders ((ps (list sp/ParamSpec)) (i i64) (j i64) (node-p bool) (acc (list str))) -> str
     (if (null ps)
       (join-rev acc)
       (let* ((p0 (car ps))
              (detail (sp/paramspec-detail p0))
-             (fn (if (fx> (len detail) 0)
+             (fn (if (and (fx> (len detail) 0) (js-param-p p0 node-p))
                    (cat "function __amDE" (str i) "_" (str j) "(v) {\n"
                         "  const w = __amDWriter();\n"
                         (js-enc (decode-schema detail) "v"
@@ -288,36 +299,37 @@
                         "  return w.b.slice(0, w.n);\n"
                         "}\n")
                    "")))
-        (js-encoders (cdr ps) i (fx+ j 1) (cons fn acc)))))
+        (js-encoders (cdr ps) i (fx+ j 1) node-p (cons fn acc)))))
 
   ;; Native call arguments for ps, where j counts parameters and at counts host arguments.
-  (def- js-call-args ((ps (list sp/ParamSpec)) (i i64) (j i64) (at i64) (acc (list str))) -> str
+  (def- js-call-args ((ps (list sp/ParamSpec)) (i i64) (j i64) (at i64) (node-p bool) (acc (list str))) -> str
     (if (null ps)
       (s/join-nonempty (reverse acc) ", ")
       (let* ((p0 (car ps))
              (ty (sp/paramspec-ty p0))
              (nm (sp/paramspec-name p0))
              (arg (cond
-                    ((equal ty "substr")
+                    ((and (equal ty "substr") (js-param-p p0 node-p))
                      (cat "__amDSubstrTape(args[" (str at) "], args[" (str (fx+ at 1))
                           "], args[" (str (fx+ at 2)) "], \"" nm "\")"))
-                    ((equal ty "match")
+                    ((and (equal ty "match") (js-param-p p0 node-p))
                      (cat "__amDMatchTape(args[" (str at) "], \"" nm "\")"))
-                    ((fx> (len (sp/paramspec-detail p0)) 0)
+                    ((and (fx> (len (sp/paramspec-detail p0)) 0) (js-param-p p0 node-p))
                      (cat "__amDE" (str i) "_" (str j) "(args[" (str at) "])"))
                     (t (cat "args[" (str at) "]")))))
         (js-call-args (cdr ps) i (fx+ j 1)
-                      (fx+ at (if (equal ty "substr") 3 1)) (cons arg acc)))))
+                      (fx+ at (if (equal ty "substr") 3 1)) node-p (cons arg acc)))))
 
-  ;; One export's JavaScript encoders, decoder, and wrapper, for the Wasm wrapper, the one target without a native bridge.
-  (def- js-export ((f sp/FnSpec) (i i64)) -> str
+  ;; One export's JavaScript encoders, decoder, and wrapper. Native Node shapes pass
+  ;; through this wrapper untouched when another shape in the same call needs it.
+  (def- js-export ((f sp/FnSpec) (i i64) (node-p bool)) -> str
     (let* ((nm (sp/fnspec-host-name f))
            (ret (sp/fnspec-ret-detail f))
-           (call (cat "fn(" (js-call-args (sp/fnspec-params f) i 0 0 nil) ")"))
+           (call (cat "fn(" (js-call-args (sp/fnspec-params f) i 0 0 node-p nil) ")"))
            (want (arg-count (sp/fnspec-params f) 0)))
       (cat "// " nm ": generated from the manifest schema, so this is the contract as code.\n"
-           (js-encoders (sp/fnspec-params f) i 0 nil)
-           (if (fx> (len ret) 0)
+           (js-encoders (sp/fnspec-params f) i 0 node-p nil)
+           (if (js-ret-p f node-p)
              (cat "function __amDD" (str i) "(buf0) {\n"
                   "  const buf = buf0 instanceof Uint8Array ? buf0 : new Uint8Array(buf0.buffer, buf0.byteOffset, buf0.byteLength);\n"
                   "  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);\n"
@@ -337,22 +349,25 @@
            "  return (...args) => {\n"
            "    if (args.length !== " (str want) ") throw new TypeError(\"" nm "() takes exactly "
            (str want) " argument(s), got \" + args.length);\n"
-           "    return " (if (fx> (len ret) 0) (cat "__amDD" (str i) "(" call ")") call) ";\n"
+           "    return " (if (js-ret-p f node-p) (cat "__amDD" (str i) "(" call ")") call) ";\n"
            "  };\n"
            "}\n")))
 
   ;; Generated JavaScript code for every data export, keeping export indexes stable.
-  (def- js-exports ((fs (list sp/FnSpec)) (i i64) (acc (list str))) -> str
+  (def- js-exports ((fs (list sp/FnSpec)) (i i64) (node-p bool) (acc (list str))) -> str
     (if (null fs)
       (join-rev acc)
-      (js-exports (cdr fs) (fx+ i 1)
-        (cons (if (sp/fn-has-data-p (car fs)) (js-export (car fs) i) "") acc))))
+      (js-exports (cdr fs) (fx+ i 1) node-p
+        (cons (if (if node-p (da/node-js-fn-p (car fs)) (sp/fn-has-data-p (car fs)))
+                (js-export (car fs) i node-p)
+                "")
+              acc))))
 
   ;; Shared JavaScript helpers, part 1: the tape writer and the word arithmetic that
   ;; keeps ordinary lengths and integers out of BigInt entirely.
   (def- js-helpers-p1 () -> str
     (cat
-      "// Wasm data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
+      "// JavaScript data-boundary code: substring ranges, flat records and tuples, optionals, match tapes.\n"
       "// The generator wrote one encoder and decoder per manifest schema below, because\n"
       "// interpreting a schema per field was where the pilots' time went. Snapshots still\n"
       "// read every declared field once, and a returned tape is still validated whole\n"
@@ -503,10 +518,18 @@
       "  return w.b.slice(0, w.n);\n"
       "}\n"))
 
-  ;; Generated JavaScript data code, whole, for Wasm alone, since Node reads values in its addon.
-  (def js-data-runtime ((spec sp/SliceSpec)) -> str
+  ;; Generated JavaScript data code for node-p's routing, whole.
+  (def- js-runtime ((spec sp/SliceSpec) (node-p bool)) -> str
     (let ((fs (sp/slicespec-exports spec)))
-      (cat (js-helpers-p1) (js-helpers-p2) (js-match-helper) (js-exports fs 0 nil)
-           "const __amDWraps = {" (wrap-entries fs 0 "__amDW" nil) "};\n"
+      (cat (js-helpers-p1) (js-helpers-p2) (js-match-helper) (js-exports fs 0 node-p nil)
+           "const __amDWraps = {" (wrap-entries fs 0 "__amDW" node-p nil) "};\n"
            "function __amDWrap(fn, name) { return __amDWraps[name](fn); }\n\n")))
+
+  ;; Wasm's whole JavaScript codec, since a Wasm slice has no native bridge.
+  (def js-data-runtime ((spec sp/SliceSpec)) -> str
+    (js-runtime spec nil))
+
+  ;; Node's JavaScript codec for only the shapes that measured faster there.
+  (def node-js-data-runtime ((spec sp/SliceSpec)) -> str
+    (js-runtime spec t))
 )

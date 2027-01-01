@@ -1,6 +1,6 @@
-;;; src/am_node_data_als.aln -- The Node half of the native data codec.
-;;; The addon reads objects, arrays, ranges, and exec results through Node-API and builds
-;;; the result the same way, so neither wrapper walks a value in JavaScript any more.
+;;; src/am_node_data_als.aln -- The Node shapes the addon handles faster than JavaScript.
+;;; Optional leaves and flat tuples stay here, while records, lists, ranges, and matches
+;;; use the JavaScript codec because public Node-API charges for every property.
 (module am_node_data_als
   (export node-codec-als)
   (import str :as s)
@@ -10,18 +10,10 @@
   ;; Node-API declarations and error text the codec needs beyond the bridge's own.
   (def- node-decls () -> str
     (cat
-      "(extern-c np_named ((env i64) (o i64) (nm (ptr u8)) (out (ptr i64 mut))) -> i32 \"napi_get_named_property\")\n"
-      "(extern-c np_prop ((env i64) (o i64) (k i64) (out (ptr i64 mut))) -> i32 \"napi_get_property\")\n"
-      "(extern-c np_obj ((env i64) (out (ptr i64 mut))) -> i32 \"napi_create_object\")\n"
       "(extern-c np_null ((env i64) (out (ptr i64 mut))) -> i32 \"napi_get_null\")\n"
       "(extern-c np_pending ((env i64) (out (ptr u8 mut))) -> i32 \"napi_is_exception_pending\")\n"
-      "(extern-c np_strict_eq ((env i64) (a i64) (b i64) (out (ptr u8 mut))) -> i32 \"napi_strict_equals\")\n"
-      "(extern-c np_prop_names ((env i64) (o i64) (out (ptr i64 mut))) -> i32 \"napi_get_property_names\")\n"
-      "(extern-c np_call ((env i64) (this i64) (fn i64) (argc i64) (argv c-ptr) (out (ptr i64 mut))) -> i32 \"napi_call_function\")\n"
       "(extern-c np_ab ((env i64) (n i64) (data (ptr i64 mut)) (out (ptr i64 mut))) -> i32 \"napi_create_arraybuffer\")\n"
       "(extern-c np_ta ((env i64) (ty i32) (n i64) (ab i64) (off i64) (out (ptr i64 mut))) -> i32 \"napi_create_typedarray\")\n"
-      "(extern-c np_scope_o ((env i64) (out (ptr i64 mut))) -> i32 \"napi_open_handle_scope\")\n"
-      "(extern-c np_scope_c ((env i64) (s i64)) -> i32 \"napi_close_handle_scope\")\n"
       "(const-cstr am_d_e_napi \"Node-API refused a data value\")\n"
       "(const-cstr am_d_e_int \": expected safe integer or bigint\")\n"
       "(const-cstr am_d_e_intr \": integer is outside the i64 range\")\n"
@@ -29,35 +21,8 @@
       "(const-cstr am_d_e_float \": expected number\")\n"
       "(const-cstr am_d_e_str \": expected string\")\n"
       "(const-cstr am_d_e_bytes \": expected Uint8Array or Int8Array\")\n"
-      "(const-cstr am_d_e_missing \": missing field\")\n"
-      "(const-cstr am_d_e_list \": expected array\")\n"
-      "(const-cstr am_d_e_listcap \": list exceeds ABI cap (16777216 records or tuples)\")\n"
-      "(const-cstr am_d_e_lone \": lone UTF-16 surrogate in string: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\")\n"
-      "(const-cstr am_d_e_lone_sub \": lone UTF-16 surrogate in substring: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\")\n"
-      "(const-cstr am_d_e_offsets \": substring offsets must be integer UTF-16 code-unit indices\")\n"
-      "(const-cstr am_d_e_offrange \": substring offset is outside the usable range\")\n"
-      "(const-cstr am_d_e_range_a \": substring range [\")\n"
-      "(const-cstr am_d_e_range_b \", \")\n"
-      "(const-cstr am_d_e_range_c \") is outside a string of \")\n"
-      "(const-cstr am_d_e_range_d \" UTF-16 code units (offsets are code units, negative indices are not accepted, and ranges are not clamped)\")\n"
-      "(const-cstr am_d_e_split_a \": substring boundary at \")\n"
-      "(const-cstr am_d_e_split_b \" splits a surrogate pair\")\n"
-      "(const-cstr am_d_e_subtuple \": expected a [string, start, end] array\")\n"
-      "(const-cstr am_d_e_subcap \": substring exceeds ABI cap (256 MiB)\")\n"
-      "(const-cstr am_d_e_slice \": string slice did not return the range it was asked for\")\n"
-      "(const-cstr am_d_slice \"slice\")\n"
-      "(const-cstr am_d_input \"input\")\n"
-      "(const-cstr am_d_index \"index\")\n"
-      "(const-cstr am_d_indices \"indices\")\n"
-      "(const-cstr am_d_groups \"groups\")\n"
-      "(const-cstr am_d_e_match \": expected a RegExp exec result or null (run the host regex first)\")\n"
-      "(const-cstr am_d_e_matchd \": match needs the indices the d flag provides, so run the host regex with d and pass its exec result\")\n"
-      "(const-cstr am_d_e_matchidx \": match index is not a UTF-16 code-unit offset into its input\")\n"
-      "(const-cstr am_d_e_matchgrp \": match groups and indices disagree\")\n"
-      "(const-cstr am_d_e_matchobj \": match indices.groups is not an object\")\n"
-      "(const-cstr am_d_e_matchspan \": match span is not a [start, end] pair\")\n"
-      "(const-cstr am_d_e_matchout \": match span is outside its input\")\n"
-      "(const-cstr am_d_e_matchzero \": match index disagrees with group 0\")\n"))
+      "(const-cstr am_d_e_lone \": lone UTF-16 surrogate in string: the UTF-8 ABI refuses it instead of replacing it (see docs/abi.md)\")\n"))
+
   ;; Node-API calls with their failures kept straight. A getter that throws leaves its own
   ;; exception pending, and the codec passes that through instead of replacing it.
   (def- node-host-helpers () -> str
@@ -93,21 +58,10 @@
       "    (if (= (call-leaf am-d-np-ok env (np_array_len env v ln)) 0) (return -1))\n"
       "    (return (ptr-load-u32 ln 0))))\n"
       "\n"
-      ";; One named property into out, read exactly once, getter and all.\n"
-      "(def- am-d-named ((env i64) (o i64) (nm (slice u8)) (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (return (call-leaf am-d-np-ok env (np_named env o nm out))))\n"
-      "\n"
       ";; One element into out, read exactly once. A hole reads as undefined and keeps its spot.\n"
       "(def- am-d-elem ((env i64) (o i64) (i i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (return (call-leaf am-d-np-ok env (np_get_elem env o i out))))\n"
-      "\n"
-      ";; A safe integer number into out[0]. Bigints aren't numbers here, which is what\n"
-      ";; Number.isSafeInteger says about them too.\n"
-      "(def- am-d-js-safe ((env i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (if (!= (call-leaf am-d-ty env v) 3) (return 0))\n"
-      "  (alloca-fixed db (array u64 1) :align 8\n"
-      "    (if (= (call-leaf am-d-np-ok env (np_get_f64_bits env v db)) 0) (return -1))\n"
-      "    (return (call-leaf am-ieee-safe-int (ptr-load-u64 db 0) out))))\n"))
+      "  (return (call-leaf am-d-np-ok env (np_get_elem env o i out))))\n"))
+
   ;; Scalar fields through Node-API. Ordinary integers stay numbers, and the part of i64
   ;; a number can't name exactly is the only part that goes through a bigint.
   (def- node-scalar-helpers () -> str
@@ -193,403 +147,6 @@
       "            (if (and (!= (ptr-load-i32 ty 0) 0) (!= (ptr-load-i32 ty 0) 1))\n"
       "              (return (call-leaf am-d-err st 1 am_d_e_bytes)))\n"
       "            (return (call-leaf am-d-put-len st (ptr-load-i64 dp 0) (ptr-load-i64 lp 0)))))))))\n"))
-  ;; Substring ranges in UTF-16 code units. Node-API can't copy part of a string, so the
-  ;; codec asks the string for one small window and never copies the document around it.
-  (def- node-substr-helpers () -> str
-    (cat
-      ";; One substring offset into out[0]: a safe integer, or a bigint that names one.\n"
-      "(def- am-d-js-index ((st (ptr AmDEnc mut) :borrowed) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (let* ((env i64 (call-leaf am-d-env st)) (ty i64 (call-leaf am-d-ty env v)))\n"
-      "    (if (= ty 9)\n"
-      "      (alloca-fixed ll (array u8 1) :align 1\n"
-      "        (if (= (call-leaf am-d-np-ok env (np_get_bi64 env v out ll)) 0) (return 0))\n"
-      "        (if (or (= (ptr-load-u8 ll 0) 0) (< (ptr-load-i64 out 0) -9007199254740991)\n"
-      "                (> (ptr-load-i64 out 0) 9007199254740991))\n"
-      "          (return (call-leaf am-d-err st 2 am_d_e_offrange)))\n"
-      "        (return 1)))\n"
-      "    (let ((r i64 (call-leaf am-d-js-safe env v out)))\n"
-      "      (if (< r 0) (return 0))\n"
-      "      (if (= r 0) (return (call-leaf am-d-err st 1 am_d_e_offsets)))\n"
-      "      (return 1))))\n"
-      "\n"
-      ";; The string's own slice of [lo, hi) into out[0]. Reading slice from the string keeps a\n"
-      ";; getter or a replaced prototype method visible exactly once, the way JavaScript saw it.\n"
-      "(def- am-d-js-slice ((st (ptr AmDEnc mut) :borrowed) (v i64) (lo i64) (hi i64)\n"
-      "                     (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)))\n"
-      "    (alloca-fixed fn (array i64 1) :align 8\n"
-      "      (alloca-fixed a2 (array u64 2) :align 8\n"
-      "        (alloca-fixed t1 (array i64 1) :align 8\n"
-      "          (if (= (call-leaf am-d-named env v am_d_slice fn) 0) (return 0))\n"
-      "          (if (= (call-leaf am-d-np-ok env (np_mk_i64 env lo t1)) 0) (return 0))\n"
-      "          (ptr-put-u64! a2 0 (ptr-load-i64 t1 0))\n"
-      "          (if (= (call-leaf am-d-np-ok env (np_mk_i64 env hi t1)) 0) (return 0))\n"
-      "          (ptr-put-u64! a2 1 (ptr-load-i64 t1 0))\n"
-      "          (if (= (call-leaf am-d-np-ok env\n"
-      "                   (np_call env v (ptr-load-i64 fn 0) 2 (ptr-cast a2 c-ptr) out)) 0)\n"
-      "            (return 0))\n"
-      "          (if (!= (call-leaf am-d-ty env (ptr-load-i64 out 0)) 4)\n"
-      "            (return (call-leaf am-d-err st 1 am_d_e_slice)))\n"
-      "          (return 1))))))\n"
-      "\n"
-      ";; How many UTF-16 code units v holds, or -1 with an error pending.\n"
-      "(def- am-d-utf16-len ((env i64) (v i64)) -> i64\n"
-      "  (alloca-fixed sl (array i64 1) :align 8\n"
-      "    (if (= (call-leaf am-d-np-ok env (np_get_utf16 env v 0 0 sl)) 0) (return -1))\n"
-      "    (return (ptr-load-i64 sl 0))))\n"
-      "\n"
-      ";; Checks one boundary of a range against the window around it. A boundary between the\n"
-      ";; halves of a pair refuses even for an empty range, because the position itself is wrong.\n"
-      "(def- am-d-split-check ((st (ptr AmDEnc mut) :borrowed) (buf i64) (wlo i64) (at i64) (n i64)) -> i64\n"
-      "  (if (or (<= at 0) (>= at n)) (return 1))\n"
-      "  (let ((s (slice u8) (slice-from-addr buf (* (+ (- at wlo) 1) 2))))\n"
-      "    (let* ((a i64 (load-u16 s (* (- (- at wlo) 1) 2)))\n"
-      "           (b i64 (load-u16 s (* (- at wlo) 2))))\n"
-      "      (if (and (>= a 55296) (<= a 56319) (>= b 56320) (<= b 57343))\n"
-      "        (progn\n"
-      "          (call-leaf am-d-add st am_d_e_split_a)\n"
-      "          (call-leaf am-d-add-int st at)\n"
-      "          (call-leaf am-d-add st am_d_e_split_b)\n"
-      "          (return (call-leaf am-d-throw st 2))))\n"
-      "      (return 1))))\n"
-      "\n"
-      ";; Checks a range and fills out with its base, host length, window buffer, and where the\n"
-      ";; range starts inside that window. The caller frees the buffer on every path after this.\n"
-      "(def- am-d-substr-range ((st (ptr AmDEnc mut) :borrowed) (v i64) (lo-o i64) (hi-o i64)\n"
-      "                         (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)))\n"
-      "    (if (!= (call-leaf am-d-ty env v) 4)\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_str)))\n"
-      "    (alloca-fixed a (array i64 1) :align 8\n"
-      "      (alloca-fixed b (array i64 1) :align 8\n"
-      "        (if (= (call-leaf am-d-js-index st lo-o a) 0) (return 0))\n"
-      "        (if (= (call-leaf am-d-js-index st hi-o b) 0) (return 0))\n"
-      "        (let* ((lo i64 (ptr-load-i64 a 0)) (hi i64 (ptr-load-i64 b 0))\n"
-      "               (n i64 (call-leaf am-d-utf16-len env v)))\n"
-      "          (if (< n 0) (return 0))\n"
-      "          (if (or (< lo 0) (< hi lo) (> hi n))\n"
-      "            (progn\n"
-      "              (call-leaf am-d-add st am_d_e_range_a)\n"
-      "              (call-leaf am-d-add-int st lo)\n"
-      "              (call-leaf am-d-add st am_d_e_range_b)\n"
-      "              (call-leaf am-d-add-int st hi)\n"
-      "              (call-leaf am-d-add st am_d_e_range_c)\n"
-      "              (call-leaf am-d-add-int st n)\n"
-      "              (call-leaf am-d-add st am_d_e_range_d)\n"
-      "              (return (call-leaf am-d-throw st 2))))\n"
-      "          (let* ((wlo i64 (if (> lo 0) (- lo 1) 0))\n"
-      "                 (whi i64 (if (< hi n) (+ hi 1) n)))\n"
-      "            (alloca-fixed w (array i64 1) :align 8\n"
-      "              (if (= (call-leaf am-d-js-slice st v wlo whi w) 0) (return 0))\n"
-      "              (if (!= (call-leaf am-d-utf16-len env (ptr-load-i64 w 0)) (- whi wlo))\n"
-      "                (return (call-leaf am-d-err st 1 am_d_e_slice)))\n"
-      "              (let ((buf (ptr void mut) (am_d_malloc (* (+ (- whi wlo) 1) 2))))\n"
-      "                (if (ptr-null? buf) (return (call-leaf am-d-oom st)))\n"
-      "                (alloca-fixed sl (array i64 1) :align 8\n"
-      "                  (let ((ok i64 (call-leaf am-d-np-ok env\n"
-      "                                  (np_get_utf16 env (ptr-load-i64 w 0) (ptr-cast buf c-ptr)\n"
-      "                                    (+ (- whi wlo) 1) sl))))\n"
-      "                    (if (!= ok 0)\n"
-      "                      (set! ok (call-leaf am-d-split-check st (ptr-addr buf) wlo lo n)))\n"
-      "                    (if (!= ok 0)\n"
-      "                      (set! ok (call-leaf am-d-split-check st (ptr-addr buf) wlo hi n)))\n"
-      "                    (if (= ok 0)\n"
-      "                      (progn (am_d_free (ptr-addr buf)) (return 0)))\n"
-      "                    (ptr-put-i64! out 0 lo)\n"
-      "                    (ptr-put-i64! out 1 (- hi lo))\n"
-      "                    (ptr-put-i64! out 2 (ptr-addr buf))\n"
-      "                    (ptr-put-i64! out 3 (- lo wlo))\n"
-      "                    (return 1)))))))))))\n"))
-  ;; Turning a range's code units into UTF-8. The scan comes first, so the tape grows by
-  ;; the exact size and a lone surrogate refuses before any of the range is written.
-  (def- node-utf16-helpers () -> str
-    (cat
-      ";; UTF-8 length of the units at buf[start..start+units), or -1 for a lone surrogate.\n"
-      "(def- am-d-utf16-scan ((buf i64) (start i64) (units i64)) -> i64\n"
-      "  (let ((s (slice u8) (slice-from-addr buf (* (+ start units) 2))))\n"
-      "    (let ((i i64 0) (n i64 0))\n"
-      "      (while (< i units)\n"
-      "        (let ((cu i64 (load-u16 s (* (+ start i) 2))))\n"
-      "          (cond\n"
-      "            ((< cu 128) (progn (set! n (+ n 1)) (set! i (+ i 1))))\n"
-      "            ((< cu 2048) (progn (set! n (+ n 2)) (set! i (+ i 1))))\n"
-      "            ((and (>= cu 55296) (<= cu 56319))\n"
-      "             (if (or (>= (+ i 1) units)\n"
-      "                     (< (load-u16 s (* (+ start (+ i 1)) 2)) 56320)\n"
-      "                     (> (load-u16 s (* (+ start (+ i 1)) 2)) 57343))\n"
-      "               (return -1)\n"
-      "               (progn (set! n (+ n 4)) (set! i (+ i 2)))))\n"
-      "            ((and (>= cu 56320) (<= cu 57343)) (return -1))\n"
-      "            (t (progn (set! n (+ n 3)) (set! i (+ i 1)))))))\n"
-      "      (return n))))\n"
-      "\n"
-      ";; Writes the units the scan already proved, into room the caller already made.\n"
-      "(def- am-d-utf16-write ((st (ptr AmDEnc mut) :borrowed) (buf i64) (start i64) (units i64)) -> i64\n"
-      "  (let ((s (slice u8) (slice-from-addr buf (* (+ start units) 2))))\n"
-      "    (let* ((p (ptr u8 mut) (field-get AmDEnc tape st))\n"
-      "           (at i64 (field-get AmDEnc n st)) (i i64 0))\n"
-      "      (while (< i units)\n"
-      "        (let ((cu i64 (load-u16 s (* (+ start i) 2))))\n"
-      "          (cond\n"
-      "            ((< cu 128)\n"
-      "             (progn (ptr-put-u8! p at cu) (set! at (+ at 1)) (set! i (+ i 1))))\n"
-      "            ((< cu 2048)\n"
-      "             (progn\n"
-      "               (ptr-put-u8! p at (bit-or 192 (shr cu 6)))\n"
-      "               (ptr-put-u8! p (+ at 1) (bit-or 128 (bit-and cu 63)))\n"
-      "               (set! at (+ at 2)) (set! i (+ i 1))))\n"
-      "            ((and (>= cu 55296) (<= cu 56319))\n"
-      "             (let ((cp i64 (+ 65536 (+ (* (- cu 55296) 1024)\n"
-      "                                       (- (load-u16 s (* (+ start (+ i 1)) 2)) 56320)))))\n"
-      "               (ptr-put-u8! p at (bit-or 240 (shr cp 18)))\n"
-      "               (ptr-put-u8! p (+ at 1) (bit-or 128 (bit-and (shr cp 12) 63)))\n"
-      "               (ptr-put-u8! p (+ at 2) (bit-or 128 (bit-and (shr cp 6) 63)))\n"
-      "               (ptr-put-u8! p (+ at 3) (bit-or 128 (bit-and cp 63)))\n"
-      "               (set! at (+ at 4)) (set! i (+ i 2))))\n"
-      "            (t\n"
-      "             (progn\n"
-      "               (ptr-put-u8! p at (bit-or 224 (shr cu 12)))\n"
-      "               (ptr-put-u8! p (+ at 1) (bit-or 128 (bit-and (shr cu 6) 63)))\n"
-      "               (ptr-put-u8! p (+ at 2) (bit-or 128 (bit-and cu 63)))\n"
-      "               (set! at (+ at 3)) (set! i (+ i 1)))))))\n"
-      "      (field-put! AmDEnc n st at)\n"
-      "      (return 1))))\n"
-      "\n"
-      ";; A substring field: base and host length, then the range's own UTF-8.\n"
-      "(def- am-d-e-substr ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)))\n"
-      "    (if (!= (call-leaf am-d-is-array env v) 1)\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_subtuple)))\n"
-      "    (if (!= (call-leaf am-d-array-len env v) 3)\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_subtuple)))\n"
-      "    (alloca-fixed a (array i64 1) :align 8\n"
-      "      (alloca-fixed b (array i64 1) :align 8\n"
-      "        (alloca-fixed c (array i64 1) :align 8\n"
-      "          (if (= (call-leaf am-d-elem env v 0 a) 0) (return 0))\n"
-      "          (if (= (call-leaf am-d-elem env v 1 b) 0) (return 0))\n"
-      "          (if (= (call-leaf am-d-elem env v 2 c) 0) (return 0))\n"
-      "          (alloca-fixed r (array i64 4) :align 8\n"
-      "            (if (= (call-leaf am-d-substr-range st (ptr-load-i64 a 0) (ptr-load-i64 b 0)\n"
-      "                     (ptr-load-i64 c 0) r) 0)\n"
-      "              (return 0))\n"
-      "            (let* ((blen i64 (call-leaf am-d-utf16-scan (ptr-load-i64 r 2) (ptr-load-i64 r 3)\n"
-      "                               (ptr-load-i64 r 1)))\n"
-      "                   (ok i64 1))\n"
-      "              (if (< blen 0)\n"
-      "                (set! ok (call-leaf am-d-err st 2 am_d_e_lone_sub))\n"
-      "                (progn\n"
-      "                  (set! ok (call-leaf am-d-grow st (+ blen 24)))\n"
-      "                  (if (!= ok 0)\n"
-      "                    (progn\n"
-      "                      (call-leaf am-d-word-out st (ptr-load-i64 r 0))\n"
-      "                      (call-leaf am-d-word-out st (ptr-load-i64 r 1))\n"
-      "                      (call-leaf am-d-word-out st blen)\n"
-      "                      (call-leaf am-d-utf16-write st (ptr-load-i64 r 2) (ptr-load-i64 r 3)\n"
-      "                        (ptr-load-i64 r 1))))))\n"
-      "              (am_d_free (ptr-load-i64 r 2))\n"
-      "              (return ok))))))))\n"
-      "\n"
-      ";; A substring parameter. The kernel gets the range's bytes beside its base and length, and\n"
-      ";; it never sees the document those offsets came from.\n"
-      "(def- am-d-enc-substr ((ctx i64) (v i64) (lo i64) (hi i64) (out (ptr i64 mut) :borrowed)\n"
-      "                       (seg (slice u8))) -> i64\n"
-      "  (alloca-fixed st AmDEnc :align 8\n"
-      "    (if (= (call-leaf am-d-enc-init st ctx seg) 0)\n"
-      "      (progn (call-leaf am-d-enc-free st) (return 0)))\n"
-      "    (alloca-fixed r (array i64 4) :align 8\n"
-      "      (if (= (call-leaf am-d-substr-range st v lo hi r) 0)\n"
-      "        (progn (call-leaf am-d-enc-free st) (return 0)))\n"
-      "      (let* ((blen i64 (call-leaf am-d-utf16-scan (ptr-load-i64 r 2) (ptr-load-i64 r 3)\n"
-      "                         (ptr-load-i64 r 1)))\n"
-      "             (ok i64 1))\n"
-      "        (cond\n"
-      "          ((< blen 0) (set! ok (call-leaf am-d-err st 2 am_d_e_lone_sub)))\n"
-      "          ((> blen 268435440) (set! ok (call-leaf am-d-err st 2 am_d_e_subcap)))\n"
-      "          (t (progn\n"
-      "               (set! ok (call-leaf am-d-grow st blen))\n"
-      "               (if (!= ok 0)\n"
-      "                 (call-leaf am-d-utf16-write st (ptr-load-i64 r 2) (ptr-load-i64 r 3)\n"
-      "                   (ptr-load-i64 r 1))))))\n"
-      "        (am_d_free (ptr-load-i64 r 2))\n"
-      "        (ptr-put-i64! out 2 (ptr-load-i64 r 0))\n"
-      "        (ptr-put-i64! out 3 (ptr-load-i64 r 1))\n"
-      "        (return (call-leaf am-d-enc-end st ok out))))))\n"))
-  ;; The match tape, with the regex staying on the host. Spans are snapshotted once and
-  ;; names attach by span identity, so an unmatched named group still arrives unnamed.
-  (def- node-match-helpers () -> str
-    (cat
-      ";; One handle from a heap array of handles at addr.\n"
-      "(def- am-d-handle-at ((addr i64) (i i64)) -> i64\n"
-      "  (let ((s (slice u8) (slice-from-addr addr (+ 8 (* i 8)))))\n"
-      "    (return (load-u64 s (* i 8)))))\n"
-      "\n"
-      ";; Snapshots n elements of o into a heap array at a[slot], reading each exactly once.\n"
-      "(def- am-d-snapshot ((st (ptr AmDEnc mut) :borrowed) (o i64) (n i64)\n"
-      "                     (a (ptr i64 mut) :borrowed) (slot i64)) -> i64\n"
-      "  (let ((p (ptr void mut) (am_d_malloc (* (if (> n 0) n 1) 8))))\n"
-      "    (if (ptr-null? p) (return (call-leaf am-d-oom st)))\n"
-      "    (ptr-put-i64! a slot (ptr-addr p))\n"
-      "    (let ((hs (ptr i64 mut) (ptr-cast p (ptr i64 mut))) (i i64 0))\n"
-      "      (while (< i n)\n"
-      "        (alloca-fixed el (array i64 1) :align 8\n"
-      "          (if (= (call-leaf am-d-elem (call-leaf am-d-env st) o i el) 0) (return 0))\n"
-      "          (ptr-put-i64! hs i (ptr-load-i64 el 0)))\n"
-      "        (set! i (+ i 1)))\n"
-      "      (return 1))))\n"
-      "\n"
-      ";; Collects named groups as parallel span and key arrays. Only a matched group's span can\n"
-      ";; be tied back to its name, so an absent one isn't stored and won't be guessed later.\n"
-      "(def- am-d-match-names ((st (ptr AmDEnc mut) :borrowed) (a (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)))\n"
-      "    (alloca-fixed g (array i64 1) :align 8\n"
-      "      (if (= (call-leaf am-d-named env (ptr-load-i64 a 3) am_d_groups g) 0) (return 0))\n"
-      "      (let ((groups i64 (ptr-load-i64 g 0)) (ty i64 (call-leaf am-d-ty env (ptr-load-i64 g 0))))\n"
-      "        (if (<= ty 1) (return 1))\n"
-      "        (if (!= ty 6) (return (call-leaf am-d-err st 1 am_d_e_matchobj)))\n"
-      "        (alloca-fixed ks (array i64 1) :align 8\n"
-      "          (if (= (call-leaf am-d-np-ok env (np_prop_names env groups ks)) 0) (return 0))\n"
-      "          (let ((nk i64 (call-leaf am-d-array-len env (ptr-load-i64 ks 0))))\n"
-      "            (if (< nk 0) (return 0))\n"
-      "            (let ((sp (ptr void mut) (am_d_malloc (* (if (> nk 0) nk 1) 8))))\n"
-      "              (if (ptr-null? sp) (return (call-leaf am-d-oom st)))\n"
-      "              (ptr-put-i64! a 9 (ptr-addr sp))\n"
-      "              (let ((kp (ptr void mut) (am_d_malloc (* (if (> nk 0) nk 1) 8))))\n"
-      "                (if (ptr-null? kp) (return (call-leaf am-d-oom st)))\n"
-      "                (ptr-put-i64! a 10 (ptr-addr kp))\n"
-      "                (let ((i i64 0) (m i64 0))\n"
-      "                  (while (< i nk)\n"
-      "                    (alloca-fixed k (array i64 1) :align 8\n"
-      "                      (alloca-fixed v (array i64 1) :align 8\n"
-      "                        (if (= (call-leaf am-d-elem env (ptr-load-i64 ks 0) i k) 0) (return 0))\n"
-      "                        (if (= (call-leaf am-d-np-ok env\n"
-      "                                 (np_prop env groups (ptr-load-i64 k 0) v)) 0)\n"
-      "                          (return 0))\n"
-      "                        (if (!= (call-leaf am-d-ty env (ptr-load-i64 v 0)) 0)\n"
-      "                          (progn\n"
-      "                            (ptr-put-i64! (ptr-cast sp (ptr i64 mut)) m (ptr-load-i64 v 0))\n"
-      "                            (ptr-put-i64! (ptr-cast kp (ptr i64 mut)) m (ptr-load-i64 k 0))\n"
-      "                            (set! m (+ m 1))))))\n"
-      "                    (set! i (+ i 1)))\n"
-      "                  (ptr-put-i64! a 5 m)\n"
-      "                  (return 1))))))))))\n"
-      "\n"
-      ";; The name tied to span by identity, or 0 when no named group matched there.\n"
-      "(def- am-d-match-name ((st (ptr AmDEnc mut) :borrowed) (a (ptr i64 mut) :borrowed) (span i64)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)) (i i64 0))\n"
-      "    (while (< i (ptr-load-i64 a 5))\n"
-      "      (alloca-fixed fl (array u8 1) :align 1\n"
-      "        (if (= (call-leaf am-d-np-ok env\n"
-      "                 (np_strict_eq env span (call-leaf am-d-handle-at (ptr-load-i64 a 9) i) fl)) 0)\n"
-      "          (return -1))\n"
-      "        (if (!= (ptr-load-u8 fl 0) 0)\n"
-      "          (return (call-leaf am-d-handle-at (ptr-load-i64 a 10) i))))\n"
-      "      (set! i (+ i 1)))\n"
-      "    (return 0)))\n"))
-  ;; One exec result onto the tape. Group text comes from the snapshotted input and span,
-  ;; so an accessor on the result array can't disagree with itself.
-  (def- node-match-run () -> str
-    (cat
-      ";; One group: its span in code units, its name when it matched, and its sliced text.\n"
-      "(def- am-d-match-group ((st (ptr AmDEnc mut) :borrowed) (a (ptr i64 mut) :borrowed) (i i64)) -> i64\n"
-      "  (let* ((env i64 (call-leaf am-d-env st))\n"
-      "         (span i64 (call-leaf am-d-handle-at (ptr-load-i64 a 8) i)))\n"
-      "    (if (= (call-leaf am-d-ty env span) 0)\n"
-      "      (progn\n"
-      "        (if (= (call-leaf am-d-word-out st -1) 0) (return 0))\n"
-      "        (if (= (call-leaf am-d-word-out st -1) 0) (return 0))\n"
-      "        (if (= (call-leaf am-d-word-out st 0) 0) (return 0))\n"
-      "        (return (call-leaf am-d-word-out st -1))))\n"
-      "    (if (or (!= (call-leaf am-d-is-array env span) 1)\n"
-      "            (!= (call-leaf am-d-array-len env span) 2))\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_matchspan)))\n"
-      "    (alloca-fixed x (array i64 1) :align 8\n"
-      "      (alloca-fixed y (array i64 1) :align 8\n"
-      "        (if (= (call-leaf am-d-elem env span 0 x) 0) (return 0))\n"
-      "        (if (= (call-leaf am-d-elem env span 1 y) 0) (return 0))\n"
-      "        (alloca-fixed lo (array i64 1) :align 8\n"
-      "          (alloca-fixed hi (array i64 1) :align 8\n"
-      "            (if (!= (call-leaf am-d-js-safe env (ptr-load-i64 x 0) lo) 1)\n"
-      "              (return (call-leaf am-d-err st 1 am_d_e_matchout)))\n"
-      "            (if (!= (call-leaf am-d-js-safe env (ptr-load-i64 y 0) hi) 1)\n"
-      "              (return (call-leaf am-d-err st 1 am_d_e_matchout)))\n"
-      "            (if (or (< (ptr-load-i64 lo 0) 0) (< (ptr-load-i64 hi 0) (ptr-load-i64 lo 0))\n"
-      "                    (> (ptr-load-i64 hi 0) (ptr-load-i64 a 4)))\n"
-      "              (return (call-leaf am-d-err st 1 am_d_e_matchout)))\n"
-      "            (if (and (= i 0) (!= (ptr-load-i64 lo 0) (ptr-load-i64 a 2)))\n"
-      "              (return (call-leaf am-d-err st 1 am_d_e_matchzero)))\n"
-      "            (if (= (call-leaf am-d-word-out st (ptr-load-i64 lo 0)) 0) (return 0))\n"
-      "            (if (= (call-leaf am-d-word-out st (ptr-load-i64 hi 0)) 0) (return 0))\n"
-      "            (let ((nm i64 (call-leaf am-d-match-name st a span)))\n"
-      "              (if (< nm 0) (return 0))\n"
-      "              (if (= nm 0)\n"
-      "                (if (= (call-leaf am-d-word-out st 0) 0) (return 0))\n"
-      "                (if (= (call-leaf am-d-e-js-str st nm) 0) (return 0)))\n"
-      "              (alloca-fixed txt (array i64 1) :align 8\n"
-      "                (if (= (call-leaf am-d-js-slice st (ptr-load-i64 a 1) (ptr-load-i64 lo 0)\n"
-      "                         (ptr-load-i64 hi 0) txt) 0)\n"
-      "                  (return 0))\n"
-      "                (if (= (call-leaf am-d-push-group st i) 0) (return 0))\n"
-      "                (let ((ok i64 (call-leaf am-d-e-js-str st (ptr-load-i64 txt 0))))\n"
-      "                  (call-leaf am-d-pop st)\n"
-      "                  (return ok))))))))))\n"
-      "\n"
-      ";; Reads an exec result once into a, then writes its header and groups.\n"
-      "(def- am-d-match-body ((st (ptr AmDEnc mut) :borrowed) (v i64) (a (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (let ((env i64 (call-leaf am-d-env st)))\n"
-      "    (ptr-put-i64! a 0 (call-leaf am-d-array-len env v))\n"
-      "    (if (< (ptr-load-i64 a 0) 0) (return 0))\n"
-      "    (alloca-fixed x (array i64 1) :align 8\n"
-      "      (if (= (call-leaf am-d-named env v am_d_input x) 0) (return 0))\n"
-      "      (ptr-put-i64! a 1 (ptr-load-i64 x 0))\n"
-      "      (if (= (call-leaf am-d-named env v am_d_index x) 0) (return 0))\n"
-      "      (ptr-put-i64! a 6 (ptr-load-i64 x 0))\n"
-      "      (if (= (call-leaf am-d-named env v am_d_indices x) 0) (return 0))\n"
-      "      (ptr-put-i64! a 3 (ptr-load-i64 x 0)))\n"
-      "    (if (or (!= (call-leaf am-d-ty env (ptr-load-i64 a 1)) 4)\n"
-      "            (!= (call-leaf am-d-is-array env (ptr-load-i64 a 3)) 1))\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_matchd)))\n"
-      "    (ptr-put-i64! a 4 (call-leaf am-d-utf16-len env (ptr-load-i64 a 1)))\n"
-      "    (if (< (ptr-load-i64 a 4) 0) (return 0))\n"
-      "    (alloca-fixed ix (array i64 1) :align 8\n"
-      "      (if (!= (call-leaf am-d-js-safe env (ptr-load-i64 a 6) ix) 1)\n"
-      "        (return (call-leaf am-d-err st 1 am_d_e_matchidx)))\n"
-      "      (ptr-put-i64! a 2 (ptr-load-i64 ix 0)))\n"
-      "    (if (or (< (ptr-load-i64 a 2) 0) (> (ptr-load-i64 a 2) (ptr-load-i64 a 4)))\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_matchidx)))\n"
-      "    (if (or (!= (call-leaf am-d-array-len env (ptr-load-i64 a 3)) (ptr-load-i64 a 0))\n"
-      "            (< (ptr-load-i64 a 0) 1) (> (ptr-load-i64 a 0) 65536))\n"
-      "      (return (call-leaf am-d-err st 1 am_d_e_matchgrp)))\n"
-      "    (if (= (call-leaf am-d-snapshot st (ptr-load-i64 a 3) (ptr-load-i64 a 0) a 8) 0) (return 0))\n"
-      "    (if (= (call-leaf am-d-match-names st a) 0) (return 0))\n"
-      "    (if (= (call-leaf am-d-word-out st 1) 0) (return 0))\n"
-      "    (if (= (call-leaf am-d-word-out st 0) 0) (return 0))\n"
-      "    (if (= (call-leaf am-d-word-out st (ptr-load-i64 a 4)) 0) (return 0))\n"
-      "    (if (= (call-leaf am-d-word-out st (ptr-load-i64 a 0)) 0) (return 0))\n"
-      "    (let ((i i64 0))\n"
-      "      (while (< i (ptr-load-i64 a 0))\n"
-      "        (if (= (call-leaf am-d-match-group st a i) 0) (return 0))\n"
-      "        (set! i (+ i 1))))\n"
-      "    (return 1)))\n"
-      "\n"
-      ";; A match parameter: null, or the tape for an exec the host already ran with the d flag.\n"
-      "(def- am-d-enc-match ((ctx i64) (v i64) (seg (slice u8)) (out (ptr i64 mut) :borrowed)) -> i64\n"
-      "  (alloca-fixed st AmDEnc :align 8\n"
-      "    (if (= (call-leaf am-d-enc-init st ctx seg) 0)\n"
-      "      (progn (call-leaf am-d-enc-free st) (return 0)))\n"
-      "    (let ((ok i64 1) (ty i64 (call-leaf am-d-ty ctx v)))\n"
-      "      (cond\n"
-      "        ((<= ty 1)\n"
-      "         (if (< ty 0) (set! ok 0) (set! ok (call-leaf am-d-word-out st 0))))\n"
-      "        ((!= (call-leaf am-d-is-array ctx v) 1)\n"
-      "         (set! ok (call-leaf am-d-err st 1 am_d_e_match)))\n"
-      "        (t\n"
-      "         (alloca-fixed a (array i64 11) :align 8\n"
-      "           (set! ok (call-leaf am-d-match-body st v a))\n"
-      "           (let ((i i64 8))\n"
-      "             (while (<= i 10)\n"
-      "               (if (!= (ptr-load-i64 a i) 0) (am_d_free (ptr-load-i64 a i)))\n"
-      "               (set! i (+ i 1)))))))\n"
-      "      (return (call-leaf am-d-enc-end st ok out)))))\n"))
   ;; Building scalars. Bytes come back as a plain Uint8Array over its own buffer, so a
   ;; Buffer that crossed on the way in doesn't bring its pool back with it.
   (def- node-build-helpers ((fp bool)) -> str
@@ -673,7 +230,6 @@
         ((equal k "f64") (cat "(call-leaf am-d-e-f64 st " v ")"))
         ((equal k "str") (cat "(call-leaf am-d-e-str st " v ")"))
         ((equal k "bytes") (cat "(call-leaf am-d-e-bytes st " v ")"))
-        ((equal k "substr") (cat "(call-leaf am-d-e-substr st " v ")"))
         (t (cat "(call-leaf " prefix " st " v ")")))))
 
   ;; Statements that read and encode fields from i on. Each field is read exactly once, and
@@ -683,13 +239,8 @@
       (s/join-nonempty (reverse acc) "")
       (let* ((fsch (at (at fs i) 1))
              (fp (cat prefix "_f" (str i)))
-             (read (if tuple-p
-                     (cat "(call-leaf am-d-elem env v " (str i) " fv)")
-                     (cat "(call-leaf am-d-named env v " fp "_k fv)")))
-             (missing (if (or tuple-p (da/schema-optional-p fsch))
-                        ""
-                        (cat "      (if (= (call-leaf am-d-ty env (ptr-load-i64 fv 0)) 0)\n"
-                             "        (return (call-leaf am-d-err st 1 am_d_e_missing)))\n"))))
+             (read (cat "(call-leaf am-d-elem env v " (str i) " fv)"))
+             (missing ""))
         (enc-fields fs (fx+ i 1) prefix tuple-p
           (cons (cat "  (if (= (call-leaf am-d-push st " fp "_p) 0) (return 0))\n"
                      "  (alloca-fixed fv (array i64 1) :align 8\n"
@@ -711,8 +262,8 @@
                      (enc-fns (at (at fs i) 1) fp))
                 acc)))))
 
-  ;; Generated encoder leaves for sch and everything nested in it. A list element gets its
-  ;; own handle scope, because a long list would otherwise pile up a handle per field.
+  ;; Generated encoder leaves for an optional leaf or a flat tuple. Records and lists
+  ;; don't reach this code, because the routing in am_data_als sends them to JavaScript.
   (def- enc-fns ((sch any) (prefix str)) -> str
     (let ((k (str (at sch 0))))
       (cond
@@ -725,42 +276,6 @@
               "    (if (= (call-leaf am-d-word-out st 1) 0) (return 0))\n"
               "    (return " (enc-call (at sch 1) (cat prefix "_o") "v") ")))\n\n"
               (enc-fns (at sch 1) (cat prefix "_o"))))
-        ((equal k "record-list")
-         (cat "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
-              "  (let ((env i64 (call-leaf am-d-env st)))\n"
-              "    (if (!= (call-leaf am-d-is-array env v) 1)\n"
-              "      (return (call-leaf am-d-err st 1 am_d_e_list)))\n"
-              "    (let ((cnt i64 (call-leaf am-d-array-len env v)))\n"
-              "      (if (< cnt 0) (return 0))\n"
-              "      (if (> cnt 16777216) (return (call-leaf am-d-err st 2 am_d_e_listcap)))\n"
-              "      (if (= (call-leaf am-d-word-out st cnt) 0) (return 0))\n"
-              "      (let ((i i64 0) (ok i64 1))\n"
-              "        (while (and (!= ok 0) (< i cnt))\n"
-              "          (alloca-fixed sc (array i64 1) :align 8\n"
-              "            (set! ok (call-leaf am-d-np-ok env (np_scope_o env sc)))\n"
-              "            (if (!= ok 0)\n"
-              "              (progn\n"
-              "                (set! ok (call-leaf am-d-push-index st i))\n"
-              "                (if (!= ok 0)\n"
-              "                  (alloca-fixed fv (array i64 1) :align 8\n"
-              "                    (set! ok (call-leaf am-d-elem env v i fv))\n"
-              "                    (if (!= ok 0)\n"
-              "                      (set! ok " (enc-call (at sch 1) (cat prefix "_e") "(ptr-load-i64 fv 0)") "))\n"
-              "                    (call-leaf am-d-pop st)))\n"
-              "                (np_scope_c env (ptr-load-i64 sc 0)))))\n"
-              "          (set! i (+ i 1)))\n"
-              "        (return ok)))))\n\n"
-              (enc-fns (at sch 1) (cat prefix "_e"))))
-        ((equal k "record")
-         (cat (da/als-const (cat prefix "_e")
-                (cat ": expected object for record " (str (at sch 1))))
-              "(def- " prefix " ((st (ptr AmDEnc mut) :borrowed) (v i64)) -> i64\n"
-              "  (let ((env i64 (call-leaf am-d-env st)))\n"
-              "    (if (or (!= (call-leaf am-d-ty env v) 6) (!= (call-leaf am-d-is-array env v) 0))\n"
-              "      (return (call-leaf am-d-err st 1 " prefix "_e)))\n"
-              (enc-fields (at sch 2) 0 prefix nil nil)
-              "  (return 1)))\n\n"
-              (enc-field-fns (at sch 2) 0 prefix nil)))
         (t
          ;; An array of exactly the declared length, trailing optional included, because
          ;; the optional owns its position and null is how a caller says it's absent.
@@ -793,15 +308,12 @@
         ((equal k "bytes") "(call-leaf am-d-b-bytes st buf)")
         (t (cat "(call-leaf " prefix " st buf)")))))
 
-  ;; Statements that build fields from i on into obj, in declaration order so every record
-  ;; of a schema comes back with the same shape.
+  ;; Statements that build fields from i on into obj, in declaration order.
   (def- b-fields ((fs any) (i i64) (prefix str) (tuple-p bool) (acc (list str))) -> str
     (if (fx>= i (len fs))
       (s/join-nonempty (reverse acc) "")
       (let* ((fp (cat prefix "_f" (str i)))
-             (put (if tuple-p
-                    (cat "(np_set_elem env obj " (str i) " fv)")
-                    (cat "(np_set_prop env obj " fp "_k fv)"))))
+             (put (cat "(np_set_elem env obj " (str i) " fv)")))
         (b-fields fs (fx+ i 1) prefix tuple-p
           (cons (cat "      (let ((fv i64 " (b-call (at (at fs i) 1) fp) "))\n"
                      "        (if (= fv 0) (return 0))\n"
@@ -818,8 +330,7 @@
                      (b-fns (at (at fs i) 1) fp))
                 acc)))))
 
-  ;; Generated building leaves for sch. A list element gets its own handle scope and lands
-  ;; in the outer array before that scope closes, so the array is what keeps it alive.
+  ;; Generated building leaves for an optional leaf or a flat tuple.
   (def- b-fns ((sch any) (prefix str)) -> str
     (let ((k (str (at sch 0))))
       (cond
@@ -829,34 +340,6 @@
               "  (if (= (call-leaf am-d-next st buf) 0) (return (call-leaf am-d-null st)))\n"
               "  (return " (b-call (at sch 1) (cat prefix "_o")) "))\n\n"
               (b-fns (at sch 1) (cat prefix "_o"))))
-        ((equal k "record-list")
-         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
-              "  (let* ((env i64 (field-get AmDDec ctx st)) (cnt i64 (call-leaf am-d-next st buf)))\n"
-              "    (alloca-fixed o (array i64 1) :align 8\n"
-              "      (if (= (call-leaf am-d-np-ok env (np_mk_array env cnt o)) 0) (return 0))\n"
-              "      (let ((obj i64 (ptr-load-i64 o 0)) (i i64 0) (ok i64 1))\n"
-              "        (while (and (!= ok 0) (< i cnt))\n"
-              "          (alloca-fixed sc (array i64 1) :align 8\n"
-              "            (set! ok (call-leaf am-d-np-ok env (np_scope_o env sc)))\n"
-              "            (if (!= ok 0)\n"
-              "              (progn\n"
-              "                (let ((fv i64 " (b-call (at sch 1) (cat prefix "_e")) "))\n"
-              "                  (if (= fv 0) (set! ok 0)\n"
-              "                    (set! ok (call-leaf am-d-np-ok env (np_set_elem env obj i fv)))))\n"
-              "                (np_scope_c env (ptr-load-i64 sc 0)))))\n"
-              "          (set! i (+ i 1)))\n"
-              "        (if (= ok 0) (return 0))\n"
-              "        (return obj)))))\n\n"
-              (b-fns (at sch 1) (cat prefix "_e"))))
-        ((equal k "record")
-         (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
-              "  (let ((env i64 (field-get AmDDec ctx st)))\n"
-              "    (alloca-fixed o (array i64 1) :align 8\n"
-              "      (if (= (call-leaf am-d-np-ok env (np_obj env o)) 0) (return 0))\n"
-              "      (let ((obj i64 (ptr-load-i64 o 0)))\n"
-              (b-fields (at sch 2) 0 prefix nil nil)
-              "        (return obj)))))\n\n"
-              (b-field-fns (at sch 2) 0 prefix nil)))
         (t
          (cat "(def- " prefix " ((st (ptr AmDDec mut) :borrowed) (buf (ptr u8) :borrowed)) -> i64\n"
               "  (let ((env i64 (field-get AmDDec ctx st)))\n"
@@ -873,15 +356,7 @@
            (ty (sp/paramspec-ty p))
            (detail (sp/paramspec-detail p)))
       (cond
-        ((equal ty "substr")
-         (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
-              "(def- " nm " ((ctx i64) (v i64) (lo i64) (hi i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
-              "  (return (call-leaf am-d-enc-substr ctx v lo hi out " nm "_s)))\n\n"))
-        ((equal ty "match")
-         (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
-              "(def- " nm " ((ctx i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
-              "  (return (call-leaf am-d-enc-match ctx v " nm "_s out)))\n\n"))
-        ((fx> (len detail) 0)
+        ((da/node-native-param-p p)
          (let ((sch (da/decode-schema detail)))
            (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
                 "(def- " nm " ((ctx i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
@@ -898,26 +373,12 @@
       (s/join-nonempty (reverse acc) "")
       (params-codec (cdr ps) i (fx+ j 1) (cons (param-codec (car ps) i j) acc))))
 
-  ;; True when any export in fs takes a match.
-  (def- exports-match-p ((fs (list sp/FnSpec))) -> bool
-    (cond
-      ((null fs) nil)
-      ((params-match-p (sp/fnspec-params (car fs))) t)
-      (t (exports-match-p (cdr fs)))))
-
-  ;; True when any parameter in ps is a match.
-  (def- params-match-p ((ps (list sp/ParamSpec))) -> bool
-    (cond
-      ((null ps) nil)
-      ((equal (sp/paramspec-ty (car ps)) "match") t)
-      (t (params-match-p (cdr ps)))))
-
   ;; One export's data return: validate the whole tape, land exactly on its end, and only
   ;; then build anything. The second pass trusts the first, because the buffer is the
   ;; addon's own and no caller code runs between the two.
   (def- return-codec ((f sp/FnSpec) (i i64)) -> str
     (let ((detail (sp/fnspec-ret-detail f)))
-      (if (fx= (len detail) 0)
+      (if (not (da/node-native-ret-p f))
         ""
         (let* ((sch (da/decode-schema detail))
                (nm (cat "am_dd_" (str i))))
@@ -945,15 +406,12 @@
                    (return-codec (car fs) i))
               acc))))
 
-  ;; The whole Node codec for spec, or nothing when no export crosses the data boundary.
+  ;; The native part of Node's codec, or nothing when every shape belongs in JavaScript.
   (def node-codec-als ((spec sp/SliceSpec)) -> str
-    (if (not (da/spec-has-data-p spec))
+    (if (not (da/spec-has-node-native-p spec))
       ""
       (cat (da/common-als "node") (node-decls) (node-host-helpers)
-           (node-scalar-helpers) (node-substr-helpers) (node-utf16-helpers)
-           (if (exports-match-p (sp/slicespec-exports spec))
-             (cat (node-match-helpers) (node-match-run))
-             "")
+           (node-scalar-helpers)
            (node-build-helpers (da/data-needs-fp-p spec))
            (exports-codec (sp/slicespec-exports spec) 0 nil))))
 )

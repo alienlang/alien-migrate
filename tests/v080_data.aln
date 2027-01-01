@@ -146,6 +146,10 @@
       "(def maybe_count ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
       "  (return (call-leaf copy-out tape out)))\n"
       "\n"
+      ";; Optional bytes echo, which is a shape Node's addon still handles itself.\n"
+      "(def maybe_bytes ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
       ";; Frame with a substring field: base, host length, and byte length, packed.\n"
       "(def frame_score ((tape (slice u8))) -> i64\n"
       "  (let* ((base i64 (call-leaf word tape 0))\n"
@@ -453,6 +457,7 @@
       "assert same[0] == same[1] and same[0] is not same[1]  # identity does not cross\n"
       "assert m.clean_value(None) is None and m.clean_value(\"a b\") is None and m.clean_value(\"ab\") == \"ab\"\n"
       "assert m.maybe_count(None) is None and m.maybe_count(-7) == -7\n"
+      "assert m.maybe_bytes(None) is None and m.maybe_bytes(bytearray(b\"\\x00\\xff\")) == b\"\\x00\\xff\"\n"
       "assert m.space_token(\"x  \\n y\", 1, 4)[\"span\"] == {\"lo\": 1, \"hi\": 4}\n"
       "assert m.space_token(\"xy\", 0, 2) is None and m.space_token(\"\", 0, 0) is None\n"
       "assert m.frame_score({\"src\": (\"a\\U0001f680b\", 1, 2), \"depth\": 3}) == 1143\n"
@@ -706,6 +711,8 @@
       "  assert.strictEqual(m.clean_value(\"a b\"), null);\n"
       "  assert.strictEqual(m.clean_value(\"ab\"), \"ab\");\n"
       "  assert.strictEqual(m.maybe_count(undefined), null);\n"
+      "  assert.strictEqual(m.maybe_bytes(null), null);\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(Uint8Array.from([0, 255])), Uint8Array.from([0, 255]));\n"
       "  assert.deepStrictEqual(m.space_token(\"x  \\n y\", 1, 4).span, {lo: 1, hi: 4});\n"
       "  assert.strictEqual(m.space_token(\"xy\", 0, 2), null);\n"
       "  assert.strictEqual(m.frame_score({src: [\"a\\u{1f680}b\", 1, 3], depth: 3}), 1243);\n"
@@ -844,8 +851,36 @@
       "const nodeM = require(process.argv[2]);\n"
       "const dab = new ArrayBuffer(4); const dview = new Uint8Array(dab);\n"
       "structuredClone(dab, {transfer: [dab]});\n"
-      "assert.deepStrictEqual(nodeM.entry_echo([1, dview, {lo: 0, hi: 1}, true, 0, null])[1],\n"
-      "                       new Uint8Array(0));\n"
+      "assert.deepStrictEqual(nodeM.maybe_bytes(dview), new Uint8Array(0));\n"
+      "// Node's mixed routing and Wasm's whole JavaScript codec must agree where a\n"
+      "// shape exists in both, including the exact error a caller can catch.\n"
+      "const wasmM = require(process.argv[3]);\n"
+      "const plain = (v) => JSON.stringify(v, (k, x) =>\n"
+      "  typeof x === \"bigint\" ? String(x) + \"n\" : x instanceof Uint8Array ? Array.from(x) : x);\n"
+      "const outcome = (fn) => {\n"
+      "  try { return [\"ok\", plain(fn())]; } catch (e) { return [e.constructor.name, e.message]; }\n"
+      "};\n"
+      "const agreeTok = {type: \"heading\", raw: \"# T\\u00e9\", depth: 2, text: \"T\\u00e9\",\n"
+      "                  span: {lo: 0, hi: 4}, ordered: false, score: 1.5};\n"
+      "const agreeMatch = /(?<tag>[a-z]+)(?<num>[0-9]+)?/d.exec(\"zzab12\");\n"
+      "const agreeCases = [\n"
+      "  (m) => m.clean_value(\"https://example.test/x\"), (m) => m.clean_value(null),\n"
+      "  (m) => m.clean_value(\"\\ud800\"), (m) => m.maybe_count(9007199254740993n),\n"
+      "  (m) => m.maybe_count(\"x\"), (m) => m.maybe_bytes(Uint8Array.from([0, 255, 3])),\n"
+      "  (m) => m.maybe_bytes(\"x\"), (m) => m.diff_echo([1, \"cafe\\u00e9\"]),\n"
+      "  (m) => m.diff_echo([1]), (m) => m.diff_echo([true, \"x\"]),\n"
+      "  (m) => m.diff_echo([1, \"\\ud800\"]), (m) => m.maybe_diff(null),\n"
+      "  (m) => m.maybe_diff([0, \"x\"]), (m) => m.bad_entry(0), (m) => m.bad_entry(3),\n"
+      "  (m) => m.token_bump(agreeTok, 1),\n"
+      "  (m) => m.tokens_bump([agreeTok, {...agreeTok, span: {lo: \"x\", hi: 1}}], 1),\n"
+      "  (m) => m.match_group(agreeMatch, 1), (m) => m.match_info(agreeMatch),\n"
+      "  (m) => m.first_line(\"a\\u{1f680}b\", 1, 2), (m) => m.first_line(\"a\\ud800b\", 0, 3),\n"
+      "  (m) => m.space_token(\"x  \\n y\", 1, 4), (m) => m.bad_data(0),\n"
+      "  (m) => m.entry_echo([1, Uint8Array.from([1]), {lo: 0, hi: 1}, true, 0, null]),\n"
+      "  (m) => m.diffs_echo([[0, \"a\"], [1]]),\n"
+      "];\n"
+      "for (const fn of agreeCases)\n"
+      "  assert.deepStrictEqual(outcome(() => fn(nodeM)), outcome(() => fn(wasmM)));\n"
       "// Node alone: a worker gets its own addon environment, and repeated large\n"
       "// spilled calls plus errors don't keep their tapes or output buffers.\n"
       "const mem = cp.spawnSync(process.execPath, [\"--expose-gc\", \"-e\",\n"
@@ -998,7 +1033,8 @@
            "    (fn \"frame_tuple_score\" (params (fr (tuple Frame (src substr) (depth i64)))) (return i64))\n"
            "    (fn \"bad_entry\" (params (mode i64)) (return (tuple Raw (raw bytes))))\n"
            "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))\n"
-           "    (fn \"bad_list\" (params (mode i64)) (return " toks "))))\n")))
+           "    (fn \"bad_list\" (params (mode i64)) (return " toks "))\n"
+           "    (fn \"maybe_bytes\" (params (v (optional bytes))) (return (optional bytes)))))\n")))
 
   ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
   (def- verify-spec-text ((name str) (tgt str)) -> str
@@ -1027,7 +1063,7 @@
          "options_score = tokens_bump = clean_value = maybe_count = frame_score = _none\n"
          "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"
          "diffs_echo = diff_echo = entry_echo = entry_dict_echo = entry_tape = dict_tape = _none\n"
-         "maybe_diff = frame_tuple_score = bad_entry = bad_list = _none\n"))
+         "maybe_diff = frame_tuple_score = bad_entry = bad_list = maybe_bytes = _none\n"))
 
   ;; The Node fallback, in the same public signature.
   (def- fallback-js () -> str
@@ -1038,7 +1074,7 @@
          "  maybe_count: none, frame_score: none, match_info: none, match_group: none,\n"
          "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none,\n"
          "  diffs_echo: none, diff_echo: none, entry_echo: none, entry_dict_echo: none,\n"
-         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none};\n"))
+         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none, maybe_bytes: none};\n"))
 
   ;; Parser checks: the data forms parse, and everything past the scope fails by name.
   (def- spec-checks () -> bool (!io !try)
@@ -1161,6 +1197,8 @@
                (pyi (sh/read-file-or (sh/path-join py-out "data_py.pyi") ""))
                (dts (sh/read-file-or (sh/path-join nd-out "data_nd.d.ts") ""))
                (wdts (sh/read-file-or (sh/path-join wm-out "data_wm.d.ts") ""))
+               (ndjs (sh/read-file-or (sh/path-join nd-out "data_nd.js") ""))
+               (ndals (sh/read-file-or (sh/path-join nd-out "data_nd_nodebridge.als") ""))
                (abin (at (bld/resolve-alien-tools adir) 1))
                (xa (sh/exec-cmd
                      (list abin "--alien-s" "--target" "aarch64-linux" "-O2"
@@ -1197,6 +1235,14 @@
                          (s/contains dts "[number | bigint, Uint8Array | Int8Array, { lo: number | bigint; hi: number | bigint }, boolean, number, string | null | undefined]")
                          (s/contains wdts "): [number | bigint, Uint8Array,"))
                     "data stubs: ranges, matches, record fields, exact tuples, and bytes are spelled out")
+               (chk (and (s/contains ndjs "// token_bump:") (s/contains ndjs "// match_group:")
+                         (s/contains ndjs "// first_line:")
+                         (not (s/contains ndjs "// clean_value:"))
+                         (not (s/contains ndjs "// diff_echo:"))
+                         (s/contains ndals "am-d-e-bytes")
+                         (not (s/contains ndals "am-d-enc-match"))
+                         (not (s/contains ndals "am-d-enc-substr")))
+                    "data routing: Node sends records, matches, and ranges to JavaScript, and flat shapes to the addon")
                (chk (and (fx= (at xa 0) 0) (fx= (at xb 0) 0))
                     "data bridges: python and node bridges cross-compile to AArch64 Linux and Darwin"))))))
 )

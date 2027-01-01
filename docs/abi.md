@@ -11,12 +11,13 @@ at all: its diffs are `(operation, text)` tuples. A positional form therefore
 joins the named one over the same tape, with bytes fields beside it, because
 the pilot criteria had already allowed bytes in a record.
 
-Python and Node now read and build those values in the generated native bridge,
-per schema and in pure Alien like the rest of the bridge. Their wrappers only
-load and bind the extension, so they don't walk a record at all. Wasm keeps the
-generated JavaScript codec, because there's no native bridge there to move it
-into. The tape didn't change by one byte, and neither did the contract around
-it.
+Python now reads and builds those values in the generated native bridge, per
+schema and in pure Alien like the rest of the bridge. Node splits the work at
+generation time, from the manifest: its addon keeps the shapes that measured
+faster there, while its wrapper keeps the shapes where JIT-compiled JavaScript
+beat public Node-API. Wasm uses the generated JavaScript codec for everything,
+because there's no native bridge there. The tape didn't change by one byte,
+and neither did the contract around it.
 
 ## Supported Scope: Data Boundaries, Not Host Objects
 
@@ -228,8 +229,9 @@ What the host sees does change, and the manifest is where that choice lives:
   because a generated stub can't name a `TypedDict` it didn't declare.
 - **JavaScript tuples are plain arrays.** The
   array form comes cleanly from the same tape on Node and Wasm alike. Node
-  reads and builds it through Node-API in the addon, while Wasm uses the
-  generated JavaScript codec, and a tuple is only a different way to read and
+  reads and builds a flat tuple through Node-API in the addon and sends a
+  nested one to JavaScript, while Wasm always uses the generated JavaScript
+  codec. Either way, a tuple is only a different way to read and
   build the fields around the tape in either place. An array must have exactly the declared length,
   its elements are read once each, and extra properties aren't read at all. A
   hole keeps its position and reads as `undefined`, which an optional field
@@ -291,18 +293,30 @@ and invalid UTF-8 raises `UnicodeDecodeError` in Python. Input tapes share
 the caps the rest of the ABI already has: 256 MiB, and 16,777,216 records or
 tuples in a list.
 
-The native codec keeps the awkward cases in the host's own terms. Python
-caches field names and `re.Match` in per-module state, with clear and free
-callbacks giving those references back, while exact dicts and lists take
-CPython's direct paths and subclasses keep their own item access. The bridge
-holds a reference to every field it is encoding, so a nested getter that
-edits its parent can't free the value early. Node reads named properties and
-elements through Node-API, gives each list element its own handle scope in
-both directions, and asks a string for one small window around a range rather
-than copying the document. An exception caller code raised stays that
-exception on both hosts. Error paths still name the whole field, such as
-`toks[1].span.lo`, and the tape and any spilled heap output buffer are freed
-on every path the bridge owns.
+Both codecs keep the awkward cases in the host's own terms. Python caches
+field names and `re.Match` in per-module state, with clear and free callbacks
+giving those references back, while exact dicts and lists take CPython's
+direct paths and subclasses keep their own item access. The bridge holds a
+reference to every field it is encoding, so a nested getter that edits its
+parent can't free the value early. Node's addon reads flat tuples by position,
+and its JavaScript codec reads records, lists, ranges, and matches the same
+way Wasm does. An exception caller code raised stays that exception on both
+hosts. Error paths still name the whole field, such as `toks[1].span.lo`, and
+the tape and any spilled heap output buffer are freed on every path the bridge
+owns. The tests compare Node's mixed routing with Wasm's whole JavaScript codec
+on shared shapes, including exact error types and messages.
+
+Node's split is per parameter and return, not per function and not at runtime.
+Optional scalars, strings, and bytes stay in the addon, as do flat tuples and
+optionals around them, because those calls don't walk named properties.
+Records, record and tuple lists, nested tuples, substring ranges, and matches
+go to JavaScript. A mixed call therefore passes native shapes through its
+wrapper untouched while the wrapper tapes the rest, which is how a JavaScript
+match can still return an optional string built by the addon. Plain string
+lists stay native: the addon won small lists and list returns, while a
+JavaScript prototype won only large joins, so I didn't add a second string-list
+codec for a size the manifest can't know. List items were within noise, and I
+sent them to JavaScript with the other record lists for simplicity.
 
 ## A Match Tape, With the Regex Staying on the Host
 
@@ -543,9 +557,29 @@ didn't come out the same way.
   **4.80x faster**, where the old wrapper's encoder and decoder setup had
   been most of the call. Removing handle scopes or the duplicate type checks
   in scratch builds changed the token list by only about 1%, so neither was
-  hiding a different answer. Every shape does work cleanly in the addon, but
-  nobody should read that as a Node speed recommendation. Marked hasn't been rerun, and its
-  earlier 0.10x data stage shouldn't be updated by guessing from these shapes.
+  hiding a different answer. Every shape did work cleanly in the addon, but
+  uniformity wasn't worth a 4x regression on tokens, so those numbers are now
+  the evidence for the routing below rather than the shipped result. Marked
+  hasn't been rerun, and its earlier 0.10x data stage shouldn't be updated by
+  guessing from these shapes.
+- **The shipped Node combination keeps the wins without paying for the rest.**
+  I checked the close shapes on their own first. Substrings were roughly even
+  for a 60-unit range and fell to 0.45x native speed at 60,000 units, so they
+  went to JavaScript. Optional strings, integers, booleans, floats, and bytes
+  won natively, as did flat tuples: one diff ran about 2.3x faster in the addon,
+  while a nested entry with bytes ran at 0.84x and went back to JavaScript.
+  Plain string lists depended on size, with the addon ahead on small lists and
+  returns and a JavaScript prototype ahead only on large joins. On the same
+  interleaved shapes, the mixed build put 1,000 tokens at 0.819 ms against
+  0.814 ms before and 4.227 ms all-native, diffs at 1.020 ms against 1.011 and
+  1.934, and attributes at 6.764 ms against 6.525 and 8.567. List items
+  measured 6.952 ms mixed against 7.676 before and 7.199 all-native, which is
+  still noise rather than a reason to special-case one record list. A match
+  group improved to 3.108 ms from 5.222, because JavaScript tapes the match
+  and the addon builds its optional string, while clean optional strings stayed
+  at 0.665 ms. Public Node-API charges per property where the JIT touched
+  objects directly; Python's C API doesn't pay an interpreter to walk fields,
+  which is why the same move has opposite answers on the two hosts.
 - **Wasm didn't move, which is what you'd expect.** It still runs the generated
   JavaScript codec, and the same token list measured 0.741 ms before against
   0.745 ms after. There's no native bridge in a Wasm slice, so pretending the
@@ -567,9 +601,9 @@ same output before timing either. It's one shared, unpinned Linux x86-64
 machine running Python 3.14 and Node 22, so treat the absolutes as that
 machine's, and note that Node's individual rounds swung far more than
 Python's under collection. Generated code also grows with the schemas it
-carries, although the growth moved: Python and Node wrappers no longer carry a
-codec, while their bridges carry a checking, reading, and building leaf for
-each schema node, and Wasm's wrapper still grows in JavaScript. Nothing
+carries, although the growth moved: Python's wrapper no longer carries a
+codec, Node's code sits on whichever side the routing chose, and Wasm's wrapper
+still grows in JavaScript. Nothing
 deduplicates a schema that appears twice.
 
 The older list costs haven't changed. Python copies list elements into a tape

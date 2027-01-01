@@ -3,7 +3,9 @@
 ;;; here once. Only reading and building host values differs, and that stays in the host modules.
 (module am_data_als
   (export decode-schema schema-optional-p host-arg-count data-needs-fp-p spec-has-data-p
-          fn-data-p als-const common-als index-of-str dedupe-strs composite-p ck-call ck-fns)
+          fn-data-p als-const common-als index-of-str dedupe-strs composite-p ck-call ck-fns
+          node-native-param-p node-native-ret-p node-js-fn-p node-native-fn-p
+          spec-has-node-js-p spec-has-node-native-p node-addon-arg-count)
   (import str :as s)
   (import sjson :as j)
   (import am_spec :as sp)
@@ -38,6 +40,98 @@
       n
       (host-arg-count (cdr ps)
         (fx+ n (if (equal (sp/paramspec-ty (car ps)) "substr") 3 1)))))
+
+
+  ;; True when sch is a scalar, string, or bytes value Node-API can read without
+  ;; walking an object. Those shapes won in the addon, while named properties did not.
+  (def- node-leaf-p ((sch any)) -> bool
+    (let ((k (str (at sch 0))))
+      (or (equal k "i64") (equal k "bool") (equal k "f64")
+          (equal k "str") (equal k "bytes"))))
+
+  ;; True when every field in fs from i on is a leaf or an optional leaf. A tuple stays
+  ;; native only in that flat form, because nesting brings the property bill back.
+  (def- node-fields-native-p ((fs any) (i i64)) -> bool
+    (if (fx>= i (len fs))
+      t
+      (let ((sch (at (at fs i) 1)))
+        (and (or (node-leaf-p sch)
+                 (and (schema-optional-p sch) (node-leaf-p (at sch 1))))
+             (node-fields-native-p fs (fx+ i 1))))))
+
+  ;; True when Node's addon measured faster for a top-level schema. Optional leaves and
+  ;; flat tuples stay native; records, lists, and anything nested go to JavaScript.
+  (def- node-native-schema-p ((sch any)) -> bool
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "optional")
+         (or (node-leaf-p (at sch 1)) (node-native-schema-p (at sch 1))))
+        ((equal k "tuple") (node-fields-native-p (at sch 2) 0))
+        (t nil))))
+
+  ;; True when a schema literal is present and Node should handle it in the addon.
+  (def- node-native-detail-p ((detail str)) -> bool
+    (and (fx> (len detail) 0) (node-native-schema-p (decode-schema detail))))
+
+  ;; True when Node's addon should encode p itself. Substrings and matches use the
+  ;; JavaScript codec, since its slice and encoder beat the Node-API window and walk.
+  (def node-native-param-p ((p sp/ParamSpec)) -> bool
+    (node-native-detail-p (sp/paramspec-detail p)))
+
+  ;; True when Node's addon should build f's data return itself.
+  (def node-native-ret-p ((f sp/FnSpec)) -> bool
+    (node-native-detail-p (sp/fnspec-ret-detail f)))
+
+  ;; True when any parameter in ps needs Node's JavaScript data codec.
+  (def- node-js-params-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((and (sp/data-param-p (sp/paramspec-ty (car ps)))
+            (not (node-native-param-p (car ps)))) t)
+      (t (node-js-params-p (cdr ps)))))
+
+  ;; True when any parameter in ps needs Node's native data codec.
+  (def- node-native-params-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((node-native-param-p (car ps)) t)
+      (t (node-native-params-p (cdr ps)))))
+
+  ;; True when f needs a JavaScript wrapper for at least one data shape.
+  (def node-js-fn-p ((f sp/FnSpec)) -> bool
+    (or (node-js-params-p (sp/fnspec-params f))
+        (and (fx> (len (sp/fnspec-ret-detail f)) 0) (not (node-native-ret-p f)))))
+
+  ;; True when f needs the native codec for at least one data shape.
+  (def node-native-fn-p ((f sp/FnSpec)) -> bool
+    (or (node-native-params-p (sp/fnspec-params f)) (node-native-ret-p f)))
+
+  ;; True when any export in fs needs Node's JavaScript data codec.
+  (def- node-js-exports-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((node-js-fn-p (car fs)) t)
+      (t (node-js-exports-p (cdr fs)))))
+
+  ;; True when any export in fs needs Node's native data codec.
+  (def- node-native-exports-p ((fs (list sp/FnSpec))) -> bool
+    (cond
+      ((null fs) nil)
+      ((node-native-fn-p (car fs)) t)
+      (t (node-native-exports-p (cdr fs)))))
+
+  ;; True when spec needs the JavaScript data codec in its Node wrapper.
+  (def spec-has-node-js-p ((spec sp/SliceSpec)) -> bool
+    (node-js-exports-p (sp/slicespec-exports spec)))
+
+  ;; True when spec needs the native data codec in its Node addon.
+  (def spec-has-node-native-p ((spec sp/SliceSpec)) -> bool
+    (node-native-exports-p (sp/slicespec-exports spec)))
+
+  ;; Arguments the Node addon receives for ps. A JavaScript substring arrives as one
+  ;; tape, while every other parameter keeps the one argument the caller gave it.
+  (def node-addon-arg-count ((ps (list sp/ParamSpec)) (n i64)) -> i64
+    (if (null ps) n (node-addon-arg-count (cdr ps) (fx+ n 1))))
 
   ;; True when any field in fs holds an f64 somewhere inside it.
   (def- fields-fp-p ((fs any) (i i64)) -> bool
