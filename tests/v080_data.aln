@@ -1238,9 +1238,9 @@
   (def- js-checks-p4 () -> str
     (cat
       "  // A record may name its fields like array, view, match, and object\n"
-      "  // internals. Present values cross as data, and a missing optional whose\n"
-      "  // name Object.prototype carries stays absent in either realm, while\n"
-      "  // prototype data and an accessor of the caller's own still supply it once.\n"
+      "  // internals. Present values cross as data, and a missing optional stays\n"
+      "  // absent in either realm when the nearest inherited descriptor is a\n"
+      "  // function, while prototype data and accessors still supply it once.\n"
       "  const vm = require(\"vm\");\n"
       "  const REQ = \"length buffer byteLength byteOffset BYTES_PER_ELEMENT name index input indices prototype then groups slice set fill subarray\".split(\" \");\n"
       "  const OPT = \"constructor toString valueOf hasOwnProperty toLocaleString isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__\".split(\" \");\n"
