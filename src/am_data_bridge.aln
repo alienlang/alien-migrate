@@ -103,10 +103,10 @@
   (def- optional-p ((sch any)) -> bool
     (equal (str (at sch 0)) "optional"))
 
-  ;; True when nm is a property every realm's Object.prototype carries, apart from
-  ;; __proto__, which the manifest parser already refuses. A record may still
-  ;; declare any of these as ordinary data, so only these reads need the helper
-  ;; that keeps a missing field missing instead of inheriting a built-in.
+  ;; True when nm is one of the eleven names JavaScript itself puts in an ordinary
+  ;; object's chain, apart from __proto__, which the manifest parser already
+  ;; refuses. No other name needs a descriptor walk, so ordinary fields keep the
+  ;; direct read (and the language's own lookup) they had.
   (def- builtin-field-p ((nm str)) -> bool
     (or (equal nm "constructor") (equal nm "toString") (equal nm "valueOf")
         (equal nm "hasOwnProperty") (equal nm "toLocaleString")
@@ -598,21 +598,27 @@
       "  return w.b.slice(0, w.n);\n"
       "}\n"))
 
-  ;; The one read of a record field whose name Object.prototype also carries.
-  ;; Walking descriptors doesn't run an accessor, and the read at the end is
-  ;; still the field's only one, so prototype data and getters keep working.
-  ;; A realm's Object.prototype is the null-prototype object its own Object
-  ;; constructor points back at, which is what makes a cross-realm record's
-  ;; missing optional read as absent rather than as that realm's built-in.
+  ;; The one read of a record field under a name JavaScript itself also uses.
+  ;; The nearest descriptor in the chain decides the field, and the walk doesn't
+  ;; try to recognize any prototype: a class instance, a foreign realm's plain
+  ;; object, and a caller's null-root prototype with a constructor backlink all
+  ;; defeat that kind of guess. What doesn't count is narrower and doesn't depend
+  ;; on who wrote it. An inherited data property holding a function is a method
+  ;; or a constructor, and no declared type accepts a function, so it reads as
+  ;; absent instead of standing in for a field nobody supplied. Own properties
+  ;; count whatever they hold, and an accessor counts wherever it sits, since
+  ;; its descriptor carries no value; the read below is still the field's only
+  ;; one, because walking descriptors doesn't run an accessor.
   (def- js-builtin-helper () -> str
     (cat
+      "// The nearest descriptor decides this field. An inherited function under\n"
+      "// one of these names is a method or constructor rather than data, whichever\n"
+      "// realm, class, or prototype put it there, so it reads as absent. Own\n"
+      "// properties and accessors count, and the read below is the only one.\n"
       "function __amDField(v, name) {\n"
       "  for (let o = v; o !== null; o = Object.getPrototypeOf(o)) {\n"
-      "    if (Object.getOwnPropertyDescriptor(o, name)) {\n"
-      "      const c = Object.getPrototypeOf(o) === null ? Object.getOwnPropertyDescriptor(o, \"constructor\") : undefined;\n"
-      "      if (c && typeof c.value === \"function\" && c.value.prototype === o) return undefined;\n"
-      "      return v[name];\n"
-      "    }\n"
+      "    const d = Object.getOwnPropertyDescriptor(o, name);\n"
+      "    if (d) return o !== v && typeof d.value === \"function\" ? undefined : v[name];\n"
       "  }\n"
       "  return undefined;\n"
       "}\n"))

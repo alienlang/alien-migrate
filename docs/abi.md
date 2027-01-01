@@ -174,12 +174,52 @@ four record or tuple levels. A tuple keeps its field names for the manifest
 and for error messages. They don't become positions with a second spelling,
 and the host value carries positions alone. Every other internal-looking
 name stays ordinary data, including `length`, `buffer`, `byteLength`,
-`constructor`, and `toString`. In JavaScript, `Object.prototype` doesn't
-supply a record field the caller left out, whichever realm made the object:
-a missing optional `constructor` reads as absent, while prototype data or an
-accessor the caller wrote can still supply that field, read once. Only schemas
-that declare such a name carry the helper, so ordinary records keep the
-generated code they had.
+`constructor`, and `toString`.
+
+### Which JavaScript Fields Count as Present
+
+The nearest property descriptor in the prototype chain decides a JavaScript
+record field, and the codec doesn't try to recognize any prototype. Apart from
+the one exception below, a field counts as present when that descriptor's one
+read gives something other than `undefined`, so an explicit `undefined` and an
+accessor without a getter are absent for an optional and missing for a required
+field. An own property counts whatever it holds, which means an own function
+fails the declared type instead of quietly disappearing. An inherited ordinary
+field supplies the value too, whether it's a data default or an accessor, and
+the codec reads it once. That covers a class getter for `depth`, a prototype
+default for `length` or `slice`, and the other internal-looking names alike,
+because ordinary names keep the language's own lookup: a class method called
+`slice` is present and fails an `i64` field rather than reading as missing.
+
+The only inherited values that don't count are function-valued data
+properties under the eleven names JavaScript itself puts in an ordinary
+object's chain: `constructor`, `toString`, `valueOf`, `hasOwnProperty`,
+`toLocaleString`, `isPrototypeOf`, `propertyIsEnumerable`,
+`__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, and
+`__lookupSetter__` (`__proto__` itself stays refused). Those are methods and
+constructors rather than data, and no declared type accepts a function, so
+an optional one reads as absent and a required one reports a missing field.
+It doesn't matter who put the function there. A plain object, an object from
+another realm, a class instance whose prototype carries its own
+`constructor`, a subclass that overrides `toString` with a method, and a
+`Date` all get the same answer, because the rule looks at the descriptor it
+found instead of guessing which prototype that descriptor sits on.
+
+Data and accessors under those same eleven names still count, wherever they
+sit. A numeric `toString` on a caller's own null-root prototype supplies the
+field even when that prototype carries a `constructor` backlink, and so does
+a getter on a class extending `null`, read once with the record as its
+receiver. An accessor that returns a function is present in the same way an
+own function is, so it fails the declared type. Shadowing follows the nearest
+descriptor in both directions: an own `undefined` hides a prototype number,
+an inherited method hides a number farther up the chain rather than letting
+the codec walk past it, and an own number hides a prototype getter without
+running it. Only schemas that declare one of the eleven names on an input
+record carry the helper that walks descriptors, so ordinary records keep the
+generated code they had. A `Proxy` can answer a `get` without any descriptor
+behind it, and JavaScript offers no reliable way to tell one from its target,
+so a field that exists only in a trap isn't a record field anyone should rely
+on.
 
 ## Substring Ranges, and What Their Offsets Mean
 
