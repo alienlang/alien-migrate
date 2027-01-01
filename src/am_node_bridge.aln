@@ -89,8 +89,7 @@
   (def- js-fn-expr ((f sp/FnSpec)) -> str
     (let ((nm (sp/fnspec-host-name f)))
       (if (sp/fn-has-data-p f)
-        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\", "
-             (db/fn-params-literal f) ", " (db/fn-ret-literal f) ") : _impl[\"" nm "\"])")
+        (cat "(BACKEND === \"alien\" ? __amDWrap(_impl[\"" nm "\"], \"" nm "\") : _impl[\"" nm "\"])")
         (cat "_impl[\"" nm "\"]"))))
 
   ;; Emits CommonJS export assignments for each function in fs into reversed acc.
@@ -136,7 +135,7 @@
                           "_impl = require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
            (a1 (cons "module.exports = {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n"
-                     (list (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader))))
+                     (list (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime spec) "") loader))))
            (a2 (emit-js-bindings fs a1)))
       (concat-rev (cons "};\n" a2))))
 
@@ -192,7 +191,7 @@
                           "}\n"
                           "_impl = _require(_nativePath);\n"
                           "BACKEND = \"alien\";\n\n")))
-           (a1 (emit-esm-exports fs (cons (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime) "") loader) nil)))
+           (a1 (emit-esm-exports fs (cons (cat hdr (if (db/spec-has-data-p spec) (db/js-data-runtime spec) "") loader) nil)))
            (a2 (cons "\nexport default {\n  ALIEN_SLICE,\n  BACKEND,\n  FALLBACK_ENV,\n  _impl,\n  _nativePath,\n" a1))
            (a3 (cons "};\n" (emit-esm-default-names fs a2))))
       (concat-rev a3)))

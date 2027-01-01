@@ -272,6 +272,26 @@
       "    ((= mode 5)\n"
       "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
       "            (put-u64! out 17 3) (return 25)))\n"
+      "    ((= mode 7) ;; a boolean whose high half is set is not 1, whatever its low half says\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 4294967297)\n"
+      "            (put-u64! out 17 0) (return 25)))\n"
+      "    ((= mode 8) ;; the same trick in an optional tag\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
+      "            (put-u64! out 17 4294967297) (return 25)))\n"
+      "    ((= mode 9) ;; a length past what a double names exactly still has to look too long\n"
+      "     (progn (put-u64! out 0 9007199254740993) (return 8)))\n"
+      "    ((= mode 10) ;; fixed-size fields that simply run out of buffer\n"
+      "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1) (return 17)))\n"
+      "    ((= mode 11) ;; invalid UTF-8 at the end of a string too long for an ASCII scan\n"
+      "     (let ((i i64 0))\n"
+      "       (put-u64! out 0 70)\n"
+      "       (while (< i 70) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
+      "       (put! out 77 255) (put-u64! out 78 1) (put-u64! out 86 0) (return 94)))\n"
+      "    ((= mode 12) ;; and valid non-ASCII past that length, which must still cross\n"
+      "     (let ((i i64 0))\n"
+      "       (put-u64! out 0 71)\n"
+      "       (while (< i 69) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
+      "       (put! out 77 195) (put! out 78 169) (put-u64! out 79 1) (put-u64! out 87 0) (return 95)))\n"
       "    (t\n"
       "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
       "            (put-u64! out 17 1) (put-u64! out 25 2) (put! out 33 98)\n"
@@ -332,7 +352,16 @@
       "    ((= mode 0) (progn (put-u64! out 0 9999) (return 8)))\n"
       "    ((= mode 1) (progn (put-u64! out 0 -1) (return 8)))\n"
       "    ((= mode 2) (progn (put-u64! out 0 1) (put! out 8 255) (put! out 9 33) (return 10)))\n"
-      "    (t (progn (put-u64! out 0 2) (put! out 8 0) (put! out 9 255) (return 10)))))\n"))
+      "    (t (progn (put-u64! out 0 2) (put! out 8 0) (put! out 9 255) (return 10)))))\n"
+      "\n"
+      ";; A token list whose count the buffer can't possibly hold, chosen by mode. The\n"
+      ";; checking pass has to refuse these without building a single token.\n"
+      "(def bad_list ((mode i64) (out (slice u8 mut))) -> i64\n"
+      "  (cond\n"
+      "    ((= mode 0) (progn (put-u64! out 0 16777216) (return 8)))\n"
+      "    ((= mode 1) (progn (put-u64! out 0 -1) (return 8)))\n"
+      "    ((= mode 2) (progn (put-u64! out 0 9007199254740993) (return 8)))\n"
+      "    (t (progn (put-u64! out 0 1) (put-u64! out 8 0) (return 16)))))\n"))
 
   ;; Shared data test kernels, whole.
   (def- kernel () -> str
@@ -514,6 +543,34 @@
       "for mode in range(6):\n"
       "    assert raises(lambda mode=mode: m.bad_data(mode), (RuntimeError, UnicodeDecodeError)), mode\n"
       "assert m.bad_data(6) == {\"name\": \"a\", \"ok\": True, \"maybe\": \"bc\"}\n"
+      "# The checking pass builds nothing, which doesn't mean it believes more: high\n"
+      "# halves, lengths a double can't name, and long invalid strings all still fail.\n"
+      "for mode in (7, 8, 9, 10, 11):\n"
+      "    assert raises(lambda mode=mode: m.bad_data(mode), (RuntimeError, UnicodeDecodeError)), mode\n"
+      "assert m.bad_data(12)[\"name\"] == \"x\" * 69 + \"\\u00e9\"\n"
+      "for mode in range(4):\n"
+      "    assert raises(lambda mode=mode: m.bad_list(mode), RuntimeError), mode\n"
+      "# Error names are built on the error path alone, and they're still the whole path.\n"
+      "bad_toks = [dict(TOK), dict(TOK, span={\"lo\": \"x\", \"hi\": 1})]\n"
+      "assert raises_msg(lambda: m.tokens_bump(bad_toks, 1), \"toks[1].span.lo: expected int\")\n"
+      "assert raises_msg(lambda: m.tokens_bump([dict(TOK), {k: v for k, v in TOK.items() if k != \"raw\"}], 1), \"toks[1].raw: missing field\")\n"
+      "# An int subclass that lies about comparisons can't talk its way past the packer.\n"
+      "class LyingInt(int):\n"
+      "    def __lt__(self, x):\n"
+      "        return False\n"
+      "    def __ge__(self, x):\n"
+      "        return False\n"
+      "assert raises(lambda: m.token_bump(dict(TOK, depth=LyingInt(1 << 70)), 0), OverflowError)\n"
+      "assert m.token_bump(dict(TOK, depth=LyingInt(3)), 0)[\"depth\"] == 3\n"
+      "# Group names belong to the pattern, so alternating patterns can't borrow each\n"
+      "# other's names from the one-pattern cache, and returning to one still works.\n"
+      "pa = re.compile(r\"(?P<tag>[a-z]+)(?P<num>[0-9]+)?\")\n"
+      "pb = re.compile(r\"(?P<word>[A-Z]+)-(?P<tail>[0-9]+)\")\n"
+      "for _ in range(3):\n"
+      "    assert m.match_name(pa.search(\"ab12\"), 1) == \"tag\"\n"
+      "    assert m.match_name(pb.search(\"AB-9\"), 1) == \"word\"\n"
+      "    assert m.match_name(pa.search(\"ab\"), 2) == \"num\"  # unmatched, still named\n"
+      "    assert m.match_group(re.compile(r\"([a-z]+)\").search(\"ab\"), 1) == \"ab\"\n"
       "big = dict(TOK, raw=\"x\" * 5000)\n"
       "assert m.spilled(\"abcd\", 0, 2, big, \"--\", 5) == bumped(big, 9)\n"
       "import os, subprocess\n"
@@ -679,6 +736,24 @@
       "  assert.deepStrictEqual(m.diffs_echo(bigDiffs), bigDiffs);\n"
       "  for (let mode = 0; mode < 6; mode++) assert.throws(() => m.bad_data(mode), /malformed data tape/);\n"
       "  assert.deepStrictEqual(m.bad_data(6), {name: \"a\", ok: true, maybe: \"bc\"});\n"
+      "  // Layout words travel as numbers, so high halves and lengths a double can't\n"
+      "  // name exactly are precisely the cases that need pinning down here.\n"
+      "  for (const mode of [7, 8, 9, 10, 11]) assert.throws(() => m.bad_data(mode), /malformed data tape/);\n"
+      "  assert.strictEqual(m.bad_data(12).name, \"x\".repeat(69) + \"\\u00e9\");\n"
+      "  for (let mode = 0; mode < 4; mode++) assert.throws(() => m.bad_list(mode), /malformed data tape/);\n"
+      "  // The i64 boundary itself: the last safe integers stay numbers, and the first\n"
+      "  // values past them come back as the bigints they have to be.\n"
+      "  for (const v of [9007199254740991, -9007199254740991, 0, -1, 4294967296, -4294967297])\n"
+      "    assert.strictEqual(m.diff_echo([v, \"x\"])[0], v);\n"
+      "  for (const v of [9007199254740992n, -9007199254740992n, (1n << 63n) - 1n, -(1n << 63n)])\n"
+      "    assert.strictEqual(m.diff_echo([v, \"x\"])[0], v);\n"
+      "  assert.throws(() => m.diff_echo([(1n << 63n), \"x\"]), RangeError);\n"
+      "  assert.throws(() => m.tokens_bump([{...TOK}, {...TOK, span: {lo: \"x\", hi: 1}}], 1),\n"
+      "                /toks\\[1\\]\\.span\\.lo: expected safe integer or bigint/);\n"
+      "  // An own byteLength can't lie about a view, because the copy knows the real one.\n"
+      "  const lying = Uint8Array.from([1, 2, 3]);\n"
+      "  Object.defineProperty(lying, \"byteLength\", {value: 99});\n"
+      "  assert.deepStrictEqual(m.entry_echo([1, lying, {lo: 0, hi: 1}, true, 0, null])[1], Uint8Array.from([1, 2, 3]));\n"
       "  const big = {...TOK, raw: \"x\".repeat(5000)};\n"
       "  assert.deepStrictEqual(m.spilled(\"abcd\", 0, 2, big, \"--\", 5), bumped(big, 9));\n"
       "}\n"
@@ -818,7 +893,8 @@
            "    (fn \"maybe_diff\" (params (v (optional " diff "))) (return (optional " diff ")))\n"
            "    (fn \"frame_tuple_score\" (params (fr (tuple Frame (src substr) (depth i64)))) (return i64))\n"
            "    (fn \"bad_entry\" (params (mode i64)) (return (tuple Raw (raw bytes))))\n"
-           "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))))\n")))
+           "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))\n"
+           "    (fn \"bad_list\" (params (mode i64)) (return " toks "))))\n")))
 
   ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
   (def- verify-spec-text ((name str) (tgt str)) -> str
@@ -847,7 +923,7 @@
          "options_score = tokens_bump = clean_value = maybe_count = frame_score = _none\n"
          "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"
          "diffs_echo = diff_echo = entry_echo = entry_dict_echo = entry_tape = dict_tape = _none\n"
-         "maybe_diff = frame_tuple_score = bad_entry = _none\n"))
+         "maybe_diff = frame_tuple_score = bad_entry = bad_list = _none\n"))
 
   ;; The Node fallback, in the same public signature.
   (def- fallback-js () -> str
@@ -858,7 +934,7 @@
          "  maybe_count: none, frame_score: none, match_info: none, match_group: none,\n"
          "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none,\n"
          "  diffs_echo: none, diff_echo: none, entry_echo: none, entry_dict_echo: none,\n"
-         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none};\n"))
+         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none};\n"))
 
   ;; Parser checks: the data forms parse, and everything past the scope fails by name.
   (def- spec-checks () -> bool (!io !try)

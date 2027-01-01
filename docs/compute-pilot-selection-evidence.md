@@ -68,12 +68,12 @@ The diff record is where names stopped being enough, and it no longer is:
   which form the manifest declared, either: a tuple and its dict twin write
   the same fields in the same order, and the tests compare those tapes byte
   for byte on Python, Node, and Wasm. JavaScript takes the obvious array form,
-  since Node and Wasm already shared the data runtime that walks the tape.
+  since Node and Wasm already shared the generated data code that walks the tape.
 - **The list a real diff produces fits, and it isn't cheap by itself.** The
   frozen speed-test pair diffs into 2,187 tuples holding 16,278 characters,
   with 589 in the longest text, so the tests round-trip a synthetic list at
   that count rather than at a rounder one. A trivial echo of a similar
-  2,187-tuple list took 6.6 ms through Python against 0.043 ms for a host
+  2,187-tuple list took 2.1 ms through Python against 0.043 ms for a host
   copy, which is the same lesson tokens taught. Expressibility came back,
   and the pilot still needs real work per coarse crossing before the boundary
   pays for itself.
@@ -89,7 +89,7 @@ The diff record is where names stopped being enough, and it no longer is:
   strings beside the line list, and a patch still can't nest its diffs,
   although its optional starts and lengths would be expressible on their own.
   I checked that one against the tape rather than assuming it. A record-list
-  field would be cheap to wire up because the encoder is already recursive,
+  field would be cheap to wire up because the generator already recurses over schemas,
   but upstream's line list is a `list[str]` and its patch is a `patch_obj`
   with attributes, so that field would carry neither shape as it stands.
   Bytes fields did fall out of the tape cheaply, as one length-prefixed field,

@@ -95,8 +95,9 @@ or in a hand-written `custom-als` materializer.
   record, nested token lists, and variable-length numeric lists stay out.
   There's no `object`, and the only union is an optional around one stated
   type. An optional also can't wrap another optional or a list. I checked the
-  list case against the tape before leaving it here. The encoder and decoder
-  are already recursive, so a record-list field would be cheap to wire up, but
+  list case against the tape before leaving it here. The code generator
+  already recurses over schemas, so a record-list field would be cheap to
+  wire up, but
   it wouldn't carry either shape the diff pilot actually has: its line list is
   a `list[str]`, which needs an element type the record tape doesn't have, and
   its patch is an attribute object, which no list field turns into a record.
@@ -220,7 +221,7 @@ What the host sees does change, and the manifest is where that choice lives:
   because a generated stub can't name a `TypedDict` it didn't declare.
 - **JavaScript tuples are plain arrays.** The
   array form comes cleanly from the same tape on Node and Wasm alike, since
-  they share the data runtime and a tuple is only a different way to read and
+  they share the generated data code and a tuple is only a different way to read and
   build the fields around it. An array must have exactly the declared length,
   its elements are read once each, and extra properties aren't read at all. A
   hole keeps its position and reads as `undefined`, which an optional field
@@ -272,7 +273,11 @@ bad tuple sits inside a list.
 Returned tapes get validated whole before any host value is built. The
 wrapper walks the entire layout first, checking tags, booleans, counts,
 lengths against the remaining buffer, each string's UTF-8, and that the walk
-ends exactly at the end, and only then does it walk again to build values. A
+ends exactly at the end, and only then does it walk again to build values.
+That check builds nothing, since it doesn't need to. It reads only the words
+that decide the layout, and it proves a pure-ASCII string is UTF-8 without
+decoding a string nobody keeps, while anything higher goes through the strict
+decoder and raises there. A
 malformed tape raises `RuntimeError` in Python or `Error` in Node and Wasm,
 and invalid UTF-8 raises `UnicodeDecodeError` in Python. Input tapes share
 the caps the rest of the ABI already has: 256 MiB, and 16,777,216 records or
@@ -426,33 +431,87 @@ didn't come out the same way.
   though: slicing a suffix per call copies it, and 834 of those took 28.3 ms
   against 1.4 ms with ranges. A range also gives the kernel codepoint
   offsets, which the zero-copy bytes never did.
-- **Records buy expressibility, not speed, on trivial work.** Raising the
-  depth of 1,000 marked-shaped tokens took 9.5 ms through Python and 2.4 ms
-  through Node or Wasm, while the host loop that does only that took 0.21 ms
-  and 0.031 ms. One token round trip was about 11 microseconds in Python and
-  8 in Node, and a match group was about 6 and 5. The wrapper walks every
-  declared field in the host, and the decoder walks the tape twice, so a
-  record boundary pays only when the kernel does real work per record or one
-  coarse crossing replaces thousands of chatty ones.
-- **Tuples don't repeal that arithmetic.** Echoing 2,187 synthetic
-  diff-shaped tuples, which is how many tuples the diff pilot's frozen
-  speed-test pair produces, took 6.6 ms through Python, 1.9 ms through Node,
-  and 1.8 ms through Wasm. The host copied the same list in 0.043 ms and
-  0.027 ms. Position is cheaper to spell than a dict key, but the wrapper
-  still encodes every string, validates the returned tape whole, and builds
-  every tuple again, so the win has to come from the diff itself.
-- **Wasm came almost free to implement and isn't free to run.** It shares the
-  JavaScript data runtime, then copies tapes into linear memory and results
-  back out. Its range and token numbers landed close to Node's on this
-  workload, but a plain `str` still pays an encode plus a linear-memory copy.
+- **The boundary used to interpret its schema, and that's most of what the
+  pilots were paying for.** I profiled the Python-Markdown pilot's record and
+  match nodes before changing anything, and the recursive encoder and decoder
+  held almost all of it, with the kernels themselves barely visible. Every
+  field cost a function call, a dispatch on its type name, a word helper, and
+  an error-path string naming the field, even though the field was fine. The
+  decoder then made it worse, because its checking walk decoded every string
+  and threw the result away before the building walk decoded it again. So the
+  generator now writes one encoder and one decoder per manifest schema, in
+  Python and in JavaScript alike. A valid record never names a field, the
+  checking pass builds nothing, and the building pass skips checks the first
+  pass already proved.
+- **The pilot's own shapes got roughly twice as fast, and they still lose.**
+  Replaying the inputs one core and one extension run of Python-Markdown's
+  documentation actually produced, list items ran **1.87x faster than the
+  interpreter** (18.6 ms to 9.9 ms for five replays of 496 blocks), which puts
+  the node at 0.66x against upstream rather than 0.37x. Attribute lists ran
+  **2.84x faster** (26.0 ms to 9.2 ms for fifty replays of 57 strings), or
+  0.52x against upstream's 4.8 ms. The placeholder search ran **2.30x
+  faster** (34.0 ms to 14.8 ms over 4,566 searches, shim and host regex
+  included), which is still only 0.09x, because upstream does that search in
+  1.3 ms. Those stage numbers in the pilot report aren't rewritten here. The
+  library hasn't been rerun end to end on this code, and a faster node doesn't
+  tell you what the converter does.
+- **Tokens and tuples moved more, because a list amortizes the crossing.**
+  Raising the depth of 1,000 marked-shaped tokens took **3.41x less time**
+  through Python (9.8 ms to 2.9 ms) and about **3.3x less** through Node and
+  Wasm (2.4 ms to 0.75 ms, and 2.7 ms to 0.77 ms). The host loop that does
+  only that still takes 0.22 ms in Python and 0.033 ms in Node, so records
+  still buy expressibility rather than speed on trivial work. Echoing 2,187
+  synthetic diff-shaped tuples went from 6.8 ms to 2.1 ms in Python, and from
+  about 2.1 ms to about 1.0 ms in Node and Wasm. One token round trip is now
+  about 3.4 microseconds in Python and 2.7 in Node, and a match group is
+  about 2.6 and 2.9.
+- **Node was paying the same bill, plus two of its own.** I built the pilot's
+  three kernels for Node and replayed the captured blocks and strings, where
+  attribute records ran 2.2x faster and list items 1.4x, kernel and wrapper
+  only, since there's no Node shim to convert dicts into tuples. The
+  placeholder search isn't a port, though: the indices were captured as Python
+  codepoints and JavaScript took them as UTF-16 offsets, so every search
+  matching says the shape is right and nothing about parity. Beyond the shared
+  schema code, Node's writer now comes from its pooled allocator, because a
+  fresh zeroed 512-byte array per call cost more than the rest of a small match
+  tape, and lengths, counts, tags, and ordinary integers travel as two 32-bit
+  halves instead of through BigInt. A browser has no `Buffer`, so Wasm there
+  keeps the plain array and doesn't get that part of the win. Nothing here was
+  measured in a browser.
+- **Three microseconds is close to Python's floor for a record or a match.**
+  Splitting one token round trip up put encoding at 1.18 microseconds,
+  decoding at 1.61, and the native kernel at 0.18. One attribute string from a set that
+  averages 15 characters spent 2.75 microseconds decoding three records
+  against 0.33 in the kernel, and a match tape with two named groups cost 1.68
+  microseconds to write, group names already cached from the pattern. Even an
+  absent optional crosses in about 0.6 microseconds, where a plain native
+  string call takes 0.18. The remaining time isn't dispatch any more. It's
+  Python bytecode touching every declared field, a `struct` call per word, an
+  encode or decode per string, and the dicts themselves, so another pass over
+  this code would shave a fraction rather than change the answer. Only the
+  native bridge could beat it, by reading dicts and building the result
+  through CPython's API, and that's a project with its own contract questions
+  rather than a tune-up. Nobody's asked for it yet.
+- **Two faster paths stay on the table, deliberately.** A single-pass decoder
+  would have to build host values before it knew the tape was valid, so the
+  tape still gets two passes and the first one just stopped building things.
+  Caching validated strings between the passes is the same bargain in a
+  smaller costume. On the way in, the encoder could read a field once to size
+  the tape and again to fill it, which would let a getter show sizing one
+  record and encoding another. It reads every field once instead, which is
+  the property round 2 of v0.7.0 bought.
 
-Those are medians of nine rounds on one Linux x86-64 machine, with a synthetic
-document of 74-character non-ASCII lines, a synthetic diff list holding
-51,921 characters, and deliberately trivial kernels. They measure the
-boundary, and they aren't a re-run of any library, whose
-kernels would do more work per crossing and whose shims we didn't rewrite.
-Small inputs can still lose to a host builtin plus the crossing, which the
-pilots measured rather than guessed.
+The range numbers above are medians of nine rounds on a synthetic document of
+74-character non-ASCII lines. The rest are medians of nine to eleven rounds
+with the old and new wrappers interleaved in one process and the order
+reversed on alternate rounds, and I checked that both sides produced the
+same output before timing either. It's one shared, unpinned Linux x86-64
+machine running Python 3.14 and Node 22, so treat the absolutes as that
+machine's, and note that Node's individual rounds swung far more than
+Python's under collection. Generated wrappers also grow with the schemas they
+carry: the Markdown pilot's Python wrapper went from about 15 KB to 23 KB,
+while a test slice that declares a token five times grew much more, since
+nothing deduplicates a schema that appears twice.
 
 The older list costs haven't changed. Python copies list elements into a tape
 with offsets, Node copies every string to UTF-8, and returned strings get

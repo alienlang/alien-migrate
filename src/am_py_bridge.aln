@@ -91,9 +91,7 @@
       (let* ((f (car fs)) (pnm (sp/fnspec-host-name f)))
         (emit-py-bindings (cdr fs) src-var
           (cons (if (sp/fn-has-data-p f)
-                  (cat "    " pnm " = _am_wrap(" src-var "." pnm ", \"" pnm "\", "
-                       (db/fn-params-literal f) ", " (db/fn-ret-literal f)
-                       ") if BACKEND == \"alien\" else " src-var "." pnm "\n")
+                  (cat "    " pnm " = _am_wrap(" src-var "." pnm ", \"" pnm "\") if BACKEND == \"alien\" else " src-var "." pnm "\n")
                   (cat "    " pnm " = " src-var "." pnm "\n"))
                 acc)))))
 
@@ -119,7 +117,7 @@
                           "ALIEN_SLICE = \"" nm "\"\n"
                           "FALLBACK_ENV = \"" fbe "\"\n"
                           "_USE_FALLBACK = os.environ.get(FALLBACK_ENV, \"\") == \"1\"\n\n"
-                          (if (db/spec-has-data-p spec) (db/py-data-runtime) "")
+                          (if (db/spec-has-data-p spec) (db/py-data-runtime spec) "")
                           "def _load_native():\n"
                           "    _dir = os.path.dirname(os.path.abspath(__file__))\n"
                           "    for _sfx in importlib.machinery.EXTENSION_SUFFIXES:\n"
