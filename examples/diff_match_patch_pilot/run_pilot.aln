@@ -1,0 +1,755 @@
+#!/usr/bin/env alien-run
+;;; examples/diff_match_patch_pilot/run_pilot.aln -- Reproducible diff-match-patch pilot.
+;;; It scans the shipped package, builds the kernels through the generated ABI, checks
+;;; parity and the unmodified upstream suite at every stage, and walks the ledger path.
+;;; Timings only run when --bench-rounds asks for them, since this pilot's first job is
+;;; a correct seam and a measurement procedure nobody has to reconstruct later.
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import am_build :as bld)
+(import am_scan :as scn)
+(import am_ledger :as led)
+(import am_verify :as vrf)
+(import am_spec :as sp)
+
+;; Parses --flag value pairs from argv into a string map.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((and (s/starts-with (car args) "--") (pairp (cdr args)) (not (s/starts-with (car (cdr args)) "--")))
+     (parse-flags (cdr (cdr args)) (put m (car args) (car (cdr args)))))
+    (t (parse-flags (cdr args) m))))
+
+;; Returns flag value from m or fallback dflt.
+(def- flag-or ((m (map str str)) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+;; Runs one command, echoes its output, and returns its exit code.
+(def- run-step ((argv (list str))) -> i64 (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx> (len (at r 1)) 0) (write-stdout (at r 1)) 0)
+    (if (fx> (len (at r 2)) 0) (write-stdout (at r 2)) 0)
+    (at r 0)))
+
+;; The pinned upstream commit this pilot was selected and measured against.
+(def- upstream-sha () -> str "04718dbabea66c3cc156684656f6651160cb148d")
+
+;; Clones diff-match-patch at the pinned commit into dir when it isn't already there.
+(def- ensure-upstream ((dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (sh/dir-p (sh/path-join dir "diff_match_patch"))
+    0
+    (let ((r (run-step (list "git" "clone" "-q" "https://github.com/diff-match-patch-python/diff-match-patch.git" dir))))
+      (if (fx= r 0)
+        (run-step (list "git" "-C" dir "checkout" "-q" (upstream-sha)))
+        r))))
+
+;; Returns part 1 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p1 () -> str
+  (cat
+    "import collections, hashlib, json, math, os, pathlib, random, statistics, struct, sys, time, unittest\n"
+    "UP, OUT = sys.argv[1], sys.argv[2]\n"
+    "root = pathlib.Path(UP)\n"
+    "sys.path.insert(0, UP)\n"
+    "sys.path.insert(0, OUT)\n"
+    "import diff_kernels as k\n"
+    "from diff_match_patch.diff_match_patch import diff_match_patch as DMP, patch_obj\n"
+    "ORIG = {n: vars(DMP)[n] for n in vars(DMP) if callable(vars(DMP)[n])}\n"
+    "RE_END, RE_START = DMP.BLANKLINEEND, DMP.BLANKLINESTART\n"
+    "SHADOW = set(ORIG) | {\"DIFF_DELETE\", \"DIFF_INSERT\", \"DIFF_EQUAL\", \"BLANKLINEEND\", \"BLANKLINESTART\"}\n"
+    "COUNT = collections.Counter()\n"
+    "\n"
+    "def receiver_ok(self):\n"
+    "    # Overrides, shadowed methods, changed constants and replaced regexes all\n"
+    "    # belong to upstream, since the kernel can preserve none of them.\n"
+    "    return (type(self) is DMP and not SHADOW.intersection(vars(self))\n"
+    "            and DMP.DIFF_DELETE == -1 and DMP.DIFF_INSERT == 1 and DMP.DIFF_EQUAL == 0\n"
+    "            and DMP.BLANKLINEEND is RE_END and DMP.BLANKLINESTART is RE_START)\n"
+    "\n"
+    "def fallback(self, name, *args, **kw):\n"
+    "    COUNT[\"fallback:\" + name] += 1\n"
+    "    return ORIG[name](self, *args, **kw)\n"
+    "\n"
+    "def native(name, fn, *args):\n"
+    "    COUNT[\"native:\" + name] += 1\n"
+    "    return fn(*args)\n"
+    "\n"
+    "def is_number(x):\n"
+    "    return type(x) in (int, float, bool)\n"
+    "\n"
+    "def guard_diffs(diffs):\n"
+    "    # Returns the texts when every record is a plain tuple with a real operation.\n"
+    "    # Anything else goes upstream, which defines some malformed cases and raises\n"
+    "    # its own exceptions for the rest.\n"
+    "    if type(diffs) is not list:\n"
+    "        return None\n"
+    "    texts = []\n"
+    "    for r in diffs:\n"
+    "        if type(r) is not tuple or len(r) != 2:\n"
+    "            return None\n"
+    "        op, t = r\n"
+    "        if type(op) is not int or op not in (-1, 0, 1) or type(t) is not str:\n"
+    "            return None\n"
+    "        texts.append(t)\n"
+    "    return texts\n"
+    "\n"
+    "def classes_for(texts):\n"
+    "    # The set and the ASCII check run in CPython C loops. The Python loop below\n"
+    "    # touches distinct non-ASCII characters only, and it asks the interpreter that\n"
+    "    # is running this call, so no Unicode table can drift from it.\n"
+    "    if all(t.isascii() for t in texts):\n"
+    "        return b\"\"\n"
+    "    uniq = set()\n"
+    "    for t in texts:\n"
+    "        uniq.update(t)\n"
+    "    out = []\n"
+    "    for c in sorted(uniq):\n"
+    "        cp = ord(c)\n"
+    "        if cp >= 128:\n"
+    "            out.append(struct.pack(\"<II\", cp, (1 if c.isalnum() else 0) | (2 if c.isspace() else 0)))\n"
+    "    return b\"\".join(out)\n"
+    "\n"
+    "def sentinel(r):\n"
+    "    return r[0][0] if r and r[0][0] in (2, 3) else 0\n"
+    "\n"
+    "def budgeted(call, deadline):\n"
+    "    # The host owns the clock, because a certified kernel has no way to read one.\n"
+    "    # Infinite and expired deadlines are exact. A future deadline runs a first\n"
+    "    # budget, and only a call that spends it before the deadline pays for another,\n"
+    "    # larger run, so no rate is ever cached between calls.\n"
+    "    if type(deadline) is float:\n"
+    "        if math.isnan(deadline) or deadline == math.inf:\n"
+    "            return call(-1, 0)\n"
+    "        if deadline == -math.inf:\n"
+    "            r = call(0, 2)\n"
+    "            return r[:-1] if r and r[-1][0] == 4 else r\n"
+    "    now = time.time()\n"
+    "    if deadline > now + 31536000:\n"
+    "        return call(-1, 0)\n"
+    "    if now > deadline:\n"
+    "        r = call(0, 2)\n"
+    "        return r[:-1] if r and r[-1][0] == 4 else r\n"
+    "    remaining = deadline - now\n"
+    "    budget = int(max(200000, remaining * 60000000))\n"
+    "    while True:\n"
+    "        a = time.perf_counter()\n"
+    "        r = call(budget, 2)\n"
+    "        dt = time.perf_counter() - a\n"
+    "        spent = bool(r) and r[-1][0] == 4\n"
+    "        if spent:\n"
+    "            r = r[:-1]\n"
+    "        remaining = deadline - time.time()\n"
+    "        if not spent or sentinel(r) or remaining <= 0:\n"
+    "            return r\n"
+    "        # The budget ran out before the deadline did, because the first run's time\n"
+    ""))
+
+;; Returns part 2 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p2 () -> str
+  (cat
+    "        # includes setup the loop itself didn't spend. Grow it by the work the\n"
+    "        # remaining time should hold and run again, rather than reporting a\n"
+    "        # deadline that hasn't passed yet.\n"
+    "        budget = min(max(budget, int(budget * remaining * 1.3 / max(dt, 1e-9))) + 1, 1 << 62)\n"
+    "\n"
+    "def make_shims():\n"
+    "    S = {}\n"
+    "    def strs(name, fn, unwrap=False):\n"
+    "        def m(self, a, b):\n"
+    "            if not receiver_ok(self) or type(a) is not str or type(b) is not str:\n"
+    "                return fallback(self, name, a, b)\n"
+    "            try:\n"
+    "                r = native(name, fn, a, b)\n"
+    "            except (UnicodeEncodeError, OverflowError):\n"
+    "                return fallback(self, name, a, b)\n"
+    "            return r[0] if unwrap else r\n"
+    "        S[name] = m\n"
+    "    strs(\"diff_commonPrefix\", k.common_prefix)\n"
+    "    strs(\"diff_commonSuffix\", k.common_suffix)\n"
+    "    strs(\"diff_commonOverlap\", k.common_overlap, True)\n"
+    "    def records(name, fn, *extra):\n"
+    "        def m(self, diffs, *args):\n"
+    "            texts = guard_diffs(diffs)\n"
+    "            if not receiver_ok(self) or texts is None:\n"
+    "                return fallback(self, name, diffs, *args)\n"
+    "            try:\n"
+    "                return native(name, fn, diffs, *args)\n"
+    "            except (UnicodeEncodeError, OverflowError):\n"
+    "                return fallback(self, name, diffs, *args)\n"
+    "        S[name] = m\n"
+    "        return m\n"
+    "    def optional(name, fn):\n"
+    "        def m(self, diffs, *args):\n"
+    "            if guard_diffs(diffs) is None or not receiver_ok(self):\n"
+    "                return fallback(self, name, diffs, *args)\n"
+    "            if args and type(args[0]) is not int:\n"
+    "                return fallback(self, name, diffs, *args)\n"
+    "            try:\n"
+    "                r = native(name, fn, diffs, *args)\n"
+    "            except (UnicodeEncodeError, OverflowError):\n"
+    "                return fallback(self, name, diffs, *args)\n"
+    "            return fallback(self, name, diffs, *args) if r is None else r\n"
+    "        S[name] = m\n"
+    "    optional(\"diff_xIndex\", k.x_index)\n"
+    "    optional(\"diff_levenshtein\", k.levenshtein)\n"
+    "    optional(\"diff_text1\", k.text1)\n"
+    "    optional(\"diff_text2\", k.text2)\n"
+    "    records(\"diff_prettyHtml\", k.pretty_html)\n"
+    "    def cleanup(name, fn, needs_classes=False, needs_cost=False):\n"
+    "        def m(self, diffs):\n"
+    "            texts = guard_diffs(diffs)\n"
+    "            if not receiver_ok(self) or texts is None:\n"
+    "                return fallback(self, name, diffs)\n"
+    "            args = []\n"
+    "            if needs_classes:\n"
+    "                args.append(classes_for(texts))\n"
+    "            if needs_cost:\n"
+    "                c = self.Diff_EditCost\n"
+    "                if type(c) is bool:\n"
+    "                    c = int(c)\n"
+    "                if type(c) is float and c.is_integer():\n"
+    "                    c = int(c)\n"
+    "                if type(c) is not int or abs(c) > 1 << 31:\n"
+    "                    return fallback(self, name, diffs)\n"
+    "                args.append(c)\n"
+    "            try:\n"
+    "                r = native(name, fn, diffs, *args)\n"
+    "            except (UnicodeEncodeError, OverflowError):\n"
+    "                return fallback(self, name, diffs)\n"
+    "            if sentinel(r):\n"
+    "                return fallback(self, name, diffs)\n"
+    "            diffs[:] = r\n"
+    "        S[name] = m\n"
+    "    cleanup(\"diff_cleanupMerge\", k.cleanup_merge)\n"
+    "    cleanup(\"diff_cleanupSemantic\", k.cleanup_semantic, True)\n"
+    "    cleanup(\"diff_cleanupSemanticLossless\", k.cleanup_lossless, True)\n"
+    "    cleanup(\"diff_cleanupEfficiency\", k.cleanup_efficiency, False, True)\n"
+    "    def half(self, a, b):\n"
+    "        if not receiver_ok(self) or type(a) is not str or type(b) is not str or not is_number(self.Diff_Timeout):\n"
+    "            return fallback(self, \"diff_halfMatch\", a, b)\n"
+    "        if self.Diff_Timeout <= 0:\n"
+    "            return None\n"
+    "        try:\n"
+    "            return native(\"diff_halfMatch\", k.half_match, a, b)\n"
+    "        except (UnicodeEncodeError, OverflowError):\n"
+    "            return fallback(self, \"diff_halfMatch\", a, b)\n"
+    "    S[\"diff_halfMatch\"] = half\n"
+    "    def bitap(self, text, pattern, loc):\n"
+    "        thr, dist = self.Match_Threshold, self.Match_Distance\n"
+    "        if (not receiver_ok(self) or type(text) is not str or type(pattern) is not str\n"
+    "                or type(loc) is not int or not 0 <= loc <= len(text)\n"
+    "                or not 1 <= len(pattern) <= 32 or not is_number(thr) or not is_number(dist)\n"
+    "                or abs(thr) > 1e308 or abs(dist) > 1e308\n"
+    "                or not math.isfinite(float(thr)) or not math.isfinite(float(dist)) or float(dist) < 0):\n"
+    "            return fallback(self, \"match_bitap\", text, pattern, loc)\n"
+    ""))
+
+;; Returns part 3 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p3 () -> str
+  (cat
+    "        try:\n"
+    "            return native(\"match_bitap\", k.match_bitap, text, pattern, loc, float(thr), float(dist))[0]\n"
+    "        except (UnicodeEncodeError, OverflowError):\n"
+    "            return fallback(self, \"match_bitap\", text, pattern, loc)\n"
+    "    S[\"match_bitap\"] = bitap\n"
+    "    def engine(self, name, a, b, deadline, check, fn, extra):\n"
+    "        half = 0 if self.Diff_Timeout <= 0 else 1\n"
+    "        classes = classes_for([a, b]) if check else b\"\"\n"
+    "        def call(budget, bmode):\n"
+    "            return native(name, fn, a, b, classes, *extra(check, half), budget, bmode)\n"
+    "        try:\n"
+    "            r = budgeted(call, deadline)\n"
+    "        except (UnicodeEncodeError, OverflowError):\n"
+    "            return None\n"
+    "        return None if sentinel(r) else r\n"
+    "    def main(self, text1, text2, checklines=True, deadline=None):\n"
+    "        # Upstream settles the deadline before its null check, so a bad timeout\n"
+    "        # beside a null text must raise upstream's error rather than ours.\n"
+    "        if (not receiver_ok(self) or type(text1) is not str or type(text2) is not str\n"
+    "                or type(checklines) is not bool or not is_number(self.Diff_Timeout)\n"
+    "                or (deadline is not None and not is_number(deadline))):\n"
+    "            return fallback(self, \"diff_main\", text1, text2, checklines, deadline)\n"
+    "        if deadline is None:\n"
+    "            deadline = sys.maxsize if self.Diff_Timeout <= 0 else time.time() + self.Diff_Timeout\n"
+    "        r = engine(self, \"diff_main\", text1, text2, deadline, checklines,\n"
+    "                   k.diff_main_kernel, lambda c, h: (1 if c else 0, h))\n"
+    "        return fallback(self, \"diff_main\", text1, text2, checklines, deadline) if r is None else r\n"
+    "    S[\"diff_main\"] = main\n"
+    "    def bisect(self, text1, text2, deadline):\n"
+    "        if (not receiver_ok(self) or type(text1) is not str or type(text2) is not str\n"
+    "                or not text1 or not text2\n"
+    "                or not is_number(self.Diff_Timeout) or not is_number(deadline)):\n"
+    "            return fallback(self, \"diff_bisect\", text1, text2, deadline)\n"
+    "        r = engine(self, \"diff_bisect\", text1, text2, deadline, False,\n"
+    "                   k.diff_bisect_kernel, lambda c, h: (h,))\n"
+    "        return fallback(self, \"diff_bisect\", text1, text2, deadline) if r is None else r\n"
+    "    S[\"diff_bisect\"] = bisect\n"
+    "    return S\n"
+    "\n"
+    "SHIMS = make_shims()\n"
+    "STAGES = {\n"
+    "    1: (\"diff_commonPrefix\", \"diff_commonSuffix\", \"diff_commonOverlap\", \"diff_xIndex\",\n"
+    "        \"diff_text1\", \"diff_text2\", \"diff_levenshtein\", \"diff_prettyHtml\"),\n"
+    "    2: (\"diff_cleanupMerge\", \"diff_cleanupSemantic\", \"diff_cleanupSemanticLossless\",\n"
+    "        \"diff_cleanupEfficiency\", \"diff_halfMatch\", \"match_bitap\"),\n"
+    "    3: (\"diff_main\", \"diff_bisect\"),\n"
+    "}\n"
+    "CURRENT = 0\n"
+    "def apply(stage):\n"
+    "    global CURRENT\n"
+    "    CURRENT = stage\n"
+    "    for n, fn in ORIG.items():\n"
+    "        setattr(DMP, n, fn)\n"
+    "    for s in range(1, stage + 1):\n"
+    "        for n in STAGES[s]:\n"
+    "            setattr(DMP, n, SHIMS[n])\n"
+    "\n"
+    "def fresh(timeout=0, **kw):\n"
+    "    d = DMP(); d.Diff_Timeout = timeout\n"
+    "    for a, b in kw.items():\n"
+    "        setattr(d, a, b)\n"
+    "    return d\n"
+    "\n"
+    "def parity():\n"
+    "    R = random.Random(20261231); cases = [0]\n"
+    "    def ck(a, b, ctx):\n"
+    "        cases[0] += 1\n"
+    "        if a != b:\n"
+    "            raise SystemExit(f\"MISMATCH {ctx}: {a!r} != {b!r}\")\n"
+    "    def orig(name, self, *args, **kw):\n"
+    "        # Calling the saved function isn't enough, since its own calls would still\n"
+    "        # dispatch to the shims. The oracle runs with every stage removed.\n"
+    "        stage = CURRENT\n"
+    "        apply(0)\n"
+    "        try:\n"
+    "            return ORIG[name](self, *args, **kw)\n"
+    "        finally:\n"
+    "            apply(stage)\n"
+    "    # The alphabets cover ASCII edges, whitespace Python classifies oddly, combining marks,\n"
+    "    # non-ASCII letters and spaces, and astral characters.\n"
+    "    alphabets = [\"abc \\n\", \"ab .,\\n\\r\\t\\x1c\\x85\", None]\n"
+    "    alphabets[2] = [\"a\", \"b\", \" \", \"\\n\", \"\\r\\n\", \"\\u00e9\", \"\\u0301\", \"\\u00a0\", \"\\u3000\",\n"
+    "                    \"\\u4e2d\", \"\\U0001f600\", \"\\u0660\", \"\\u00b7\", \".\", \"\\u2028\"]\n"
+    "    def rnd(alpha, n):\n"
+    "        return \"\".join(R.choice(alpha) for _ in range(n))\n"
+    "    apply(3)\n"
+    "    d = fresh()\n"
+    "    texts = [\"\", \"a\", \"abc\", \"a\" * 300, \"\\n\" * 50, \"abc\" * 100, \"\\U0001f600x\" * 60]\n"
+    "    for alpha in alphabets:\n"
+    "        for _ in range(160):\n"
+    "            texts.append(rnd(alpha, R.randrange(0, 45)))\n"
+    "    pairs = [(texts[i], texts[(i * 37 + 11) % len(texts)]) for i in range(len(texts))]\n"
+    "    for t1, t2 in pairs:\n"
+    "        for name in (\"diff_commonPrefix\", \"diff_commonSuffix\", \"diff_commonOverlap\"):\n"
+    "            ck(getattr(d, name)(t1, t2), orig(name, d, t1, t2), (name, t1, t2))\n"
+    ""))
+
+;; Returns part 4 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p4 () -> str
+  (cat
+    "        for timeout in (0, 1):\n"
+    "            for cl in (False, True):\n"
+    "                a, b = fresh(timeout), fresh(timeout)\n"
+    "                ck(a.diff_main(t1, t2, cl), orig(\"diff_main\", b, t1, t2, cl),\n"
+    "                   (\"main\", timeout, cl, t1, t2))\n"
+    "                ck(a.diff_halfMatch(t1, t2), orig(\"diff_halfMatch\", b, t1, t2),\n"
+    "                   (\"half\", timeout, t1, t2))\n"
+    "        if t1 and t2:\n"
+    "            ck(fresh(1).diff_bisect(t1, t2, sys.maxsize),\n"
+    "               orig(\"diff_bisect\", fresh(1), t1, t2, sys.maxsize), (\"bisect\", t1, t2))\n"
+    "            ck(fresh(1).diff_bisect(t1, t2, 0), orig(\"diff_bisect\", fresh(1), t1, t2, 0),\n"
+    "               (\"bisect-expired\", t1, t2))\n"
+    "        ck(fresh(1).diff_main(t1, t2, True, deadline=0),\n"
+    "           orig(\"diff_main\", fresh(1), t1, t2, True, deadline=0), (\"expired\", t1, t2))\n"
+    "    # Line mode on documents whose repeated lines make the rediff walk real.\n"
+    "    for trial in range(50):\n"
+    "        pool = [rnd(\"abcd efg.\", R.randrange(0, 22)) + \"\\n\" for _ in range(28)]\n"
+    "        pool += [\"caf\\u00e9 \\u4e2d\\n\", \"\\n\", \"  indented line\\n\"]\n"
+    "        t1 = \"\".join(R.choice(pool) for _ in range(45))\n"
+    "        t2 = \"\".join(R.choice(pool) for _ in range(45))\n"
+    "        for timeout in (0, 1):\n"
+    "            for cl in (False, True):\n"
+    "                ck(fresh(timeout).diff_main(t1, t2, cl),\n"
+    "                   orig(\"diff_main\", fresh(timeout), t1, t2, cl), (\"lines\", trial, timeout, cl))\n"
+    "    # More unique lines than the first surrogate codepoint. Upstream's encoded\n"
+    "    # strings contain lone surrogates here; the kernel's identifiers never do.\n"
+    "    base = [f\"{i}\\n\" for i in range(60000)]\n"
+    "    changed = base[:30000] + [\"changed line\\n\", \"another\\n\"] + base[30003:]\n"
+    "    t1, t2 = \"\".join(base), \"\".join(changed)\n"
+    "    ck(fresh(0).diff_main(t1, t2, True), orig(\"diff_main\", fresh(0), t1, t2, True),\n"
+    "       \"surrogate line identifiers\")\n"
+    "    # Cleanup and record readers on arbitrary well-formed lists, empty records and\n"
+    "    # adjacent equalities included, since callers aren't obliged to be sensible.\n"
+    "    cleanups = (\"diff_cleanupMerge\", \"diff_cleanupSemantic\",\n"
+    "                \"diff_cleanupSemanticLossless\", \"diff_cleanupEfficiency\")\n"
+    "    for trial in range(1200):\n"
+    "        alpha = alphabets[trial % 3]\n"
+    "        diffs = [(R.choice((-1, 0, 1)), rnd(alpha, R.randrange(0, 6)))\n"
+    "                 for _ in range(R.randrange(0, 11))]\n"
+    "        for name in cleanups:\n"
+    "            for cost in (4, 1, 0, 9.0) if name == \"diff_cleanupEfficiency\" else (4,):\n"
+    "                a, b = list(diffs), list(diffs)\n"
+    "                da, db = fresh(Diff_EditCost=cost), fresh(Diff_EditCost=cost)\n"
+    "                getattr(da, name)(a); orig(name, db, b)\n"
+    "                ck(a, b, (name, cost, diffs))\n"
+    "        for name in (\"diff_text1\", \"diff_text2\", \"diff_levenshtein\", \"diff_prettyHtml\"):\n"
+    "            ck(getattr(d, name)(list(diffs)), orig(name, d, list(diffs)), (name, diffs))\n"
+    "        if diffs:\n"
+    "            for loc in (-3, 0, 1, 5, 40):\n"
+    "                ck(d.diff_xIndex(list(diffs), loc), orig(\"diff_xIndex\", d, list(diffs), loc),\n"
+    "                   (\"xindex\", loc, diffs))\n"
+    "    # Bitap against upstream, including zero distance and threshold edges.\n"
+    "    for trial in range(500):\n"
+    "        text = rnd(alphabets[trial % 3], R.randrange(0, 60))\n"
+    "        pattern = rnd(alphabets[trial % 3], R.randrange(1, 14))\n"
+    "        loc = R.randrange(0, len(text) + 1) if text else 0\n"
+    "        kw = dict(Match_Threshold=R.choice((0.0, 0.3, 0.5, 0.9, 1.0)),\n"
+    "                  Match_Distance=R.choice((0, 1, 10, 100, 1000, 2.5)))\n"
+    "        ck(fresh(**kw).match_bitap(text, pattern, loc),\n"
+    "           orig(\"match_bitap\", fresh(**kw), text, pattern, loc), (\"bitap\", text, pattern, loc, kw))\n"
+    "        ck(fresh(**kw).match_main(text, pattern, loc),\n"
+    "           orig(\"match_main\", fresh(**kw), text, pattern, loc), (\"match\", text, pattern, loc, kw))\n"
+    "    # Patches stay upstream and call the migrated diff, so the workflow has to agree.\n"
+    "    for trial in range(60):\n"
+    "        t1 = rnd(\"abcd efgh\\n\", R.randrange(10, 160)); t2 = rnd(\"abcd efgh\\n\", R.randrange(10, 160))\n"
+    "        for stage in (0, 3):\n"
+    "            apply(stage)\n"
+    "            d = fresh(1); patches = d.patch_make(t1, t2)\n"
+    "            got = (d.patch_toText(patches), d.patch_apply(patches, t1))\n"
+    "            if stage == 0:\n"
+    "                want = got\n"
+    "            else:\n"
+    "                ck(got, want, (\"patch\", trial))\n"
+    "    # Stage 2 keeps upstream's recursion around the kernels, so it needs its own\n"
+    "    # comparisons rather than inheriting stage 3's.\n"
+    "    apply(2)\n"
+    "    for t1, t2 in pairs[::7]:\n"
+    "        for cl in (False, True):\n"
+    "            ck(fresh(0).diff_main(t1, t2, cl), orig(\"diff_main\", fresh(0), t1, t2, cl),\n"
+    "               (\"stage2\", cl, t1, t2))\n"
+    "    apply(3)\n"
+    "    # Upstream's own texts, exactly, before anybody times them.\n"
+    "    tdir = root / \"diff_match_patch\" / \"tests\"\n"
+    "    s1 = (tdir / \"speedtest1.txt\").read_text(); s2 = (tdir / \"speedtest2.txt\").read_text()\n"
+    "    for cl in (False, True):\n"
+    "        ck(fresh(0).diff_main(s1, s2, cl), orig(\"diff_main\", fresh(0), s1, s2, cl),\n"
+    "           (\"speedtest exact\", cl))\n"
+    "    # A deadline that expires mid-diff hasn't got an exact answer, but the diff it\n"
+    "    # returns still has to rebuild both texts, and it may not take forever.\n"
+    "    for timeout, cl in ((1.0, False), (1.0, True), (0.05, False), (0.05, True)):\n"
+    "        a = time.time(); got = fresh(timeout).diff_main(s1, s2, cl); dt = time.time() - a\n"
+    "        cases[0] += 1\n"
+    "        if rebuild(got) != (s1, s2):\n"
+    "            raise SystemExit(f\"deadline diff does not rebuild both texts: {timeout} {cl}\")\n"
+    "        if dt > timeout * 4 + 2:\n"
+    ""))
+
+;; Returns part 5 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p5 () -> str
+  (cat
+    "            raise SystemExit(f\"deadline run took {dt:.2f}s for a {timeout}s timeout\")\n"
+    "    domain()\n"
+    "    print(f\"parity: {cases[0]} direct comparisons OK, native={sum(v for n, v in COUNT.items() if n.startswith('native:'))} \"\n"
+    "          f\"fallbacks={sum(v for n, v in COUNT.items() if n.startswith('fallback:'))}\")\n"
+    "\n"
+    "def domain():\n"
+    "    # Every unsupported shape has to produce upstream's answer or upstream's error,\n"
+    "    # and it has to get there by falling back rather than by luck.\n"
+    "    def outcome(fn):\n"
+    "        try:\n"
+    "            return (\"ok\", fn())\n"
+    "        except Exception as e:\n"
+    "            return (\"err\", type(e).__name__, str(e))\n"
+    "    def check(label, native_fn, orig_fn):\n"
+    "        before = sum(v for n, v in COUNT.items() if n.startswith(\"fallback:\"))\n"
+    "        a = outcome(native_fn)\n"
+    "        apply(0)\n"
+    "        try:\n"
+    "            b = outcome(orig_fn)\n"
+    "        finally:\n"
+    "            apply(3)\n"
+    "        if a != b:\n"
+    "            raise SystemExit(f\"DOMAIN MISMATCH {label}: {a!r} != {b!r}\")\n"
+    "        after = sum(v for n, v in COUNT.items() if n.startswith(\"fallback:\"))\n"
+    "        if after == before:\n"
+    "            raise SystemExit(f\"DOMAIN DID NOT FALL BACK {label}\")\n"
+    "    class S2(str): pass\n"
+    "    class L2(list): pass\n"
+    "    class Sub(DMP):\n"
+    "        def diff_cleanupMerge(self, diffs):\n"
+    "            diffs.append((0, \"override\"))\n"
+    "    d = fresh(1)\n"
+    "    check(\"str subclass\", lambda: d.diff_main(S2(\"abc\"), \"abd\", False),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(1), S2(\"abc\"), \"abd\", False))\n"
+    "    check(\"subclass receiver\", lambda: Sub().diff_main(\"abc\", \"abd\", False),\n"
+    "          lambda: (lambda x: (setattr(x, \"Diff_Timeout\", 1), ORIG[\"diff_main\"](x, \"abc\", \"abd\", False))[1])(Sub()))\n"
+    "    shadow = fresh(1); shadow.diff_cleanupMerge = lambda diffs: diffs.append((0, \"x\"))\n"
+    "    shadow2 = fresh(1); shadow2.diff_cleanupMerge = lambda diffs: diffs.append((0, \"x\"))\n"
+    "    check(\"shadowed method\", lambda: shadow.diff_main(\"abc\", \"abd\", False),\n"
+    "          lambda: ORIG[\"diff_main\"](shadow2, \"abc\", \"abd\", False))\n"
+    "    check(\"lone surrogate\", lambda: d.diff_main(\"a\\ud800b\", \"a\\ud801b\", False),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(1), \"a\\ud800b\", \"a\\ud801b\", False))\n"
+    "    check(\"null text\", lambda: d.diff_main(None, None),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(1), None, None))\n"
+    "    check(\"string timeout\", lambda: fresh(\"soon\").diff_main(\"a\", \"b\"),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(\"soon\"), \"a\", \"b\"))\n"
+    "    check(\"string deadline\", lambda: d.diff_main(\"a\", \"b\", False, deadline=\"soon\"),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(1), \"a\", \"b\", False, deadline=\"soon\"))\n"
+    "    check(\"int checklines\", lambda: d.diff_main(\"a\" * 120, \"b\" * 120, 1),\n"
+    "          lambda: ORIG[\"diff_main\"](fresh(1), \"a\" * 120, \"b\" * 120, 1))\n"
+    "    # An unknown operation isn't in the merge list, since upstream's own merge\n"
+    "    # loop never advances past one. The readers below still cover it.\n"
+    "    malformed = [[(0, \"a\", \"b\")], [(0, 3)], [[0, \"a\"]], [(True, \"a\")],\n"
+    "                 [(0, S2(\"a\"))], \"not a list\", ((0, \"a\"),), L2([(0, \"a\")])]\n"
+    "    for bad in malformed:\n"
+    "        for name in (\"diff_cleanupMerge\", \"diff_text1\", \"diff_levenshtein\", \"diff_prettyHtml\"):\n"
+    "            def run(fn, bad=bad, name=name):\n"
+    "                x = L2(bad) if type(bad) is L2 else (list(bad) if type(bad) is list else bad)\n"
+    "                r = fn(x)\n"
+    "                return (r, x)\n"
+    "            check(f\"{name} {bad!r}\", lambda bad=bad, name=name: run(lambda x: getattr(d, name)(x), bad, name),\n"
+    "                  lambda bad=bad, name=name: run(lambda x: ORIG[name](fresh(1), x), bad, name))\n"
+    "    for name in (\"diff_text1\", \"diff_levenshtein\", \"diff_prettyHtml\"):\n"
+    "        check(name + \" unknown op\", lambda name=name: getattr(d, name)([(2, \"a\"), (0, \"b\")]),\n"
+    "              lambda name=name: ORIG[name](fresh(1), [(2, \"a\"), (0, \"b\")]))\n"
+    "    check(\"empty xIndex\", lambda: d.diff_xIndex([], 3),\n"
+    "          lambda: ORIG[\"diff_xIndex\"](fresh(1), [], 3))\n"
+    "    check(\"long pattern\", lambda: d.match_bitap(\"a\" * 80, \"a\" * 40, 3),\n"
+    "          lambda: ORIG[\"match_bitap\"](fresh(1), \"a\" * 80, \"a\" * 40, 3))\n"
+    "    check(\"empty pattern\", lambda: d.match_bitap(\"abc\", \"\", 1),\n"
+    "          lambda: ORIG[\"match_bitap\"](fresh(1), \"abc\", \"\", 1))\n"
+    "    check(\"float edit cost\", lambda: (lambda x: (fresh(Diff_EditCost=2.5).diff_cleanupEfficiency(x), x)[1])([(1, \"a\"), (0, \"xy\"), (-1, \"b\"), (1, \"c\")]),\n"
+    "          lambda: (lambda x: (ORIG[\"diff_cleanupEfficiency\"](fresh(Diff_EditCost=2.5), x), x)[1])([(1, \"a\"), (0, \"xy\"), (-1, \"b\"), (1, \"c\")]))\n"
+    "    # List identity is part of the cleanup contract, even though tuples are new.\n"
+    "    diffs = [(0, \"a\"), (-1, \"b\"), (-1, \"c\")]\n"
+    "    keep = diffs\n"
+    "    d.diff_cleanupMerge(diffs)\n"
+    "    if diffs is not keep or diffs != [(0, \"a\"), (-1, \"bc\")]:\n"
+    "        raise SystemExit(\"cleanup lost list identity or content\")\n"
+    "    check(\"empty bisect\", lambda: d.diff_bisect(\"\", \"a\", 0),\n"
+    "          lambda: ORIG[\"diff_bisect\"](fresh(1), \"\", \"a\", 0))\n"
+    "    print(\"domain: unsupported shapes fell back with upstream behavior\")\n"
+    "\n"
+    "def tests(stage):\n"
+    "    apply(stage)\n"
+    "    # The suite reloads the package, which rebinds the same class object from the\n"
+    "    # submodule, so the shims survive it. The counters below prove they actually ran.\n"
+    "    import diff_match_patch.tests as suite_mod\n"
+    "    suite = unittest.TestLoader().loadTestsFromModule(suite_mod)\n"
+    "    r = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+    "    native_n = {n[7:]: v for n, v in sorted(COUNT.items()) if n.startswith(\"native:\")}\n"
+    "    fb = {n[9:]: v for n, v in sorted(COUNT.items()) if n.startswith(\"fallback:\")}\n"
+    "    print(f\"tests stage {stage}: run={r.testsRun} skipped={len(r.skipped)} \"\n"
+    "          f\"failures={len(r.failures)} errors={len(r.errors)}\")\n"
+    "    print(f\"native calls {json.dumps(native_n, sort_keys=True)}\")\n"
+    ""))
+
+;; Returns part 6 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p6 () -> str
+  (cat
+    "    print(f\"fallbacks {json.dumps(fb, sort_keys=True)}\")\n"
+    "    if not r.wasSuccessful():\n"
+    "        sys.exit(1)\n"
+    "    if stage == 3 and not native_n.get(\"diff_main\"):\n"
+    "        raise SystemExit(\"stage 3 suite never ran the collapsed seam\")\n"
+    "\n"
+    "def rebuild(diffs):\n"
+    "    return (\"\".join(t for op, t in diffs if op != 1),\n"
+    "            \"\".join(t for op, t in diffs if op != -1))\n"
+    "\n"
+    "def timed(fn, stages, rounds, check):\n"
+    "    # check(stage, output) decides what equality means for this workload, since a\n"
+    "    # run where either side hits its deadline hasn't got an exact answer to compare.\n"
+    "    ts = {s: [] for s in stages}; outs = {}\n"
+    "    for s in stages:\n"
+    "        apply(s); outs[s] = fn(); check(s, outs[s])\n"
+    "    for r in range(rounds):\n"
+    "        for s in (stages if r % 2 == 0 else tuple(reversed(stages))):\n"
+    "            apply(s); a = time.perf_counter(); fn(); ts[s].append((time.perf_counter() - a) * 1000)\n"
+    "    return outs, {str(s): {\"median_ms\": round(statistics.median(v), 3),\n"
+    "                            \"min_ms\": round(min(v), 3),\n"
+    "                            \"cv_pct\": round(100 * statistics.pstdev(v) / statistics.mean(v), 2) if len(v) > 1 else 0.0,\n"
+    "                            \"rounds_ms\": [round(x, 3) for x in v]} for s, v in ts.items()}\n"
+    "\n"
+    "def bench(rounds):\n"
+    "    tdir = root / \"diff_match_patch\" / \"tests\"\n"
+    "    b1 = (tdir / \"speedtest1.txt\").read_bytes(); b2 = (tdir / \"speedtest2.txt\").read_bytes()\n"
+    "    t1, t2 = b1.decode(), b2.decode()\n"
+    "    receipt = {}\n"
+    "    rp = pathlib.Path(OUT) / \"build_receipt.json\"\n"
+    "    if rp.exists():\n"
+    "        receipt = json.loads(rp.read_text())\n"
+    "    out = {\"upstream_commit\": \"04718dbabea66c3cc156684656f6651160cb148d\",\n"
+    "           \"python\": sys.version, \"platform\": sys.platform, \"rounds\": rounds,\n"
+    "           \"build_receipt\": receipt,\n"
+    "           \"wrapper_sha256\": hashlib.sha256((pathlib.Path(OUT) / \"diff_kernels.py\").read_bytes()).hexdigest(),\n"
+    "           \"texts\": {\"speedtest1_bytes\": len(b1), \"speedtest2_bytes\": len(b2),\n"
+    "                     \"speedtest1_sha256\": hashlib.sha256(b1).hexdigest(),\n"
+    "                     \"speedtest2_sha256\": hashlib.sha256(b2).hexdigest()},\n"
+    "           \"stages\": \"0 upstream, 1 leaves, 2 plus cleanup/half match/Bitap, 3 plus collapsed diff_main\"}\n"
+    "    def exact(want):\n"
+    "        def c(s, got):\n"
+    "            if got != want[0]:\n"
+    "                raise SystemExit(f\"output differs at stage {s}\")\n"
+    "        return c\n"
+    "    def deadline_check(texts, store):\n"
+    "        def c(s, got):\n"
+    "            if rebuild(got) != texts:\n"
+    "                raise SystemExit(f\"stage {s} diff does not rebuild both texts\")\n"
+    "            store[str(s)] = {\"diffs\": len(got)}\n"
+    "        return c\n"
+    "    # The headline follows upstream's speedtest, reverse warmup included.\n"
+    "    apply(0); want = [fresh(0).diff_main(t1, t2, False)]\n"
+    "    for s in (0, 1, 2, 3):\n"
+    "        apply(s); fresh(0).diff_main(t2, t1, False)\n"
+    "    _, out[\"speedtest_timeout0\"] = timed(lambda: fresh(0).diff_main(t1, t2, False),\n"
+    "                                         (0, 1, 2, 3), rounds, exact(want))\n"
+    "    out[\"speedtest_timeout0_diffs\"] = len(want[0])\n"
+    "    # The default timeout on the same texts, with only the clock changed and then as\n"
+    "    # the plain default call. Upstream reaches its deadline on both.\n"
+    "    for label, cl in ((\"default_timeout_no_lines\", False), (\"default_call\", True)):\n"
+    "        store = {}\n"
+    "        outs, out[label] = timed(lambda cl=cl: fresh(1.0).diff_main(t1, t2, cl),\n"
+    "                                 (0, 1, 2, 3), rounds, deadline_check((t1, t2), store))\n"
+    "        for s in store:\n"
+    "            store[s][\"matches_upstream\"] = outs[int(s)] == outs[0]\n"
+    "        out[label + \"_outputs\"] = store\n"
+    "    apply(0); want = [fresh(0).diff_main(t1, t2, True)]\n"
+    "    _, out[\"line_mode_timeout0\"] = timed(lambda: fresh(0).diff_main(t1, t2, True),\n"
+    "                                         (0, 3), rounds, exact(want))\n"
+    "    # Stage costs on the diff upstream's own texts produce, guards included.\n"
+    "    apply(0); speed_diffs = fresh(0).diff_main(t1, t2, False)\n"
+    "    out[\"record_diffs\"] = len(speed_diffs)\n"
+    "    for name in (\"diff_cleanupSemantic\", \"diff_cleanupEfficiency\", \"diff_cleanupMerge\"):\n"
+    "        def run(name=name):\n"
+    "            total = 0\n"
+    "            for _ in range(10):\n"
+    "                x = list(speed_diffs); getattr(fresh(1), name)(x); total += len(x)\n"
+    "            return total\n"
+    "        apply(0); want = [run()]\n"
+    "        _, out[\"record_\" + name] = timed(run, (0, 3), max(rounds, 7), exact(want))\n"
+    "    def readers():\n"
+    "        d = fresh(1); total = 0\n"
+    "        for _ in range(50):\n"
+    "            total += len(d.diff_text1(speed_diffs)) + d.diff_levenshtein(speed_diffs)\n"
+    "        return total\n"
+    "    apply(0); want = [readers()]\n"
+    "    _, out[\"record_readers\"] = timed(readers, (0, 3), max(rounds, 7), exact(want))\n"
+    "    print(json.dumps(out, indent=1, sort_keys=True))\n"
+    "    (pathlib.Path(OUT) / \"bench.json\").write_text(json.dumps(out, indent=1, sort_keys=True) + \"\\n\")\n"
+    "\n"
+    "mode = sys.argv[3]\n"
+    "if mode == \"parity\":\n"
+    "    parity()\n"
+    "elif mode == \"tests\":\n"
+    ""))
+
+;; Returns part 7 of the inline Python harness (shims, parity, tests, benchmarks).
+(def- harness-p7 () -> str
+  (cat
+    "    tests(int(sys.argv[4]))\n"
+    "elif mode == \"bench\":\n"
+    "    bench(int(sys.argv[4]) if len(sys.argv) > 4 else 5)\n"
+    "else:\n"
+    "    raise SystemExit(\"mode must be parity, tests or bench\")\n"
+    ""))
+
+;; Returns the whole inline Python harness.
+(def- harness () -> str
+  (cat (harness-p1) (harness-p2) (harness-p3) (harness-p4) (harness-p5) (harness-p6) (harness-p7)))
+
+;; Plans the whole upstream repository, reads the diff component's packet, checks for
+;; drift, and asks verify for an instance method so its refusal is on the record. The
+;; ledger can't accept these nodes today, and this step doesn't pretend otherwise.
+(def- ledger-step ((up str) (out-dir str) (pilot-dir str) (py str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((path (sh/path-join out-dir "migration.sexp"))
+         (plan (led/plan-ledger "python" py "" up path t nil)))
+    (if (not (at plan 0))
+      (progn (print-err (cat "ledger plan failed: " (at plan 1))) 1)
+      (let* ((_p (write-stdout (at plan 1)))
+             (_w (sh/write-atomic (sh/path-join out-dir "plan.json")
+                                  (cat (j/encode-pretty (at plan 2)) "\n") nil))
+             (next (led/next-work py "" up path
+                                  "diff_match_patch/diff_match_patch.py:diff_match_patch.diff_main"))
+             (status (led/status-ledger py "" up path)))
+        (cond
+          ((not (at next 0))
+           (progn (print-err (cat "ledger next failed: " (at next 1))) 1))
+          ((not (at status 0))
+           (progn (print-err (cat "ledger status failed: " (at status 1))) 1))
+          ((j/jget-bool (at status 2) "drift" nil)
+           (progn (print-err "ledger status found drift in a pinned checkout") 1))
+          (t
+           (let* ((_n (sh/write-atomic (sh/path-join out-dir "next-diff-main.txt") (at next 1) nil))
+                  (_s (write-stdout (at status 1)))
+                  (_w2 (sh/write-atomic (sh/path-join out-dir "status.json")
+                                        (cat (j/encode-pretty (at status 2)) "\n") nil))
+                  (spec-p (sh/path-join pilot-dir "migrate.sexp"))
+                  (pr (sp/parse-slice-spec (sh/read-file-or spec-p "")))
+                  (vr (if (at pr 0)
+                        (vrf/run-diff-fuzz-ref-map py (at pr 1) out-dir up
+                                                   "diff_match_patch.diff_match_patch" 2
+                                                   "common_prefix=diff_match_patch.diff_commonPrefix")
+                        (vec nil "manifest error" (map)))))
+             (if (and (not (at vr 0)) (s/contains (at vr 1) "instance method"))
+               (progn
+                 (write-stdout (cat "\nLedger acceptance isn't available here, and verify says why:\n"
+                                    (at vr 1) "\n"))
+                 (sh/write-atomic (sh/path-join out-dir "verify-instance-method.txt")
+                                  (cat (at vr 1) "\n") nil)
+                 0)
+               (progn
+                 (print-err "verify didn't refuse the instance method as documented")
+                 1)))))))))
+
+;; Runs the harness modes in order, stopping at the first failure. Stages run the
+;; upstream suite separately, since shims are process state and a stage shouldn't be
+;; able to borrow another stage's patches.
+(def- harness-steps ((py str) (up str) (out-dir str) (rounds str)) -> i64 (!io !exec !try)
+  (let* ((r1 (run-step (list py "-c" (harness) up out-dir "parity")))
+         (r2 (if (fx= r1 0) (run-step (list py "-c" (harness) up out-dir "tests" "0")) r1))
+         (r3 (if (fx= r2 0) (run-step (list py "-c" (harness) up out-dir "tests" "1")) r2))
+         (r4 (if (fx= r3 0) (run-step (list py "-c" (harness) up out-dir "tests" "2")) r3))
+         (r5 (if (fx= r4 0) (run-step (list py "-c" (harness) up out-dir "tests" "3")) r4)))
+    (if (and (fx= r5 0) (not (equal rounds "0")))
+      (run-step (list py "-c" (harness) up out-dir "bench" rounds))
+      r5)))
+
+;; Scans, builds, and runs parity, upstream tests, the ledger, and any requested bench.
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((m (parse-flags (cdr (sys-argv)) (make-map)))
+         (out-dir (flag-or m "--out" ""))
+         (up (flag-or m "--upstream-dir" (sh/path-join out-dir "diff-match-patch-upstream")))
+         (adir (flag-or m "--alien-dir" (sh/getenv-or "ALIEN_DIR" "../alien")))
+         (py (bld/resolve-host-bin (flag-or m "--python" (sh/getenv-or "PYTHON3" "python3"))))
+         (pilot-dir (flag-or m "--pilot-dir" "examples/diff_match_patch_pilot"))
+         (rounds (flag-or m "--bench-rounds" "0")))
+    (if (fx= (len out-dir) 0)
+      (progn
+        (print-err "Usage: run_pilot.aln --out <dir> [--upstream-dir <path>] [--alien-dir <dir>] [--python <py>] [--bench-rounds <n>]")
+        1)
+      (let* ((_mk (sh/mkdir-p out-dir))
+             (fetch (ensure-upstream up)))
+        (if (not (fx= fetch 0))
+          (progn (print-err "could not fetch the pinned upstream checkout") 1)
+          (let* ((scan (scn/run-static-scan-config "python" py (sh/path-join up "diff_match_patch")
+                                                    "" "tests/*"))
+                 (build (bld/build-slice (sh/path-join pilot-dir "migrate.sexp") out-dir adir py "")))
+            (cond
+              ((not (at scan 0)) (progn (print-err (cat "static scan failed: " (at scan 1))) 1))
+              ((not (at build 0)) (progn (print-err (cat "build failed: " (at build 1))) 1))
+              (t
+               (let* ((_p (write-stdout (scn/format-scan-report (at scan 2))))
+                      (_w (sh/write-atomic (sh/path-join out-dir "scan.json")
+                                           (cat (j/encode-pretty (at scan 2)) "\n") nil))
+                      (info (at build 2))
+                      (_b (write-stdout (cat "\n[OK] Built diff_kernels: obj="
+                                             (str (j/jget-int info "obj_bytes" 0)) " B, so="
+                                             (str (j/jget-int info "so_bytes" 0)) " B\n")))
+                      (r1 (ledger-step up out-dir pilot-dir py))
+                      (r2 (if (fx= r1 0) (harness-steps py up out-dir rounds) r1)))
+                 r2)))))))))
+
+;; CLI entrypoint returning main's exit code.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (main))
