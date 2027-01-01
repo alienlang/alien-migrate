@@ -55,6 +55,14 @@
         (ts-fields-loop fs (fx+ i 1) in-ret
           (cons (cat nm (if opt "?" "") ": " (schema-type "ts" sch in-ret)) acc)))))
 
+  ;; Formats tuple field types in declaration order, with no names and no optional
+  ;; element marker, because a tuple always carries every declared position.
+  (def- tuple-fields-loop ((target str) (fs any) (i i64) (in-ret bool) (acc (list str))) -> str
+    (if (fx>= i (len fs))
+      (s/join-nonempty (reverse acc) ", ")
+      (tuple-fields-loop target fs (fx+ i 1) in-ret
+        (cons (schema-type target (at (at fs i) 1) in-ret) acc))))
+
   ;; Maps one decoded schema to a Python or TypeScript type. Optional inputs also accept a
   ;; missing value, while optional outputs are always present as None or null.
   (def- schema-type ((target str) (sch any) (in-ret bool)) -> str
@@ -64,6 +72,12 @@
         ((equal k "bool") (if (equal target "py") "bool" "boolean"))
         ((equal k "f64") (if (equal target "py") "float" "number"))
         ((equal k "str") (if (equal target "py") "str" "string"))
+        ((equal k "bytes")
+         (cond
+           ((and (equal target "py") in-ret) "bytes")
+           ((equal target "py") "bytes | bytearray")
+           (in-ret "Uint8Array")
+           (t "Uint8Array | Int8Array")))
         ((equal k "substr")
          (if (equal target "py") "tuple[str, int, int]" "[string, number, number]"))
         ((equal k "optional")
@@ -76,6 +90,10 @@
          (if (equal target "py")
            "dict[str, object]"
            (cat "{ " (ts-fields-loop (at sch 2) 0 in-ret nil) " }")))
+        ((equal k "tuple")
+         (if (equal target "py")
+           (cat "tuple[" (tuple-fields-loop target (at sch 2) 0 in-ret nil) "]")
+           (cat "[" (tuple-fields-loop target (at sch 2) 0 in-ret nil) "]")))
         ((equal k "record-list")
          (if (equal target "py")
            (cat "list[" (schema-type target (at sch 1) in-ret) "]")
@@ -93,7 +111,7 @@
   ;; Generated Python data runtime, part 1.
   (def- py-data-runtime-p1 () -> str
     (cat
-      "# Data-boundary runtime: substring ranges, flat records, optionals, match tapes.\n"
+      "# Data-boundary runtime: substring ranges, flat records and tuples, optionals, match tapes.\n"
       "# The manifest schema is the contract; this code snapshots declared data once,\n"
       "# and it validates a whole returned tape before building any host value.\n"
       "import re as _am_re\n"
@@ -147,6 +165,11 @@
       "        _am_put(out, _am_struct.pack(\"<d\", float(v)))\n"
       "    elif k == \"str\":\n"
       "        _am_put_str(out, v, where)\n"
+      "    elif k == \"bytes\":\n"
+      "        if not isinstance(v, (bytes, bytearray)):\n"
+      "            _am_bad(where + \": expected bytes or bytearray\")\n"
+      "        bs = memoryview(v).tobytes()  # the real buffer, subclass overrides aside\n"
+      "        _am_word(out, len(bs)); _am_put(out, bs)\n"
       "    elif k == \"substr\":\n"
       "        if type(v) is not tuple or len(v) != 3:\n"
       "            _am_bad(where + \": expected a (string, start, end) tuple\")\n"
@@ -168,12 +191,25 @@
       "            if fv is _AM_MISSING and fschema[0] != \"optional\":\n"
       "                _am_bad(where + \".\" + fname + \": missing field\")\n"
       "            _am_encode(out, fschema, fv, where + \".\" + fname)\n"
+      "    elif k == \"tuple\":\n"
+      "        if not isinstance(v, tuple):\n"
+      "            _am_bad(where + \": expected tuple for tuple \" + schema[1])\n"
+      "        # Tuple storage directly, so a named tuple works and an overridden\n"
+      "        # __len__ or __getitem__ cannot show one tuple and encode another. An\n"
+      "        # optional field still owns its position, so None is how it is absent.\n"
+      "        n = tuple.__len__(v)\n"
+      "        if n != len(schema[2]):\n"
+      "            _am_bad(where + \": expected a tuple of \" + str(len(schema[2])) + \" fields for \" + schema[1] + \", got \" + str(n))\n"
+      "        for i in range(n):\n"
+      "            fname, fschema = schema[2][i]\n"
+      "            fv = tuple.__getitem__(v, i)\n"
+      "            _am_encode(out, fschema, fv, where + \".\" + fname)\n"
       "    elif k == \"record-list\":\n"
       "        if not isinstance(v, list):\n"
-      "            _am_bad(where + \": expected list for record-list\")\n"
+      "            _am_bad(where + \": expected list\")\n"
       "        n = len(v)  # length snapshot; elements are read once each below\n"
       "        if n > _AM_COUNT:\n"
-      "            raise OverflowError(where + \": record-list exceeds ABI cap (16777216 records)\")\n"
+      "            raise OverflowError(where + \": list exceeds ABI cap (16777216 records or tuples)\")\n"
       "        _am_word(out, n)\n"
       "        for i in range(n):\n"
       "            _am_encode(out, schema[1], v[i], where + \"[\" + str(i) + \"]\")\n"
@@ -238,6 +274,12 @@
       "            _am_layout()\n"
       "        bs = buf[pos[0]:pos[0] + n]; pos[0] += n\n"
       "        return bs.decode(\"utf-8\")  # strict: never replacement characters\n"
+      "    if k == \"bytes\":\n"
+      "        n = _am_read_word(buf, pos)\n"
+      "        if n < 0 or n > len(buf) - pos[0]:\n"
+      "            _am_layout()\n"
+      "        bs = buf[pos[0]:pos[0] + n]; pos[0] += n\n"
+      "        return bytes(bs)  # a copy, and never decoded as text\n"
       "    if k == \"optional\":\n"
       "        tag = _am_read_word(buf, pos)\n"
       "        if tag == 0:\n"
@@ -252,6 +294,13 @@
       "            if build:\n"
       "                out[fname] = fv\n"
       "        return out\n"
+      "    if k == \"tuple\":\n"
+      "        out = []\n"
+      "        for _fname, fschema in schema[2]:\n"
+      "            fv = _am_decode(buf, pos, fschema, build)\n"
+      "            if build:\n"
+      "                out.append(fv)\n"
+      "        return tuple(out)\n"
       "    if k == \"record-list\":\n"
       "        n = _am_read_word(buf, pos)\n"
       "        if n < 0 or n > _AM_COUNT:\n"
@@ -305,7 +354,7 @@
   ;; Generated JavaScript data runtime, part 1.
   (def- js-data-runtime-p1 () -> str
     (cat
-      "// Data-boundary runtime: substring ranges, flat records, optionals, match tapes.\n"
+      "// Data-boundary runtime: substring ranges, flat records and tuples, optionals, match tapes.\n"
       "// The manifest schema is the contract; this code snapshots declared data once,\n"
       "// and it validates a whole returned tape before building any host value.\n"
       "const __amDEnc = new TextEncoder();\n"
@@ -332,6 +381,13 @@
       "  return __amDUtf8(v);\n"
       "}\n"
       "function __amDPutStr(w, v, where) { const bs = __amDStrBytes(v, where); __amDWord(w, bs.byteLength); __amDPut(w, bs); }\n"
+      "function __amDRawBytes(v, where) {\n"
+      "  const tag = ArrayBuffer.isView(v) ? Object.prototype.toString.call(v) : \"\";\n"
+      "  if (tag !== \"[object Uint8Array]\" && tag !== \"[object Int8Array]\") throw new TypeError(where + \": expected Uint8Array or Int8Array\");\n"
+      "  // A copy from the view itself, so a Buffer does not bring its pool, an own\n"
+      "  // buffer accessor cannot substitute another one, and signed bytes stay raw.\n"
+      "  return new Uint8Array(v);\n"
+      "}\n"
       "function __amDIndex(v, where) {\n"
       "  if (typeof v === \"bigint\") {\n"
       "    if (v < -9007199254740991n || v > 9007199254740991n) throw new RangeError(where + \": substring offset is outside the usable range\");\n"
@@ -372,6 +428,7 @@
       "    if (typeof v !== \"number\") throw new TypeError(where + \": expected number\");\n"
       "    __amDGrow(w, 8); w.dv.setFloat64(w.n, v, true); w.n += 8;\n"
       "  } else if (k === \"str\") __amDPutStr(w, v, where);\n"
+      "  else if (k === \"bytes\") { const bs = __amDRawBytes(v, where); __amDWord(w, bs.byteLength); __amDPut(w, bs); }\n"
       "  else if (k === \"substr\") {\n"
       "    if (!Array.isArray(v) || v.length !== 3) throw new TypeError(where + \": expected a [string, start, end] array\");\n"
       "    const a = v[0], b = v[1], c = v[2];\n"
@@ -387,10 +444,15 @@
       "      if (fv === undefined && fschema[0] !== \"optional\") throw new TypeError(where + \".\" + fname + \": missing field\");\n"
       "      __amDEncode(w, fschema, fv, where + \".\" + fname);\n"
       "    }\n"
-      "  } else if (k === \"record-list\") {\n"
-      "    if (!Array.isArray(v)) throw new TypeError(where + \": expected array for record-list\");\n"
+      "  } else if (k === \"tuple\") {\n"
+      "    if (!Array.isArray(v)) throw new TypeError(where + \": expected array for tuple \" + schema[1]);\n"
       "    const n = v.length; // length snapshot; elements are read once each below\n"
-      "    if (n > 16777216) throw new RangeError(where + \": record-list exceeds ABI cap (16777216 records)\");\n"
+      "    if (n !== schema[2].length) throw new TypeError(where + \": expected an array of \" + schema[2].length + \" fields for \" + schema[1] + \", got \" + n);\n"
+      "    for (let i = 0; i < n; i++) { const [fname, fschema] = schema[2][i]; const fv = v[i]; __amDEncode(w, fschema, fv, where + \".\" + fname); }\n"
+      "  } else if (k === \"record-list\") {\n"
+      "    if (!Array.isArray(v)) throw new TypeError(where + \": expected array\");\n"
+      "    const n = v.length; // length snapshot; elements are read once each below\n"
+      "    if (n > 16777216) throw new RangeError(where + \": list exceeds ABI cap (16777216 records or tuples)\");\n"
       "    __amDWord(w, n);\n"
       "    for (let i = 0; i < n; i++) { const el = v[i]; __amDEncode(w, schema[1], el, where + \"[\" + i + \"]\"); }\n"
       "  } else throw new TypeError(where + \": unknown data schema\");\n"
@@ -456,10 +518,21 @@
       "    const bs = st.buf.subarray(st.pos, st.pos + Number(n)); st.pos += Number(n);\n"
       "    try { return __amDDec.decode(bs); } catch { throw __amDLayout(); }\n"
       "  }\n"
+      "  if (k === \"bytes\") {\n"
+      "    const n = __amDReadWord(st);\n"
+      "    if (n < 0n || n > BigInt(st.buf.byteLength - st.pos)) throw __amDLayout();\n"
+      "    // A new Uint8Array, because a Node Buffer slice is a view rather than a copy.\n"
+      "    const bs = new Uint8Array(st.buf.subarray(st.pos, st.pos + Number(n))); st.pos += Number(n); return bs;\n"
+      "  }\n"
       "  if (k === \"optional\") { const t = __amDReadWord(st); if (t === 0n) return null; if (t !== 1n) throw __amDLayout(); return __amDDecode(st, schema[1], build); }\n"
       "  if (k === \"record\") {\n"
       "    const out = {};\n"
       "    for (const [fname, fschema] of schema[2]) { const fv = __amDDecode(st, fschema, build); if (build) out[fname] = fv; }\n"
+      "    return out;\n"
+      "  }\n"
+      "  if (k === \"tuple\") {\n"
+      "    const out = [];\n"
+      "    for (const [_fname, fschema] of schema[2]) { const fv = __amDDecode(st, fschema, build); if (build) out.push(fv); }\n"
       "    return out;\n"
       "  }\n"
       "  if (k === \"record-list\") {\n"

@@ -289,8 +289,8 @@
       (t "")))
 
   ;; Maps a two-component return to (pair A B), or explains why the pair ABI cannot carry it.
-  ;; Three or more components, floats, buffers, and lists stay TODOs, since the parser
-  ;; would refuse them by name and a guessed encoding would hide that limit.
+  ;; Wider tuples go to the positional record form instead, when their fields are flat.
+  ;; A guessed encoding for anything else would hide the parser's limit.
   (def- map-pair ((target str) (inner str) (raw str)) -> (vec str)
     (let ((c (top-comma-loop inner 0 (len inner) 0)))
       (if (fx< c 0)
@@ -310,21 +310,27 @@
   (def- optional-inner ((target str) (a str)) -> str
     (cond
       ((and (equal target "python") (equal a "str")) "str")
+      ((and (equal target "python") (equal a "bytes")) "bytes")
       ((and (equal target "python") (equal a "int")) "i64")
       ((and (equal target "python") (equal a "bool")) "bool")
       ((and (equal target "python") (equal a "float")) "f64")
       ((and (not (equal target "python")) (equal a "string")) "str")
+      ((and (not (equal target "python")) (or (equal a "Uint8Array") (equal a "Buffer"))) "bytes")
       ((and (not (equal target "python")) (equal a "bigint")) "i64")
       ((and (not (equal target "python")) (equal a "boolean")) "bool")
       (t "")))
 
   ;; Maps a stated Python optional to (optional T), or explains why the inner type stays a TODO.
   (def- map-py-optional ((inner str) (raw str)) -> (vec str)
-    (let ((ty (optional-inner "python" (norm-annotation inner))))
-      (if (fx> (len ty) 0)
-        (vec (cat "(optional " ty ")") "")
-        (vec "" (cat "annotation " raw " is optional, but the boundary carries an optional "
-                     "only around str, int, bool, float, or a flat record whose fields are stated")))))
+    (let* ((a (norm-annotation inner))
+           (ty (optional-inner "python" a))
+           (tup (if (py-tuple-p a) (map-py-tuple a raw) (vec "" ""))))
+      (cond
+        ((fx> (len ty) 0) (vec (cat "(optional " ty ")") ""))
+        ((fx> (len (at tup 0)) 0) (vec (cat "(optional " (at tup 0) ")") (at tup 1)))
+        (t (vec "" (cat "annotation " raw " is optional, but the boundary carries an optional "
+                        "only around str, bytes, int, bool, float, a fixed tuple, or a flat "
+                        "record whose fields are stated"))))))
 
   ;; Returns the inner annotation of a Python optional form, or "" when a is not one.
   (def- py-optional-of ((a str)) -> str
@@ -380,13 +386,14 @@
          ""
          (let* ((bar (s/index-of a "|"))
                 (inner (sub a 0 bar))
-                (ty (if (inline-object-p inner)
-                      (at (map-js-inline inner is-ret) 0)
-                      (optional-inner "node" inner))))
+                (ty (cond ((inline-object-p inner) (at (map-js-inline inner is-ret) 0))
+                          ((js-tuple-p inner) (at (map-js-tuple inner inner is-ret) 0))
+                          (t (optional-inner "node" inner)))))
            (if (fx> (len ty) 0) (cat "(optional " ty ")") ""))))
       (opt
-       (let ((ty (optional-inner "node" a)))
+       (let ((ty (if (js-tuple-p a) (at (map-js-tuple a a is-ret) 0) (optional-inner "node" a))))
          (if (and (not is-ret) (fx> (len ty) 0)) (cat "(optional " ty ")") "")))
+      ((js-tuple-p a) (at (map-js-tuple a a is-ret) 0))
       (t (optional-inner "node" a))))
 
   ;; Drafts inline fields into manifest field forms, or #( " " problem) at the first unstated one.
@@ -420,6 +427,123 @@
           (vec "" "an inline object type with no fields does not state a record"))
         r)))
 
+  ;; True when s0[i..n) never closes s0's opening bracket before its last byte.
+  (def- whole-bracket-loop ((s0 str) (i i64) (n i64) (depth i64)) -> bool
+    (if (fx>= i n)
+      (fx= depth 0)
+      (let* ((b (at s0 i))
+             (d (cond ((open-byte-p b) (fx+ depth 1))
+                      ((close-byte-p b) (fx- depth 1))
+                      (t depth))))
+        (and (fx>= d 0)
+             (not (and (fx= d 0) (fx< i (fx- n 1))))
+             (whole-bracket-loop s0 (fx+ i 1) n d)))))
+
+  ;; True when one bracketed form spans s0 exactly, so [a, b][] is a list, not a tuple.
+  (def- whole-bracket-p ((s0 str)) -> bool
+    (and (fx> (len s0) 1) (whole-bracket-loop s0 1 (len s0) 1)))
+
+  ;; Splits s0 at top-level commas only, keeping nested forms whole. A semicolon is not
+  ;; a tuple separator in either language, whatever a string annotation may claim.
+  (def- split-commas-loop ((s0 str) (i i64) (n i64) (depth i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (reverse (if (fx> (len (s/trim (sub s0 start n))) 0) (cons (sub s0 start n) acc) acc)))
+      ((open-byte-p (at s0 i)) (split-commas-loop s0 (fx+ i 1) n (fx+ depth 1) start acc))
+      ((close-byte-p (at s0 i)) (split-commas-loop s0 (fx+ i 1) n (fx- depth 1) start acc))
+      ((and (fx= depth 0) (fx= (at s0 i) 44))
+       (split-commas-loop s0 (fx+ i 1) n depth (fx+ i 1) (cons (sub s0 start i) acc)))
+      (t (split-commas-loop s0 (fx+ i 1) n depth start acc))))
+
+  ;; True when a tuple's inner text has no empty position. One trailing comma is fine,
+  ;; because Python writes tuple[int,] that way; a leading or doubled comma is not a type.
+  (def- tuple-commas-ok-p ((inner str)) -> bool
+    (not (or (s/starts-with inner ",") (s/contains inner ",,")
+             (s/contains inner "[,") (s/contains inner "(,") (s/contains inner "<,"))))
+
+  ;; The note a drafted tuple carries, since annotations state positions and not names.
+  (def- tuple-note () -> str
+    "the annotation states the tuple positions but not their names, so the draft calls the fields f0, f1, and so on; those names only label the manifest and its error messages, and you may rename them")
+
+  ;; True when a is one whole Python tuple[...] annotation.
+  (def- py-tuple-p ((a str)) -> bool
+    (and (or (s/starts-with a "tuple[") (s/starts-with a "Tuple["))
+         (s/ends-with a "]") (whole-bracket-p (sub a 5 (len a)))))
+
+  ;; True when a is one whole TypeScript tuple annotation such as [bigint, string].
+  (def- js-tuple-p ((a str)) -> bool
+    (and (s/starts-with a "[") (s/ends-with a "]") (not (equal a "[]")) (whole-bracket-p a)))
+
+  ;; Maps one Python tuple field, or "" when it is not a flat boundary type. Lists,
+  ;; dicts, named types, and bytearray stay TODOs, because the tape has no such field.
+  (def- py-tuple-field ((a0 str)) -> str
+    (let* ((a (norm-annotation a0))
+           (ty (optional-inner "python" a))
+           (inner (py-optional-of a)))
+      (cond
+        ((fx> (len ty) 0) ty)
+        ((and (fx> (len inner) 0) (fx= (len (py-optional-of (norm-annotation inner))) 0))
+         (let ((it (py-tuple-field inner)))
+           (if (fx> (len it) 0) (cat "(optional " it ")") "")))
+        ((py-tuple-p a) (at (map-py-tuple a a) 0))
+        (t ""))))
+
+  ;; Maps one TypeScript tuple field, or "" when number, a label, an optional element,
+  ;; or a named type leaves it unstated. An optional element may be omitted entirely,
+  ;; while this boundary needs every position, so string | null drafts and string? does not.
+  (def- js-tuple-field ((a0 str) (is-ret bool)) -> str
+    (let ((a (norm-annotation a0)))
+      (cond
+        ((or (s/ends-with a "?") (s/contains a ":") (s/starts-with a "...")) "")
+        ((js-tuple-p a) (at (map-js-tuple a a is-ret) 0))
+        (t (js-field-type a nil is-ret)))))
+
+  ;; Drafts tuple fields as f0, f1, and so on, or stops at the first unstated position.
+  (def- tuple-fields ((target str) (fs (list str)) (i i64) (is-ret bool) (acc (list str))) -> (vec str)
+    (if (null fs)
+      (vec (s/join-nonempty (reverse acc) " ") "")
+      (let* ((fld (car fs))
+             (ty (if (equal target "python") (py-tuple-field fld) (js-tuple-field fld is-ret))))
+        (if (fx= (len ty) 0)
+          (vec "" (cat "tuple field " fld " does not state a flat boundary type "
+                       "(fields are scalars, strings, bytes, optionals around those, or a "
+                       "fixed nested tuple, and lists or named types stay in the host)"))
+          (tuple-fields target (cdr fs) (fx+ i 1) is-ret
+            (cons (cat "(f" (str i) " " ty ")") acc))))))
+
+  ;; Maps a tuple's inner text to one manifest form, refusing empty and variadic tuples.
+  ;; tuple[T, ...] and [...T[]] have no fixed arity, and the tape is read by position.
+  (def- map-tuple-inner ((target str) (kind str) (inner str) (raw str) (is-ret bool)) -> (vec str)
+    (cond
+      ((or (fx= (len inner) 0) (equal inner "()"))
+       (vec "" (cat "annotation " raw " is an empty tuple, and a tuple needs at least one field")))
+      ((or (s/contains inner "...") (not (tuple-commas-ok-p inner)))
+       (vec "" (cat "annotation " raw " is variadic or malformed, and the boundary carries "
+                    "only a fixed-arity tuple whose positions the annotation states")))
+      (t
+       (let ((r (tuple-fields target (split-commas-loop inner 0 (len inner) 0 0 nil) 0 is-ret nil)))
+         (if (fx> (len (at r 0)) 0)
+           (vec (cat "(" kind " Tuple " (at r 0) ")") (tuple-note))
+           r)))))
+
+  ;; Maps one Python tuple annotation to a positional record, under the given list or
+  ;; plain kind. The pair ABI still takes an eligible two-component return first.
+  (def- map-py-tuple-kind ((a str) (raw str) (kind str)) -> (vec str)
+    (map-tuple-inner "python" kind (sub a 6 (fx- (len a) 1)) raw nil))
+
+  ;; Maps one Python tuple annotation to (tuple Tuple (f0 ...) ...).
+  (def- map-py-tuple ((a str) (raw str)) -> (vec str)
+    (map-py-tuple-kind a raw "tuple"))
+
+  ;; Maps one TypeScript tuple annotation to a positional record, which the generated
+  ;; wrapper reads and writes as a plain array of exactly the declared length.
+  (def- map-js-tuple-kind ((a str) (raw str) (is-ret bool) (kind str)) -> (vec str)
+    (map-tuple-inner "node" kind (sub a 1 (fx- (len a) 1)) raw is-ret))
+
+  ;; Maps one TypeScript tuple annotation to (tuple Tuple (f0 ...) ...).
+  (def- map-js-tuple ((a str) (raw str) (is-ret bool)) -> (vec str)
+    (map-js-tuple-kind a raw is-ret "tuple"))
+
   ;; Maps one Python annotation to #(boundary-type problem); empty type means do not guess.
   (def- map-py-type ((a str) (raw str) (is-ret bool)) -> (vec str)
     (cond
@@ -445,12 +569,16 @@
       ((s/contains a "Element")
        (vec "" (cat "annotation " raw " is an element tree, which the data boundary does not carry; "
                     "a shim can extract flat fields or build the element from a kernel result")))
-      ((and is-ret (or (s/starts-with a "tuple[") (s/starts-with a "Tuple[")) (s/ends-with a "]"))
-       (map-pair "python" (sub a 6 (fx- (len a) 1)) raw))
+      ((and (or (s/starts-with a "list[") (s/starts-with a "List[")) (s/ends-with a "]")
+            (whole-bracket-p (sub a 4 (len a))) (py-tuple-p (sub a 5 (fx- (len a) 1))))
+       (map-py-tuple-kind (sub a 5 (fx- (len a) 1)) raw "tuple-list"))
+      ((py-tuple-p a)
+       (let ((pr (if is-ret (map-pair "python" (sub a 6 (fx- (len a) 1)) raw) (vec "" ""))))
+         (if (fx> (len (at pr 0)) 0) pr (map-py-tuple a raw))))
       ((or (s/starts-with a "tuple") (s/starts-with a "Tuple"))
-       (vec "" (cat "annotation " raw " is a tuple, and only a two-component tuple return fits the pair ABI")))
+       (vec "" (cat "annotation " raw " is a tuple, but it does not state fixed positions the boundary can carry")))
       ((or (s/starts-with a "list") (s/starts-with a "List"))
-       (vec "" (cat "annotation " raw " is a list, and the boundary carries list[str] and lists of flat records whose fields the annotation does not state")))
+       (vec "" (cat "annotation " raw " is a list, and the boundary carries list[str], lists of fixed tuples, and lists of flat records whose fields the annotation does not state")))
       ((and is-ret (or (equal a "None") (equal a "NoneType"))) (vec "void" ""))
       ((or (equal a "bytearray") (equal a "memoryview"))
        (vec "" (cat "annotation " raw " does not say whether the buffer is read, mutated, or which format it holds")))
@@ -474,8 +602,15 @@
       ((and (not is-ret) (equal a "BigInt64Array")) (vec "i64-slice" ""))
       ((or (equal a "string[]") (equal a "Array<string>") (equal a "readonlystring[]"))
        (vec (if is-ret "str-list-out" "str-list") ""))
-      ((and is-ret (s/starts-with a "[") (s/ends-with a "]"))
-       (map-pair "node" (sub a 1 (fx- (len a) 1)) raw))
+      ((and is-ret (js-tuple-p a))
+       (let ((pr (map-pair "node" (sub a 1 (fx- (len a) 1)) raw)))
+         (if (fx> (len (at pr 0)) 0) pr (map-js-tuple a raw is-ret))))
+      ((js-tuple-p a) (map-js-tuple a raw is-ret))
+      ((and (s/starts-with a "Array<") (s/ends-with a ">")
+            (js-tuple-p (sub a 6 (fx- (len a) 1))))
+       (map-js-tuple-kind (sub a 6 (fx- (len a) 1)) raw is-ret "tuple-list"))
+      ((and (s/ends-with a "[]") (js-tuple-p (sub a 0 (fx- (len a) 2))))
+       (map-js-tuple-kind (sub a 0 (fx- (len a) 2)) raw is-ret "tuple-list"))
       ((and (s/contains a "readonly") (or (inline-object-p a) (s/contains a "{")))
        (vec "" (cat "annotation " raw " carries readonly fields, and whitespace-free annotations "
                     "cannot tell a readonly field from a field whose name starts that way")))
@@ -496,7 +631,7 @@
          (if (fx> (len ty) 0)
            (vec ty "")
            (vec "" (cat "annotation " raw " is nullable, but the boundary carries an optional only "
-                        "around string, bigint, boolean, or a flat inline record, and a returned "
+                        "around string, bytes, bigint, boolean, or a flat inline record, and a returned "
                         "undefined would become null")))))
       ((equal a "RegExpExecArray")
        (vec "" (cat "annotation " raw " does not say whether the regex ran with the d flag, and match "
@@ -508,7 +643,7 @@
        (vec "" (cat "annotation " raw " is a map or set, and a flat record needs the manifest to name "
                     "its fields and their types, which the annotation does not state")))
       ((or (s/ends-with a "[]") (s/starts-with a "Array<") (s/starts-with a "["))
-       (vec "" (cat "annotation " raw " is an array or tuple, and the boundary carries string[], lists of flat inline records, and a two-component pair return, and this annotation does not state flat fields")))
+       (vec "" (cat "annotation " raw " is an array or tuple, and the boundary carries string[], fixed tuples and lists of them, lists of flat inline records, and a two-component pair return, and this annotation does not state flat fields")))
       ((and is-ret (or (equal a "void") (equal a "undefined"))) (vec "void" ""))
       ((s/starts-with a "Promise<")
        (vec "" (cat "annotation " raw " is asynchronous and the boundary is synchronous")))
@@ -536,7 +671,7 @@
       ((equal kind "vararg") (cat "parameter " nm " is variadic, and migrate.sexp has no variadic boundary"))
       ((equal kind "kwarg") (cat "parameter " nm " collects keywords, and migrate.sexp has no keyword boundary"))
       ((equal kind "keyword-only") (cat "parameter " nm " is keyword-only, and the generated wrapper takes it positionally"))
-      ((equal kind "optional") (cat "parameter " nm " is optional, and migrate.sexp carries an optional only around string, bigint, boolean, or a flat record"))
+      ((equal kind "optional") (cat "parameter " nm " is optional, and migrate.sexp carries an optional only around string, bytes, bigint, boolean, or a flat record or tuple"))
       ((equal kind "destructured") (cat "parameter " nm " is destructured, so its boundary fields are not stated"))
       (t (cat "parameter " nm " has kind " kind ", which migrate.sexp cannot express"))))
 
@@ -546,8 +681,11 @@
   ;; annotation names the shape without saying whether the body edits it in place.
   (def- mutable-param-p ((target str) (ty str) (ann str)) -> bool
     (if (equal target "python")
-      (or (equal ty "str-list") (s/starts-with ty "(record") (s/starts-with ty "(optional (record"))
-      (and (or (equal ty "str-list") (s/starts-with ty "(record") (s/starts-with ty "(optional (record") (equal ty "bytes") (equal ty "f32-slice")
+      (or (equal ty "str-list") (s/starts-with ty "(record") (s/starts-with ty "(tuple-list")
+          (s/starts-with ty "(optional (record"))
+      (and (or (equal ty "str-list") (s/starts-with ty "(record") (s/starts-with ty "(tuple")
+               (s/starts-with ty "(optional (record") (s/starts-with ty "(optional (tuple")
+               (equal ty "bytes") (equal ty "f32-slice")
                (equal ty "f64-slice") (equal ty "i64-slice"))
            (not (s/starts-with (norm-annotation ann) "readonly")))))
 
@@ -578,7 +716,7 @@
              (ty0 (at mr 0))
              (opt-ok (and (equal kind "optional")
                           (or (equal ty0 "str") (equal ty0 "i64") (equal ty0 "bool")
-                              (s/starts-with ty0 "(record "))))
+                              (s/starts-with ty0 "(record ") (s/starts-with ty0 "(tuple "))))
              (ty (if opt-ok (cat "(optional " ty0 ")") ty0))
              (kp (if opt-ok
                    (cat "parameter " raw-nm " may be omitted, and the generated wrapper still needs an "

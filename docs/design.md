@@ -50,13 +50,16 @@ Core design goals:
     optional `(esm t)` (`node`), optimization level, `--verify-ir` setting,
     rollback env var, and typed `exports` (including optional `(custom-als "<sym>")`
     and `(py-sig ...)` / `(ts-sig ...)`). Generated exports can carry string
-    lists across either mode, while substring ranges, flat records,
-    optionals, lists of records, and matches from a regex the host ran need
-    `(mode alien-s)`. Returns cover records, record lists, and optionals
+    lists across either mode, while substring ranges, flat records and
+    tuples, bytes fields, optionals, lists of either, and matches from a
+    regex the host ran need `(mode alien-s)`. Returns cover those data forms
     beside pairs and unchanged strings, but a range and a match are inputs
     only, and `verify` refuses a match export because it doesn't know the
-    caller's pattern. Python records are dicts with a deliberately bland
-    `dict[str, object]` stub, where TypeScript declarations name every field.
+    caller's pattern. A tuple and its record twin write the same tape, so the
+    kernel doesn't care whether Python handed it tuples, JavaScript handed it
+    arrays, or either host used names. Python records still carry a
+    deliberately bland `dict[str, object]` stub, where tuple stubs and
+    TypeScript declarations spell out their fields.
     `docs/abi.md` starts with the supported scope, because data boundaries
     aren't host objects.
   - Validates identifiers fail-closed and rejects legacy `(c-extra ...)` /
@@ -145,7 +148,7 @@ Core design goals:
 
 - **Not a blind AST transpiler:** Slices are selected via `scan` and authored
   idiomatically in `.aln` or `.als`.
-- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.98x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes. Substring ranges, flat records, optionals, and host-run matches have since joined the ABI, but neither library has been rerun on them, and the synthetic record measurement in `docs/abi.md` says records buy expressibility rather than speed on trivial work.
+- **Ordinary libraries don't become fast just because their leaves move:** the expressible Wave-0 and Wave-1 nodes of Python-Markdown ran at `0.98x` overall, and marked ran at `0.50x`, with exact parity in both cases. Tokens, regexes, and host objects stayed put while string helpers crossed the boundary thousands of times. A coarse `NormalizeWhitespace.run` through the `str-list` ABI ran at `1.10x` through Python, which shows where the boundary pays and doesn't rescue the chatty nodes. Substring ranges, flat records and tuples, bytes fields, optionals, and host-run matches have since joined the ABI, but neither library has been rerun on them, and the synthetic record measurement in `docs/abi.md` says records buy expressibility rather than speed on trivial work.
 - **Chatty per-item FFI and tiny linear-memory copies do not win:** Crossing Python
   or V8 N-API thousands of times for short strings (`1.10x` on `tomli` Slice 1,
   `0.44x-0.68x` on 200x short V8 strings), or copying 64 KiB into Wasm linear memory
@@ -161,7 +164,7 @@ Core design goals:
   or a later 22 because erasable TypeScript needs type stripping by default.
   A separate Linux x86-64 matrix is configured for Node 18, 20, and 22 and
   Python 3.11 through 3.14, and each leg runs the ledger proof path on a small
-  bytes bridge plus a directly called data slice under fingerprint v5.
+  bytes bridge plus a directly called data slice under fingerprint v6.
   Configuring that matrix isn't testing those hosts, though, so the older
   floors stay unproven until it runs green live, and even a green run wouldn't
   cover later majors, other architectures, or packaging. Documentation-only

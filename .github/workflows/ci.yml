@@ -339,7 +339,8 @@ jobs:
   # modules, and the bytecode cache on Python. Each leg runs the real plan,
   # build, verify, bench, and accept path on a small bytes bridge, then
   # builds and directly calls a data slice (a substring range, a record
-  # list, an optional, and a match, under fingerprint v5), because verify
+  # list, a tuple list with bytes fields, an optional, and a match, under
+  # fingerprint v6), because verify
   # refuses a match export and the ledger cases alone would leave the
   # generated data wrapper with no old-host leg. Each leg also asserts it
   # was handed the version it claims. The full suite can't do this job on
