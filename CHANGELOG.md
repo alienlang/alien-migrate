@@ -4,6 +4,10 @@ All notable changes to `alien-migrate` are documented in this file by date (`Ame
 
 ## Unreleased
 
+- **Python module data resolves in static scan, and namespace packages get a module of their own:**
+  - The scanner now knows the data CPython itself puts on a plain module, a package, and a namespace package, checked against the importlib bootstrap and empty modules and packages on 3.12 and 3.14 instead of listed from memory. A package adds `__path__`, while a namespace package has neither `__builtins__` nor `__cached__`, and `__annotate__` stays out because the list doesn't move with the interpreter running the scan. Literal data a module writes itself, including `__all__` and ordinary constants, resolves as a value through the same import and attribute spellings.
+  - Knowing a value exists still doesn't make it callable. Calls, callbacks, class bases, and attributes on module data keep their diagnostics, and names a module `__getattr__` invents stay unresolved in [docs/support.md](docs/support.md) rather than getting chased. A real-project Python corpus in the config corpus's style prints its own aggregate, with one runtime-invented import kept unresolved on purpose.
+
 ## 2026-12-31
 
 - **v0.7.0 -- Whole call graphs, a migration ledger, string lists and pairs, and real repositories that didn't get faster:**

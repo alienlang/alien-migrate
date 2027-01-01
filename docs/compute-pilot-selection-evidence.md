@@ -97,6 +97,14 @@ through 3.14, but it hasn't run live yet, and it doesn't run upstream test
 suites in any case. Every candidate suite here ran on CPython 3.14 alone, so
 a pilot shouldn't claim diff-match-patch on 3.11 from either file.
 
+Note, 2026-12-31: after the selection and the integration check above, the
+scanner learned to resolve the module data Python itself provides, including
+the `__doc__` shape this file names, under the contract in
+[docs/support.md](support.md). The paragraph above was true when it was
+written. Nothing else in this file changed, because the criteria, gates,
+labels, scores, and conditional pick all belong to the selection as it ran,
+and I didn't rescore any candidate after the scanner changed.
+
 ## How the Evidence Was Collected
 
 Every repository was scanned with `alien-migrate scan --target python

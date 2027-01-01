@@ -236,6 +236,11 @@ Supported constructs:
   The index understands packages with `__init__.py`, namespace-style
   directories, a leading `src.`
   or `lib.` prefix, package roots, and sibling modules in the same directory.
+  A directory of discovered modules without `__init__.py`, where every path
+  segment is an identifier, is a namespace package with no functions of its own, so `import ns` has somewhere to land and
+  `files_scanned` doesn't claim a file that wasn't read. A real module file of
+  the same name wins, and a skipped `__init__.py` leaves its package broken
+  rather than quietly turning it into a namespace.
 - Guarded module imports inside `if`, `try`, `with`, and `match` count every
   branch, because static scan can't know which branch a deployment takes.
   Re-exports through other in-repo modules resolve up to 32 import hops from
@@ -251,13 +256,37 @@ Supported constructs:
   reports 100%. Each leg stays bounded, and a chain that also matches
   another import can carry an unresolved diagnostic beside the edge it did
   find. Name the module with a direct import when the exact bound matters.
+- Data Python itself puts on a module resolves as a value. A plain `.py`
+  module answers for `__annotations__`, `__builtins__`, `__cached__`,
+  `__dict__`, `__doc__`, `__file__`, `__loader__`, `__name__`, `__package__`,
+  and `__spec__`, a package with `__init__.py` adds `__path__`, and a namespace
+  package answers for the same names as a package apart from `__builtins__`
+  and `__cached__`, because no file ran for it and its `__file__` is `None`.
+  Those lists came from CPython's importlib bootstrap and from empty modules
+  and packages on 3.12 and 3.14, where `__annotations__` and `__dict__` turn
+  out to be data descriptors on the module type rather than namespace entries,
+  and they don't change with the interpreter running the scan. A fixed list is
+  what keeps a dunder shape from counting as proof, so `__annotate__` and the
+  rest of 3.14's annotation machinery aren't in it.
+- Module data the module writes itself resolves the same way when the scanner
+  can read the assignment as data, which means a constant or signed number, a
+  list, dict, set, or tuple, an f-string, or a comprehension bound to plain
+  names, including annotated, chained, and unpacked names. That's what makes
+  `__all__`, `__version__`, and ordinary constants usable where they're
+  defined, while an annotation without a value binds nothing. Reading module
+  data or passing it as a plain argument creates no edge and lifts no leaf,
+  whether the name arrives by a named, relative, local, or re-exported import
+  under the hop rules above, through a module or submodule attribute, or as the
+  module's own `__name__` and `__file__`. An explicit definition or import of
+  the same name wins over the implicit value, and a star import carries public
+  module data but not a private name.
 - Plain calls, module attribute chains such as `mod.Tool.sm()`, two-part
   `self.` and `cls.` method calls, `super().method()`, constructor calls
   through `__init__` and `__new__`, and `Class().method()` all produce edges.
   Inheritance uses memoized C3 linearization for multi-base classes.
 - Plain names and attribute chains passed as callbacks to `map`, `filter`, or
   `iter`, or through a literal `key=` argument, produce edges. Resolvable
-  names and chains passed as ordinary call arguments produce edges too,
+  functions passed as ordinary call arguments produce edges too,
   except for `isinstance` and `issubclass` arguments.
 - A parameter annotated with a plain built-in type (`str`, `bytes`,
   `bytearray`, `list`, `dict`, `set`, `tuple`, `int`, or `float`, including
@@ -284,7 +313,15 @@ Refused with a diagnostic:
   missing relative modules, a relative level that escapes past the repo or
   package root, missing names in an existing module, a re-export chain that's
   broken or past 32 hops, generated modules that aren't on disk, and C
-  extensions with no Python source. Coverage resolves imported names rather
+  extensions with no Python source. Names a module `__getattr__` invents at
+  runtime land here too, as do lazy attributes such as a version that only
+  exists through that hook, a name Python doesn't provide on that kind of
+  module, object attributes and methods such as `__class__` and `__dir__`
+  where the module doesn't define them, `__warningregistry__`, and a name the
+  module deletes. The `__getattr__` and `__dir__` functions themselves are
+  ordinary definitions when they're written as functions, but the diagnostic
+  won't invent the names they return, and a submodule still resolves by import
+  when its file exists. Coverage resolves imported names rather
   than trusting the first module that mentions them, so a long chain can't
   report 100% while its call refuses. The module in `import m` still counts
   as resolved when only a name reached through it is past the bound, since
@@ -293,11 +330,20 @@ Refused with a diagnostic:
   call site. The usual cases are methods on parameters and other unknown
   receivers, missing attributes on known classes, calls of call results or
   subscripts, callback expressions that aren't plain names or chains, and
-  `**opts` unpacking into anything except a proven plain built-in.
+  `**opts` unpacking into anything except a proven plain built-in. Knowing a
+  module value exists doesn't make it callable, either, so calling module data
+  or passing it as a callback refuses, and the scanner doesn't prove
+  attributes or methods on that data, such as `m.__spec__.origin` passed as an
+  argument or `m.__doc__.strip()`, or attributes of classes and functions,
+  such as `C.__doc__`, when a call or argument needs them. A partly data
+  binding is still partly unresolved when it's called.
 - Rebound and assignment-aliased names don't keep their original proof.
   `impl = slow`, a star import that may override a name, or a module-level
   assignment to an imported name makes later calls through that name
-  unresolved rather than trusted.
+  unresolved rather than trusted, and a non-literal `__doc__ = len` doesn't
+  keep the implicit value's proof. Module-level statement order isn't tracked,
+  so a deletion anywhere at the top level removes the name even when a later
+  assignment puts it back.
 - A class base that isn't a plain name or attribute chain, or that doesn't
   resolve to an in-repo class or a confirmed external, gets an
   `unresolved-class-base` diagnostic.
@@ -310,17 +356,19 @@ Refused with a diagnostic:
 Unsupported, with no detection claim:
 
 - Module-level and class-body executable calls aren't graph nodes or edges.
-  Only imports, assignments that invalidate proof, and class-body name order
-  are read outside function bodies.
+  Only imports, module data and assignments that invalidate proof, and
+  class-body name order are read outside function bodies.
 - Definitions nested under `if`, `try`, or similar statements at module level
   aren't nodes. Conditional and version-gated definitions belong in a direct
   function or behind an explicit adapter if they need scan coverage.
 - Properties, descriptors, operator methods, metaclasses, and monkey
   patching aren't calls the scanner tracks. A property or an operator can
   hide in-repo work behind an apparent leaf, so verify Wave 0 code for them.
-- `sys.path` manipulation, `.pth` files, entry points, `__all__`, type
-  annotations as receiver evidence, `pyproject.toml`, and setup scripts
-  aren't read. Path setups they create need explicit aliases.
+- `sys.path` manipulation, `.pth` files, entry points, `__all__` as a star
+  export list, type annotations as receiver evidence, `pyproject.toml`, and
+  setup scripts aren't read. A literal `__all__` still resolves as module data,
+  but it doesn't decide what a star import carries. Path setups they create
+  need explicit aliases.
 - Dynamic imports through any spelling other than the recognized ones above,
   `globals()` and `locals()` lookups, and functions fetched from data
   structures aren't tracked.
@@ -544,14 +592,24 @@ the supported path for every one of them.
 
 The test suite carries a small corpus of real public configs, vendored as
 minimal excerpts with attribution, alongside the alias regression cases
-recovered from the repository's own earlier tests. Each corpus case pairs the
+recovered from the repository's own earlier tests. Each config case pairs the
 real config with probe imports in the shapes that project uses, plus a
 relative import and a `node:` built-in, and CI prints the aggregate resolver
 coverage as one number.
 
-That number measures the corpus probes, not whole upstream repositories. It's
-worth tracking because a change that quietly stops resolving ordinary
-imports, or quietly starts trusting alias-mapped ones, moves it immediately.
+A Python corpus uses the same style for module data. Its excerpts keep the
+lines that define, import, or read the value, reduce unrelated bodies to the
+names they define, and add a probe in a shape the project itself uses where
+the excerpt only imports the value. The cases cover a docstring re-export, a
+docstring beside a star import, package location and `__all__` reads, an
+annotated generated version, and a namespace package, and one import stays
+unresolved on purpose because it only exists through a module `__getattr__`.
+CI prints that aggregate beside the config number.
+
+Those numbers measure the corpus probes, not whole upstream repositories.
+They're worth tracking because a change that quietly stops resolving ordinary
+imports, or quietly starts trusting alias-mapped or runtime-invented ones,
+moves one of them immediately.
 
 ## Exact Safe-Method Sets
 
