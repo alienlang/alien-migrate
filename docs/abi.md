@@ -172,7 +172,14 @@ symbol case, so quote a mixed-case field to keep it:
 refuses `__proto__`, duplicate fields, more than 64 fields, and nesting past
 four record or tuple levels. A tuple keeps its field names for the manifest
 and for error messages. They don't become positions with a second spelling,
-and the host value carries positions alone.
+and the host value carries positions alone. Every other internal-looking
+name stays ordinary data, including `length`, `buffer`, `byteLength`,
+`constructor`, and `toString`. In JavaScript, `Object.prototype` doesn't
+supply a record field the caller left out, whichever realm made the object:
+a missing optional `constructor` reads as absent, while prototype data or an
+accessor the caller wrote can still supply that field, read once. Only schemas
+that declare such a name carry the helper, so ordinary records keep the
+generated code they had.
 
 ## Substring Ranges, and What Their Offsets Mean
 
@@ -362,7 +369,13 @@ of bounds, and the overlap check for mutable slices judges that same extent.
 Wasm copies its views at the same point, so the two routes hand a kernel the
 same bytes. Python keeps plain declaration order instead, because exporting a
 buffer pins it against resizing while a later accessor runs, and the attempt
-raises `BufferError` rather than stranding a pointer.
+raises `BufferError` rather than stranding a pointer. Wasm makes those view
+copies with the intrinsic typed-array `set` it captured at load, because a
+subclass may give `set` an ordinary domain meaning and writeback shouldn't
+run it. Its shared-buffer refusal asks the plain `ArrayBuffer` getter rather
+than testing `instanceof` against one realm's `SharedArrayBuffer`, so a
+cross-realm or growable shared buffer gets refused beside a mutable slice
+just as a local one does.
 
 ## A Match Tape, With the Regex Staying on the Host
 
@@ -710,7 +723,11 @@ drivers compare dicts, tuples, and objects field by field with types
 intact, which keeps `True` from passing as `1`. In JavaScript that includes
 the prototype and the own keys, so a class instance doesn't pass as the plain
 object the boundary returns, and a `Buffer` doesn't pass as its plain
-`Uint8Array` copy, or the other way around. It refuses a `match` export
+`Uint8Array` copy, or the other way around. No own key gets skipped by
+name, since an array's `length` compares like its other keys and a record's
+`length` is data; a mismatch sample won't stringify an object either,
+because numeric `toString` and `valueOf` fields can't convert to a
+primitive. It refuses a `match` export
 by name, because it doesn't know the caller's regex, so that node needs a
 domain harness that runs the real pattern.
 

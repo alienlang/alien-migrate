@@ -135,16 +135,16 @@
         (cond
           ((equal ty "mut-bytes")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    if (" pn ".len > 0) new Uint8Array(__am_taBuffer.call(" an "), __am_taByteOffset.call(" an "), " pn ".len).set(new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) __am_taSet.call(new Uint8Array(__am_taBuffer.call(" an "), __am_taByteOffset.call(" an "), " pn ".len), new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-f32-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    if (" pn ".len > 0) " an ".set(new Float32Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) __am_taSet.call(" an ", new Float32Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-f64-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    if (" pn ".len > 0) " an ".set(new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) __am_taSet.call(" an ", new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-i64-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    if (" pn ".len > 0) " an ".set(new BigInt64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) __am_taSet.call(" an ", new BigInt64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           (t (emit-mut-writebacks (cdr ps) (fx+ idx 1) acc))))))
 
   (def- emit-ret-expr ((ty str)) -> str
@@ -322,6 +322,17 @@
       "const __am_taByteLength = Object.getOwnPropertyDescriptor(__am_taProto, \"byteLength\").get;\n"
       "const __am_taByteOffset = Object.getOwnPropertyDescriptor(__am_taProto, \"byteOffset\").get;\n"
       "const __am_taLength = Object.getOwnPropertyDescriptor(__am_taProto, \"length\").get;\n"
+      "// The intrinsic copy too, captured once. A typed-array subclass may give set\n"
+      "// an ordinary domain meaning, and a plain view may carry an own one, so\n"
+      "// writeback must not look the method up on the caller's object.\n"
+      "const __am_taSet = Object.getOwnPropertyDescriptor(__am_taProto, \"set\").value;\n"
+      "// A typed array's buffer is a plain or shared buffer, and the plain\n"
+      "// byteLength getter answers only for the first, in any realm. Asking it\n"
+      "// therefore refuses cross-realm and growable shared buffers that an\n"
+      "// instanceof test against this realm's SharedArrayBuffer would miss,\n"
+      "// without needing that global to exist on the host.\n"
+      "const __am_abBytes = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, \"byteLength\").get;\n"
+      "function __am_isShared(buf) { try { __am_abBytes.call(buf); return false; } catch { return true; } }\n"
       "function __am_viewTag(v) { return ArrayBuffer.isView(v) ? __am_taTag.call(v) : undefined; }\n"
       "function __am_isByteView(v) { const t = __am_viewTag(v); return t === \"Uint8Array\" || t === \"Int8Array\"; }\n"
       "function __am_isF32View(v) { return __am_viewTag(v) === \"Float32Array\"; }\n"
@@ -330,7 +341,7 @@
       "function __am_checkOverlap(items) {\n"
       "  for (let i = 0; i < items.length; i++) {\n"
       "    const a = items[i][0], am = items[i][1];\n"
-      "    if (typeof SharedArrayBuffer !== \"undefined\" && __am_taBuffer.call(a) instanceof SharedArrayBuffer) {\n"
+      "    if (__am_isShared(__am_taBuffer.call(a))) {\n"
       "      throw new RangeError(\"SharedArrayBuffer views are not permitted when calling a Wasm function with mutable slices\");\n"
       "    }\n"
       "    for (let j = i + 1; j < items.length; j++) {\n"
@@ -427,28 +438,28 @@
         "    const ptr = __am_alloc(n, 16);\n"
         "    // A detached or out-of-bounds view holds no bytes, and building one over its\n"
         "    // buffer would throw where the Node addon simply reads an empty view.\n"
-        "    if (n > 0) new Uint8Array(__am_mem.buffer, ptr, n).set(new Uint8Array(__am_taBuffer.call(v), __am_taByteOffset.call(v), n));\n"
+        "    if (n > 0) __am_taSet.call(new Uint8Array(__am_mem.buffer, ptr, n), new Uint8Array(__am_taBuffer.call(v), __am_taByteOffset.call(v), n));\n"
         "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushF32(v, name) {\n"
         "    if (!__am_isF32View(v)) throw new TypeError(name + \" must be Float32Array\");\n"
         "    const n = __am_taLength.call(v);\n"
         "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
-        "    if (n > 0) new Float32Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    if (n > 0) __am_taSet.call(new Float32Array(__am_mem.buffer, ptr, n), v);\n"
         "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushF64(v, name) {\n"
         "    if (!__am_isF64View(v)) throw new TypeError(name + \" must be Float64Array\");\n"
         "    const n = __am_taLength.call(v);\n"
         "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
-        "    if (n > 0) new Float64Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    if (n > 0) __am_taSet.call(new Float64Array(__am_mem.buffer, ptr, n), v);\n"
         "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushI64(v, name) {\n"
         "    if (!__am_isI64View(v)) throw new TypeError(name + \" must be BigInt64Array\");\n"
         "    const n = __am_taLength.call(v);\n"
         "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
-        "    if (n > 0) new BigInt64Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    if (n > 0) __am_taSet.call(new BigInt64Array(__am_mem.buffer, ptr, n), v);\n"
         "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushStr(v, name) {\n"

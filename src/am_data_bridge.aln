@@ -103,6 +103,17 @@
   (def- optional-p ((sch any)) -> bool
     (equal (str (at sch 0)) "optional"))
 
+  ;; True when nm is a property every realm's Object.prototype carries, apart from
+  ;; __proto__, which the manifest parser already refuses. A record may still
+  ;; declare any of these as ordinary data, so only these reads need the helper
+  ;; that keeps a missing field missing instead of inheriting a built-in.
+  (def- builtin-field-p ((nm str)) -> bool
+    (or (equal nm "constructor") (equal nm "toString") (equal nm "valueOf")
+        (equal nm "hasOwnProperty") (equal nm "toLocaleString")
+        (equal nm "isPrototypeOf") (equal nm "propertyIsEnumerable")
+        (equal nm "__defineGetter__") (equal nm "__defineSetter__")
+        (equal nm "__lookupGetter__") (equal nm "__lookupSetter__")))
+
 
   ;; Entries mapping data export names to their generated wrappers.
   (def- wrap-entries ((fs (list sp/FnSpec)) (i i64) (prefix str) (node-p bool) (acc (list str))) -> str
@@ -127,7 +138,11 @@
              (read
                (if tuple-p
                  (cat ind "const " fv " = " v "[" (str i) "];\n")
-                 (cat ind "const " fv " = " v "[\"" fnm "\"]; // the one read of this field\n"
+                 (cat ind "const " fv " = "
+                      (if (builtin-field-p fnm)
+                        (cat "__amDField(" v ", \"" fnm "\")")
+                        (cat v "[\"" fnm "\"]"))
+                      "; // the one read of this field\n"
                       (if (optional-p fsch)
                         ""
                         (cat ind "if (" fv " === undefined) throw new TypeError(" fw
@@ -284,6 +299,39 @@
   (def- js-ret-p ((f sp/FnSpec) (node-p bool)) -> bool
     (and (fx> (len (sp/fnspec-ret-detail f)) 0)
          (or (not node-p) (not (da/node-native-ret-p f)))))
+
+  ;; True when record-p's fields from i on declare, or nest, a built-in field name.
+  ;; Tuple names label positions rather than properties, so they don't count;
+  ;; a record nested in a tuple position still does.
+  (def- fields-builtin-p ((fs any) (i i64) (record-p bool)) -> bool
+    (and (fx< i (len fs))
+         (or (and record-p (builtin-field-p (str (at (at fs i) 0))))
+             (schema-builtin-p (at (at fs i) 1))
+             (fields-builtin-p fs (fx+ i 1) record-p))))
+
+  ;; True when a decoded input schema reads a record field a built-in could supply.
+  (def- schema-builtin-p ((sch any)) -> bool
+    (let ((k (str (at sch 0))))
+      (cond
+        ((equal k "record") (fields-builtin-p (at sch 2) 0 t))
+        ((equal k "tuple") (fields-builtin-p (at sch 2) 0 nil))
+        ((or (equal k "optional") (equal k "record-list")) (schema-builtin-p (at sch 1)))
+        (t nil))))
+
+  ;; True when this runtime encodes a built-in-named record field among ps.
+  (def- params-builtin-p ((ps (list sp/ParamSpec)) (node-p bool)) -> bool
+    (and (not (null ps))
+         (or (and (fx> (len (sp/paramspec-detail (car ps))) 0)
+                  (js-param-p (car ps) (cdr ps) node-p)
+                  (schema-builtin-p (decode-schema (sp/paramspec-detail (car ps)))))
+             (params-builtin-p (cdr ps) node-p))))
+
+  ;; True when any export needs the built-in field helper, so ordinary schemas
+  ;; keep exactly the generated code they had and don't pay for a dead helper.
+  (def- exports-builtin-p ((fs (list sp/FnSpec)) (node-p bool)) -> bool
+    (and (not (null fs))
+         (or (params-builtin-p (sp/fnspec-params (car fs)) node-p)
+             (exports-builtin-p (cdr fs) node-p))))
 
   ;; Encoder functions for the schema parameters among ps, named by export and parameter.
   (def- js-encoders ((ps (list sp/ParamSpec)) (i i64) (j i64) (node-p bool) (acc (list str))) -> str
@@ -550,10 +598,30 @@
       "  return w.b.slice(0, w.n);\n"
       "}\n"))
 
+  ;; The one read of a record field whose name Object.prototype also carries.
+  ;; Walking descriptors doesn't run an accessor, and the read at the end is
+  ;; still the field's only one, so prototype data and getters keep working.
+  ;; A realm's Object.prototype is the null-prototype object its own Object
+  ;; constructor points back at, which is what makes a cross-realm record's
+  ;; missing optional read as absent rather than as that realm's built-in.
+  (def- js-builtin-helper () -> str
+    (cat
+      "function __amDField(v, name) {\n"
+      "  for (let o = v; o !== null; o = Object.getPrototypeOf(o)) {\n"
+      "    if (Object.getOwnPropertyDescriptor(o, name)) {\n"
+      "      const c = Object.getPrototypeOf(o) === null ? Object.getOwnPropertyDescriptor(o, \"constructor\") : undefined;\n"
+      "      if (c && typeof c.value === \"function\" && c.value.prototype === o) return undefined;\n"
+      "      return v[name];\n"
+      "    }\n"
+      "  }\n"
+      "  return undefined;\n"
+      "}\n"))
+
   ;; Generated JavaScript data code for node-p's routing, whole.
   (def- js-runtime ((spec sp/SliceSpec) (node-p bool)) -> str
     (let ((fs (sp/slicespec-exports spec)))
-      (cat (js-helpers-p1) (js-helpers-p2) (js-match-helper) (js-exports fs 0 node-p nil)
+      (cat (js-helpers-p1) (js-helpers-p2) (if (exports-builtin-p fs node-p) (js-builtin-helper) "")
+           (js-match-helper) (js-exports fs 0 node-p nil)
            "const __amDWraps = {" (wrap-entries fs 0 "__amDW" node-p nil) "};\n"
            "function __amDWrap(fn, name) { return __amDWraps[name](fn); }\n\n")))
 

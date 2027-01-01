@@ -8,6 +8,7 @@
   (import am_spec :as sp)
   (import am_build :as bld)
   (import am_verify :as vrf)
+  (import am_data_bridge :as db)
 
   ;; Asserts ok, printing the same pass or fail line the main suite uses.
   (def- chk ((ok bool) (label str)) -> bool !io
@@ -433,9 +434,49 @@
       "(def utf8_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
       "  (return (call-leaf copy-out tape out)))\n"))
 
+  ;; Shared data test kernels, part 6: internal-looking fields and mutable views.
+  (def- kernel-p6 () -> str
+    (cat
+      "\n"
+      ";; Returns a record whose fields are named like array and object internals.\n"
+      "(def internals_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Returns required built-in-named fields unchanged.\n"
+      "(def req_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; Fills a mutable byte view with sevens and answers its length.\n"
+      "(def fill_u8 ((b (slice u8 mut))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i (len b)) (put! b i 7) (set! i (+ i 1)))\n"
+      "    (return (len b))))\n"
+      "\n"
+      ";; Fills a mutable f32 view with sevens and answers its length.\n"
+      "(def fill_f32 ((b (slice f32 mut))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i (len b)) (put-f32! b i (f64->f32 7.0)) (set! i (+ i 1)))\n"
+      "    (return (len b))))\n"
+      "\n"
+      ";; Fills a mutable f64 view with sevens and answers its length.\n"
+      "(def fill_f64 ((b (slice f64 mut))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i (len b)) (put-f64! b i 7.0) (set! i (+ i 1)))\n"
+      "    (return (len b))))\n"
+      "\n"
+      ";; Fills a mutable i64 view with sevens and answers its length.\n"
+      "(def fill_i64 ((b (ptr i64 mut)) (n i64)) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i n) (ptr-put-i64! b i 7) (set! i (+ i 1)))\n"
+      "    (return n)))\n"
+      "\n"
+      ";; Lengths of a mutable f32 view and the immutable one beside it.\n"
+      "(def pair_f32 ((a (slice f32 mut)) (b (slice f32))) -> i64\n"
+      "  (return (+ (* (len a) 1000) (len b))))\n"))
+
   ;; Shared data test kernels, whole.
   (def- kernel () -> str
-    (cat (kernel-p1) (kernel-p2) (kernel-p3) (kernel-p4) (kernel-p5)))
+    (cat (kernel-p1) (kernel-p2) (kernel-p3) (kernel-p4) (kernel-p5) (kernel-p6)))
 
   ;; Python data checks, part 1.
   (def- py-checks-p1 () -> str
@@ -802,7 +843,14 @@
       "            return None\n"
       "        return super().__getitem__(key)\n"
       "assert m.view_len_rec(ba, Clearing(breaks=True, gfm=False)) == 6\n"
-      "assert len(ba) == 6 and seen == [\"pinned\"], seen\n"))
+      "assert len(ba) == 6 and seen == [\"pinned\"], seen\n"
+      "# Internal-looking names are ordinary dict keys, missing optionals included.\n"
+      "_req = \"length buffer byteLength byteOffset BYTES_PER_ELEMENT name index input indices prototype then groups slice set fill subarray\".split()\n"
+      "_opt = \"constructor toString valueOf hasOwnProperty toLocaleString isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__\".split()\n"
+      "_bare = {n: i + 1 for i, n in enumerate(_req)}; _bare[\"span\"] = {\"length\": 3}\n"
+      "_want = dict(_bare, span={\"length\": 3, \"constructor\": None, \"toString\": None}, **{n: None for n in _opt})\n"
+      "assert m.internals_echo(_bare) == _want\n"
+      "assert m.req_echo({\"constructor\": 1, \"toString\": 2, \"valueOf\": 3}) == {\"constructor\": 1, \"toString\": 2, \"valueOf\": 3}\n"))
 
   ;; Python data checks, whole.
   (def- py-checks () -> str
@@ -1185,9 +1233,121 @@
       "  assert.deepStrictEqual(m.maybe_bytes(gone), new Uint8Array(0), label);\n"
       "  assert.strictEqual(m.view_len(gone, [0, \"x\"]), 0, label);\n"))
 
+  ;; Node and Wasm data checks, part 4: internal-looking names and caller views.
+  ;; It sits inside check(), so both routes answer for it.
+  (def- js-checks-p4 () -> str
+    (cat
+      "  // A record may name its fields like array, view, match, and object\n"
+      "  // internals. Present values cross as data, and a missing optional whose\n"
+      "  // name Object.prototype carries stays absent in either realm, while\n"
+      "  // prototype data and an accessor of the caller's own still supply it once.\n"
+      "  const vm = require(\"vm\");\n"
+      "  const REQ = \"length buffer byteLength byteOffset BYTES_PER_ELEMENT name index input indices prototype then groups slice set fill subarray\".split(\" \");\n"
+      "  const OPT = \"constructor toString valueOf hasOwnProperty toLocaleString isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__\".split(\" \");\n"
+      "  const full = {span: {length: 3, constructor: 4, toString: 5}};\n"
+      "  [...REQ, ...OPT].forEach((n, i) => full[n] = i + 1);\n"
+      "  assert.deepStrictEqual(m.internals_echo(full), full, label);\n"
+      "  const bare = {span: {length: 3}}; REQ.forEach((n, i) => bare[n] = i + 1);\n"
+      "  const want = {...bare, span: {length: 3, constructor: null, toString: null}};\n"
+      "  OPT.forEach((n) => want[n] = null);\n"
+      "  assert.deepStrictEqual(m.internals_echo(bare), want, label);\n"
+      "  assert.deepStrictEqual(m.internals_echo(vm.runInNewContext(\"(\" + JSON.stringify(bare) + \")\")), want, label);\n"
+      "  let fieldReads = 0; const fieldProto = {valueOf: 42};\n"
+      "  Object.defineProperty(fieldProto, \"toString\", {get() { fieldReads++; return 41; }});\n"
+      "  const via = Object.create(fieldProto); Object.assign(via, bare);\n"
+      "  const viaOut = m.internals_echo(via);\n"
+      "  assert.deepStrictEqual([viaOut.toString, viaOut.valueOf, viaOut.constructor, fieldReads], [41, 42, null, 1], label);\n"
+      "  const nullProto = Object.create(null); nullProto.constructor = 43;\n"
+      "  const viaNull = Object.create(nullProto); Object.assign(viaNull, bare);\n"
+      "  assert.strictEqual(m.internals_echo(viaNull).constructor, 43, label);\n"
+      "  assert.throws(() => m.req_echo({toString: 1, valueOf: 2}), /v\\.constructor: missing field/, label);\n"
+      "  assert.deepStrictEqual(m.req_echo({constructor: 1, toString: 2, valueOf: 3}),\n"
+      "                         {constructor: 1, toString: 2, valueOf: 3}, label);\n"
+      "  // No method or accessor a caller wrote on a view runs to copy it in or\n"
+      "  // write it back. A subclass may give set a domain meaning (a Vec3 taking\n"
+      "  // three numbers), a plain view may carry an own one, and either may lie\n"
+      "  // about its extent or name; the kernel's sevens land all the same, at an\n"
+      "  // offset included, on the addon and on Wasm alike.\n"
+      "  const taProto = Object.getPrototypeOf(Uint8Array.prototype);\n"
+      "  const taBuffer = Object.getOwnPropertyDescriptor(taProto, \"buffer\").get;\n"
+      "  const taOff = Object.getOwnPropertyDescriptor(taProto, \"byteOffset\").get;\n"
+      "  for (const [Base, fn, init, seven] of [[Uint8Array, \"fill_u8\", [1, 2, 3], 7],\n"
+      "      [Float32Array, \"fill_f32\", [1, 2, 3], 7], [Float64Array, \"fill_f64\", [1, 2, 3], 7],\n"
+      "      [BigInt64Array, \"fill_i64\", [1n, 2n, 3n], 7n]]) {\n"
+      "    let trace = [];\n"
+      "    class V extends Base {\n"
+      "      get length() { trace.push(\"length\"); return 999; }\n"
+      "      get buffer() { trace.push(\"buffer\"); return new ArrayBuffer(0); }\n"
+      "      get byteLength() { trace.push(\"byteLength\"); return 999; }\n"
+      "      get byteOffset() { trace.push(\"byteOffset\"); return 0; }\n"
+      "      get [Symbol.toStringTag]() { trace.push(\"tag\"); return \"Nope\"; }\n"
+      "      get [Symbol.iterator]() { trace.push(\"iterator\"); return function* () {}; }\n"
+      "      set() { trace.push(\"set\"); } fill() { trace.push(\"fill\"); }\n"
+      "      slice() { trace.push(\"slice\"); } subarray() { trace.push(\"subarray\"); }\n"
+      "    }\n"
+      "    const got = (v) => Array.from(new Base(taBuffer.call(v), taOff.call(v), 3));\n"
+      "    const v = new V(init);\n"
+      "    Object.defineProperty(v, \"constructor\", {get() { trace.push(\"constructor\"); return Base; }});\n"
+      "    Object.defineProperty(v, \"length\", {get() { trace.push(\"own-length\"); return 999; }});\n"
+      "    trace = [];\n"
+      "    assert.strictEqual(m[fn](v), 3, label + fn);\n"
+      "    assert.deepStrictEqual([got(v), trace], [[seven, seven, seven], []], label + fn);\n"
+      "    const own = new Base(init); own.set = () => trace.push(\"own-set\");\n"
+      "    assert.strictEqual(m[fn](own), 3, label + fn);\n"
+      "    assert.deepStrictEqual([got(own), trace], [[seven, seven, seven], []], label + fn);\n"
+      "    const buf = new ArrayBuffer(Base.BYTES_PER_ELEMENT * 6);\n"
+      "    const plain = new Base(buf); plain.set(init, 2);\n"
+      "    assert.strictEqual(m[fn](new V(buf, Base.BYTES_PER_ELEMENT * 2, 3)), 3, label + fn);\n"
+      "    const zero = seven - seven;\n"
+      "    assert.deepStrictEqual([Array.from(plain), trace], [[zero, zero, seven, seven, seven, zero], []], label + fn);\n"
+      "  }\n"
+      "  // Bytes fields take the same care, in a record and on their own.\n"
+      "  let rawTrace = [];\n"
+      "  class Raw extends Uint8Array {\n"
+      "    get length() { rawTrace.push(\"length\"); return 999; }\n"
+      "    get buffer() { rawTrace.push(\"buffer\"); return new ArrayBuffer(0); }\n"
+      "    get byteLength() { rawTrace.push(\"byteLength\"); return 999; }\n"
+      "    get [Symbol.toStringTag]() { rawTrace.push(\"tag\"); return \"Nope\"; }\n"
+      "    get [Symbol.iterator]() { rawTrace.push(\"iterator\"); return function* () {}; }\n"
+      "    set() { rawTrace.push(\"set\"); } slice() { rawTrace.push(\"slice\"); }\n"
+      "    subarray() { rawTrace.push(\"subarray\"); }\n"
+      "  }\n"
+      "  const raw = new Raw([9, 8, 7]);\n"
+      "  Object.defineProperty(raw, \"constructor\", {get() { rawTrace.push(\"constructor\"); return Uint8Array; }});\n"
+      "  rawTrace = [];\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(raw), Uint8Array.from([9, 8, 7]), label);\n"
+      "  assert.deepStrictEqual(m.entry_dict_echo({op: 1, raw, span: [0, 1], ok: true, score: 0, text: null}).raw,\n"
+      "                         Uint8Array.from([9, 8, 7]), label);\n"
+      "  assert.deepStrictEqual(rawTrace, [], label);\n"
+      "  // Wasm refuses a shared buffer wherever a mutable slice is in the call,\n"
+      "  // whichever realm made it and whatever tag it claims, while a plain\n"
+      "  // cross-realm or resizable buffer still works. Node accepts shared views,\n"
+      "  // unchanged, and a shared bytes field with no mutable slice copies fine.\n"
+      "  const spoof = (b, tag) => { Object.defineProperty(b, Symbol.toStringTag, {value: tag}); return b; };\n"
+      "  const shared = [() => new SharedArrayBuffer(16), () => new SharedArrayBuffer(16, {maxByteLength: 32}),\n"
+      "    () => vm.runInNewContext(\"new SharedArrayBuffer(16)\"),\n"
+      "    () => vm.runInNewContext(\"new SharedArrayBuffer(16, {maxByteLength: 32})\"),\n"
+      "    () => spoof(new SharedArrayBuffer(16), \"ArrayBuffer\")];\n"
+      "  const unshared = [() => vm.runInNewContext(\"new ArrayBuffer(16)\"),\n"
+      "    () => vm.runInNewContext(\"new ArrayBuffer(16, {maxByteLength: 32})\"),\n"
+      "    () => spoof(new ArrayBuffer(16), \"SharedArrayBuffer\")];\n"
+      "  const mutCalls = (make) => [() => m.fill_u8(new Uint8Array(make(), 0, 4)),\n"
+      "    () => m.fill_f32(new Float32Array(make(), 0, 2)), () => m.fill_f64(new Float64Array(make(), 0, 2)),\n"
+      "    () => m.fill_i64(new BigInt64Array(make(), 0, 2)),\n"
+      "    () => m.view_pair(new Uint8Array(2), new Uint8Array(make(), 0, 4), [0, \"x\"]),\n"
+      "    () => m.pair_f32(new Float32Array(2), new Float32Array(make(), 0, 2))];\n"
+      "  for (const make of shared) for (const fn of mutCalls(make))\n"
+      "    if (label === \"wasm\") assert.throws(fn, /SharedArrayBuffer views are not permitted/, label); else fn();\n"
+      "  for (const make of unshared) for (const fn of mutCalls(make)) fn();\n"
+      "  assert.strictEqual(m.fill_u8(vm.runInNewContext(\"new Uint8Array([1, 2, 3, 4])\")), 4, label);\n"
+      "  const crossShared = () => m.fill_u8(vm.runInNewContext(\"new Uint8Array(new SharedArrayBuffer(4))\"));\n"
+      "  if (label === \"wasm\") assert.throws(crossShared, RangeError, label); else assert.strictEqual(crossShared(), 4, label);\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(new Uint8Array(vm.runInNewContext(\"new SharedArrayBuffer(4)\"))),\n"
+      "                         new Uint8Array(4), label);\n"))
+
   ;; Node and Wasm data checks, whole.
   (def- js-checks () -> str
-    (cat (js-checks-p1) (js-checks-p3) (js-checks-p2)))
+    (cat (js-checks-p1) (js-checks-p3) (js-checks-p4) (js-checks-p2)))
 
   ;; Python verify reference, part 1.
   (def- py-ref-p1 () -> str
@@ -1217,7 +1377,9 @@
       "def maybe_diff(v):\n"
       "    return v\n"
       "def depth_of(t):\n"
-      "    return t[\"depth\"]\n"))
+      "    return t[\"depth\"]\n"
+      "def internals_echo(v):\n"
+      "    return dict(v, span=dict(v[\"span\"]))\n"))
 
   ;; Python verify reference, whole.
   (def- py-ref () -> str
@@ -1244,7 +1406,8 @@
       "function entry_echo(v) { return v; }\n"
       "function maybe_diff(v) { return v; }\n"
       "function depth_of(t) { return t.depth; }\n"
-      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token, diffs_echo, entry_echo, maybe_diff, depth_of};\n"))
+      "function internals_echo(v) { return {...v, span: {...v.span}}; }\n"
+      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token, diffs_echo, entry_echo, maybe_diff, depth_of, internals_echo};\n"))
 
   ;; JavaScript verify reference, whole.
   (def- js-ref () -> str
@@ -1270,10 +1433,15 @@
   (def- entry-dict-schema () -> str
     "(record Entry (op i64) (raw bytes) (span (tuple Span (lo i64) (hi i64))) (ok bool) (score f64) (text (optional str)))")
 
+  ;; Fields named like array, view, match, and object internals, with a nested
+  ;; record repeating two of them. The 27 flat names are what verify cycles.
+  (def- internals-schema () -> str
+    "(record Internals (\"length\" i64) (\"buffer\" i64) (\"byteLength\" i64) (\"byteOffset\" i64) (\"BYTES_PER_ELEMENT\" i64) (\"name\" i64) (\"index\" i64) (\"input\" i64) (\"indices\" i64) (\"prototype\" i64) (\"then\" i64) (\"groups\" i64) (\"slice\" i64) (\"set\" i64) (\"fill\" i64) (\"subarray\" i64) (\"constructor\" (optional i64)) (\"toString\" (optional i64)) (\"valueOf\" (optional i64)) (\"hasOwnProperty\" (optional i64)) (\"toLocaleString\" (optional i64)) (\"isPrototypeOf\" (optional i64)) (\"propertyIsEnumerable\" (optional i64)) (\"__defineGetter__\" (optional i64)) (\"__defineSetter__\" (optional i64)) (\"__lookupGetter__\" (optional i64)) (\"__lookupSetter__\" (optional i64)) (span (record Span (length i64) (\"constructor\" (optional i64)) (\"toString\" (optional i64)))))")
+
   ;; Manifest for the shared data kernels, with a fallback on the native targets.
   (def- spec-text ((name str) (tgt str)) -> str
     (let ((tok (token-schema)) (toks (tokens-schema)) (diff (diff-schema))
-          (entry (entry-schema)) (entryd (entry-dict-schema)))
+          (entry (entry-schema)) (entryd (entry-dict-schema)) (ints (internals-schema)))
       (cat "(migrate-slice\n"
            "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
            "  (host-module \"" name "\")\n"
@@ -1281,7 +1449,7 @@
              ((equal tgt "wasm") "")
              ((equal tgt "node") "  (fallback-module \"./data_ref.js\") (fallback-env \"DATA_FALLBACK\")\n")
              (t "  (fallback-module \"data_ref\") (fallback-env \"DATA_FALLBACK\")\n"))
-           "  (opt \"-O2\") (verify-ir t) (exports\n"
+           "  (allow-fp-simd t) (opt \"-O2\") (verify-ir t) (exports\n"
            "    (fn \"first_line\" (params (src substr)) (return str-out))\n"
            "    (fn \"first_line_str\" (params (src str)) (return str-out))\n"
            "    (fn \"newline_codepoint\" (params (src substr)) (return i64))\n"
@@ -1321,16 +1489,24 @@
            "    (fn \"order3\" (params (xs str-list) (diff " diff ") (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return " diff "))\n"
            "    (fn \"view_fill\" (params (b mut-bytes) (diff " diff ")) (return i64))\n"
            "    (fn \"view_pair\" (params (b mut-bytes) (c bytes) (diff " diff ")) (return i64))\n"
-           "    (fn \"utf8_echo\" (params (v (optional bytes))) (return (optional str)))))\n")))
+           "    (fn \"utf8_echo\" (params (v (optional bytes))) (return (optional str)))\n"
+           "    (fn \"internals_echo\" (params (v " ints ")) (return " ints "))\n"
+           "    (fn \"req_echo\" (params (v (record Req (\"constructor\" i64) (\"toString\" i64) (\"valueOf\" i64)))) (return (record Req (\"constructor\" i64) (\"toString\" i64) (\"valueOf\" i64))))\n"
+           "    (fn \"fill_u8\" (params (b mut-bytes)) (return i64))\n"
+           "    (fn \"fill_f32\" (params (b mut-f32-slice)) (return i64))\n"
+           "    (fn \"fill_f64\" (params (b mut-f64-slice)) (return i64))\n"
+           "    (fn \"fill_i64\" (params (b mut-i64-slice)) (return i64))\n"
+           "    (fn \"pair_f32\" (params (a mut-f32-slice) (b f32-slice)) (return i64))))\n")))
 
   ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
   (def- verify-spec-text ((name str) (tgt str)) -> str
-    (let ((tok (token-schema)) (toks (tokens-schema)) (diff (diff-schema)) (entry (entry-schema)))
+    (let ((tok (token-schema)) (toks (tokens-schema)) (diff (diff-schema)) (entry (entry-schema))
+          (ints (internals-schema)))
       (cat "(migrate-slice\n"
            "  (name \"" name "\") (target " tgt ") (mode alien-s) (source \"kernels.als\")\n"
            "  (host-module \"" name "\")\n"
            (if (equal tgt "wasm") "" "  (fallback-env \"DATA_FALLBACK\")\n")
-           "  (opt \"-O2\") (verify-ir t) (exports\n"
+           "  (allow-fp-simd t) (opt \"-O2\") (verify-ir t) (exports\n"
            "    (fn \"first_line\" (params (src substr)) (return str-out))\n"
            "    (fn \"token_bump\" (params (tok " tok ") (by i64)) (return " tok "))\n"
            "    (fn \"tokens_bump\" (params (toks " toks ") (by i64)) (return " toks "))\n"
@@ -1341,7 +1517,8 @@
            "    (fn \"entry_echo\" (params (v " entry ")) (return " entry "))\n"
            "    (fn \"maybe_diff\" (params (v (optional " diff "))) (return (optional " diff ")))\n"
            "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))\n"
-           "    (fn \"depth_of\" (params (t (record D (depth i64)))) (return i64))))\n")))
+           "    (fn \"depth_of\" (params (t (record D (depth i64)))) (return i64))\n"
+           "    (fn \"internals_echo\" (params (v " ints ")) (return " ints "))))\n")))
 
   ;; A fallback that answers in the public signature, so the wrapper must not touch it.
   (def- fallback-py () -> str
@@ -1353,7 +1530,8 @@
          "diffs_echo = diff_echo = entry_echo = entry_dict_echo = entry_tape = dict_tape = _none\n"
          "maybe_diff = frame_tuple_score = bad_entry = bad_list = maybe_bytes = _none\n"
          "view_len = view_sum = view_len_list = view_len_mut = view_len_rec = _none\n"
-         "mixed_order = mixed_order2 = order3 = utf8_echo = view_fill = view_pair = _none\n"))
+         "mixed_order = mixed_order2 = order3 = utf8_echo = view_fill = view_pair = _none\n"
+         "internals_echo = req_echo = fill_u8 = fill_f32 = fill_f64 = fill_i64 = pair_f32 = _none\n"))
 
   ;; The Node fallback, in the same public signature.
   (def- fallback-js () -> str
@@ -1364,7 +1542,78 @@
          "  maybe_count: none, frame_score: none, match_info: none, match_group: none,\n"
          "  match_span: none, match_name: none, space_token: none, spilled: none, bad_data: none,\n"
          "  diffs_echo: none, diff_echo: none, entry_echo: none, entry_dict_echo: none,\n"
-         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none, maybe_bytes: none};\n"))
+         "  entry_tape: none, dict_tape: none, maybe_diff: none, frame_tuple_score: none, bad_entry: none, bad_list: none, maybe_bytes: none,\n"
+         "  internals_echo: none, req_echo: none, fill_u8: none, fill_f32: none, fill_f64: none,\n"
+         "  fill_i64: none, pair_f32: none};\n"))
+
+  ;; Generated JavaScript codec for one input schema on tgt, or "" when it won't parse.
+  (def- runtime-for ((tgt str) (schema str)) -> str !try
+    (let ((r (sp/parse-slice-spec
+               (cat "(migrate-slice (name \"d\") (target " tgt ") (mode alien-s) (source \"x.als\") "
+                    "(exports (fn \"f\" (params (t " schema ")) (return i64))))"))))
+      (if (at r 0)
+        (if (equal tgt "node") (db/node-js-data-runtime (at r 1)) (db/js-data-runtime (at r 1)))
+        "")))
+
+  ;; True when both JavaScript runtimes carry the built-in field helper exactly
+  ;; where an input record needs it, nested and listed records included.
+  (def- builtin-helper-p () -> bool !try
+    (let ((need (list "(record R (\"constructor\" (optional i64)))"
+                      "(tuple T (x (record R (\"constructor\" (optional i64)))))"
+                      "(record-list R (\"toString\" (optional i64)))"
+                      "(optional (record R (\"valueOf\" (optional i64))))"))
+          (plain (list (token-schema)
+                       "(tuple T (\"constructor\" i64) (\"toString\" i64))")))
+      (and (builtin-runtimes-p need t) (builtin-runtimes-p plain nil))))
+
+  ;; True when every schema's Node and Wasm codecs agree with want about the helper.
+  ;; Schemas that don't need it keep the code they had, which is why this checks
+  ;; absence as well as presence: ordinary records shouldn't carry a dead helper.
+  (def- builtin-runtimes-p ((schemas (list str)) (want bool)) -> bool !try
+    (or (null schemas)
+        (and (equal (s/contains (runtime-for "node" (car schemas)) "__amDField") want)
+             (equal (s/contains (runtime-for "wasm" (car schemas)) "__amDField") want)
+             (builtin-runtimes-p (cdr schemas) want))))
+
+  ;; Verify against references that are wrong on one internal-looking field per
+  ;; call, cycling the 27 flat names. Five edge cases and 22 seeded ones make
+  ;; one call per name, so the count itself has to be 27: a driver that skipped
+  ;; any name, or crashed stringifying a record with numeric toString and
+  ;; valueOf fields, can't hide behind the names it did catch. Returns are
+  ;; wrong first, then the argument the reference mutated, then length's type
+  ;; and a view whose own length accessor throws.
+  (def- internals-verify ((nd str) (sp-vn sp/SliceSpec) (sp-vw sp/SliceSpec)
+                          (d str) (vn-out str) (vw-out str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+    (let* ((names "const NAMES = \"length buffer byteLength byteOffset BYTES_PER_ELEMENT name index input indices prototype then groups slice set fill subarray constructor toString valueOf hasOwnProperty toLocaleString isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__\".split(\" \"); let _n = 0;\n")
+           (_wr (sh/write-atomic (sh/path-join d "bad_internals_ret.js")
+                  (cat (js-ref) names
+                       "module.exports.internals_echo = (v) => { const o = {...v, span: {...v.span}}; o[NAMES[_n++ % NAMES.length]] = 999999; return o; };\n") nil))
+           (_wa (sh/write-atomic (sh/path-join d "bad_internals_arg.js")
+                  (cat (js-ref) names
+                       "module.exports.internals_echo = (v) => { const o = {...v, span: {...v.span}}; v[NAMES[_n++ % NAMES.length]] = 999999; return o; };\n") nil))
+           (_wt (sh/write-atomic (sh/path-join d "bad_internals_type.js")
+                  (cat (js-ref)
+                       "module.exports.internals_echo = (v) => ({...v, span: {...v.span}, length: \"999\"});\n") nil))
+           (_wv (sh/write-atomic (sh/path-join d "bad_view_length.js")
+                  (cat (js-ref)
+                       "module.exports.entry_echo = (v) => { const o = v.slice(); const b = new Uint8Array(v[1]); "
+                       "Object.defineProperty(b, \"length\", {get() { throw new Error(\"length ran\"); }}); o[1] = b; return o; };\n") nil))
+           (r-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_internals_ret" 22))
+           (r-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_internals_ret" 22))
+           (a-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_internals_arg" 22))
+           (a-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_internals_arg" 22))
+           (t-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_internals_type" 0))
+           (t-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_internals_type" 0))
+           (v-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_view_length" 0))
+           (v-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_view_length" 0))
+           (exact "differential verification found 27 mismatch(es)"))
+      (vec (and (equal (at r-nd 1) exact) (equal (at r-wm 1) exact)
+                (equal (at a-nd 1) exact) (equal (at a-wm 1) exact)
+                (s/contains (at t-nd 1) "mismatch") (s/contains (at t-wm 1) "mismatch")
+                (s/contains (at v-nd 1) "mismatch") (s/contains (at v-wm 1) "mismatch"))
+           (cat (at r-nd 1) " / " (at r-wm 1) " / " (at a-nd 1) " / " (at a-wm 1)
+                " / " (at t-nd 1) " / " (at v-wm 1)))))
 
   ;; Parser checks: the data forms parse, and everything past the scope fails by name.
   (def- spec-checks () -> bool (!io !try)
@@ -1426,7 +1675,8 @@
            (chk (and (not (at proto 0)) (not (at dup 0)) (not (at collide 0))
                      (not (at bare 0)) (not (at mut 0)) (not (at lib 0)) (not (at cust 0)))
                 "data spec: unsafe fields, collisions, mutable buffers, alien-lib, and custom-als fail")
-           (chk (at mixed 0) "data spec: quoted mixed-case and keyword field names parse")
+           (chk (and (at mixed 0) (builtin-helper-p))
+                "data spec: quoted mixed-case and keyword field names parse, and only schemas with a built-in-named record field carry its helper")
            (chk (and (at tup 0) (at rec 0)
                      (equal (sp/paramspec-ty (car (sp/fnspec-params tup-fn))) "record-list")
                      (equal (sp/fnspec-ret tup-fn) "optional"))
@@ -1502,6 +1752,7 @@
                (v-cls-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_class" 0))
                (v-buf-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_buffer" 0))
                (v-buf-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_buffer" 0))
+               (v-ints (internals-verify nd sp-vn sp-vw d vn-out vw-out))
                (sp-full (at (sp/parse-slice-spec (spec-text "data_py" "python")) 1))
                (v-match (vrf/run-diff-fuzz py sp-full py-out d "data_ref" 5))
                (pyi (sh/read-file-or (sh/path-join py-out "data_py.pyi") ""))
@@ -1537,6 +1788,10 @@
                          "doesn't pass as the plain value the boundary returns "
                          (at v-py 1) " / " (at v-nd 1) " / " (at v-wm 1)
                          " bad: " (at v-bad-py 1) " / " (at v-bad-nd 1) " / " (at v-bad-wm 1)))
+               (chk (at v-ints 0)
+                    (cat "data verify: every internal-looking record field is compared by name, "
+                         "wrong returns and mutated arguments alike, and a lying view length "
+                         "is a mismatch rather than a crash " (at v-ints 1)))
                (chk (and (not (at v-match 0)) (s/contains (at v-match 1) "does not know the caller's regex"))
                     "data verify: a match export is refused by name, since its regex is the caller's")
                (chk (and (s/contains pyi "src_start: int") (s/contains pyi "re.Match[str] | None")
