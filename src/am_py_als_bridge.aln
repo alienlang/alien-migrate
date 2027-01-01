@@ -975,8 +975,12 @@
                      a6))
            (a8 (emit-init-methods nfn 0 a7))
            (dsz (pdc/py-state-size spec))
-           (a9 (cons (cat "  (put-u64! am_g_moddef 0 1)\n"
-                          "  (put-u64! am_g_moddef 40 (load-u64 am_g_ptrs 0))\n"
+           ;; Word 0 carries the definition's reference count, and CPython initializes
+           ;; it on the first pass, so the bridge must not write it here. A module that
+           ;; carries state can be initialized again in one process, and resetting the
+           ;; count on the second pass left CPython 3.11 freeing the static definition
+           ;; at shutdown.
+           (a9 (cons (cat "  (put-u64! am_g_moddef 40 (load-u64 am_g_ptrs 0))\n"
                           "  (put-u64! am_g_moddef 48 (load-u64 am_g_ptrs 8))\n"
                           "  (put-u64! am_g_moddef 56 " (if (fx= dsz 0) "-1" (str dsz)) ")\n"
                           "  (put-u64! am_g_moddef 64 (load-u64 am_g_ptrs 16))\n"
