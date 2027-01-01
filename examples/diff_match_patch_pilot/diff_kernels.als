@@ -285,12 +285,28 @@
     (call-leaf set-list-n s list (+ n 1))
     (return n)))
 
-;; Copies record j of a list over record i of the same list, field by field.
-(def- move-rec ((s (slice u8 mut)) (list i64) (i i64) (j i64)) -> i64
-  (let ((f i64 0))
-    (while (< f 5)
-      (call-leaf set-rec-f s list i f (call-leaf rec s list j f))
-      (set! f (+ f 1))))
+;; Moves count records of a list from j to i as bytes, in the direction an
+;; overlapping move needs. Cleanup passes delete and insert in the middle of lists
+;; with thousands of records, the way a Python list does, so field-by-field record
+;; copies would measure this helper rather than the boundary.
+(def- move-records ((s (slice u8 mut)) (list i64) (i i64) (j i64) (count i64)) -> i64
+  (let* ((base i64 (call-leaf gw s (+ 11 list)))
+         (dst i64 (+ base (* 20 i))) (src i64 (+ base (* 20 j))) (n i64 (* 20 count)))
+    (if (< dst src)
+      (let ((k i64 0))
+        (while (<= (+ k 8) n)
+          (put-u64! s (+ dst k) (load-u64 s (+ src k)))
+          (set! k (+ k 8)))
+        (while (< k n)
+          (put! s (+ dst k) (at s (+ src k)))
+          (set! k (+ k 1))))
+      (let ((k i64 n))
+        (while (>= k 8)
+          (set! k (- k 8))
+          (put-u64! s (+ dst k) (load-u64 s (+ src k))))
+        (while (> k 0)
+          (set! k (- k 1))
+          (put! s (+ dst k) (at s (+ src k)))))))
   (return i))
 
 ;; Inserts a record at i, shifting the rest up in the order that doesn't overwrite it.
@@ -299,29 +315,22 @@
   (let ((n i64 (call-leaf list-n s list)))
     (if (>= n (call-leaf gw s 22))
       (progn (call-leaf sw s 29 2) (return -1)))
-    (let ((k i64 n))
-      (while (> k i)
-        (call-leaf move-rec s list k (- k 1))
-        (set! k (- k 1))))
+    (call-leaf move-records s list (+ i 1) i (- n i))
     (call-leaf set-rec s list i op alo ahi blo bhi)
     (call-leaf set-list-n s list (+ n 1))
     (return i)))
 
 ;; Deletes record i, shifting the rest down over it.
 (def- delete-rec ((s (slice u8 mut)) (list i64) (i i64)) -> i64
-  (let ((n i64 (call-leaf list-n s list)) (k i64 i))
-    (while (< (+ k 1) n)
-      (call-leaf move-rec s list k (+ k 1))
-      (set! k (+ k 1)))
+  (let ((n i64 (call-leaf list-n s list)))
+    (call-leaf move-records s list i (+ i 1) (- (- n i) 1))
     (call-leaf set-list-n s list (- n 1))
     (return i)))
 
 ;; Deletes count records starting at i in one shift, as a Python slice assignment does.
 (def- delete-range ((s (slice u8 mut)) (list i64) (i i64) (count i64)) -> i64
-  (let ((n i64 (call-leaf list-n s list)) (k i64 i))
-    (while (< (+ k count) n)
-      (call-leaf move-rec s list k (+ k count))
-      (set! k (+ k 1)))
+  (let ((n i64 (call-leaf list-n s list)))
+    (call-leaf move-records s list i (+ i count) (- (- n i) count))
     (call-leaf set-list-n s list (- n count))
     (return i)))
 
