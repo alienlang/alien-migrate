@@ -1,17 +1,19 @@
 # markedjs/marked pilot
 
-This pilot migrates marked's Wave 0 and Wave 1 nodes that the generated
-Node ABI can express, collapses the `findAutolinkEnd` seam, and measures
-each stage end to end through Node. The full report, including every node
+This pilot migrates the marked nodes the generated Node ABI can express,
+from the first Wave 0 and Wave 1 helpers through substring ranges, flat
+tokens, and host-run regex matches, and measures each stage end to end
+through Node. The data stage runs at 0.10x on a 79 KB document, so don't
+read it as a speed recommendation. The full report, including every node
 that didn't migrate and why, is in
 [docs/pilot-marked.md](../../docs/pilot-marked.md).
 
 Nothing upstream is vendored here. The runner fetches marked at commit
-`91c6660ed7171f2170a164c160dc848feb71411a`, scans it, builds
-`marked_helpers.als` through the generated Node-API bridge, and stages
-baseline, Wave 0, chatty Wave 1, and collapsed trees in the output
-directory. You'll need Node 22 or newer for built-in TypeScript type
-stripping.
+`91c6660ed7171f2170a164c160dc848feb71411a`, scans and plans it with the
+ledger, builds `marked_helpers.als` through the generated Node-API bridge,
+and stages baseline, Wave 0, chatty Wave 1, collapsed, ranges, and data
+trees in the output directory. You'll need Node 22.18 or a later 22 for
+built-in TypeScript type stripping by default.
 
 ```sh
 alien-run --lib-dir "$ALIEN_DIR/lib" --lib-dir src --lib-dir examples/marked_pilot \

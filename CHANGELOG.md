@@ -4,6 +4,8 @@ All notable changes to `alien-migrate` are documented in this file by date (`Ame
 
 ## Unreleased
 
+- Marked ran again through the data ABI, and it got slower. Substring ranges took the 79 KB document to **0.44x**, while flat tokens, optionals, record lists, and host-run matches took the whole library to **0.10x**, beside **0.50x** in v0.7.0. All six stages passed the same 452 unmodified upstream tests, because correctness wasn't the problem; thousands of tiny tapes cost more than the string copies they replaced. See `docs/pilot-marked.md`.
+
 ## 2026-12-31
 
 - **v0.7.0 -- Whole call graphs, a migration ledger, string lists and pairs, and real repositories that didn't get faster:**

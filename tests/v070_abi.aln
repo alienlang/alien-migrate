@@ -668,21 +668,55 @@
           (marked-wrappers-loop (cdr lines) (and ok (marked-wrapper-ok line)) (fx+ n 1))
           (marked-wrappers-loop (cdr lines) ok n)))))
 
+  ;; True when text holds every needle, so a stage check can name its shapes.
+  (def- contains-all ((text str) (needles (list str))) -> bool
+    (or (null needles)
+        (and (s/contains text (car needles)) (contains-all text (cdr needles)))))
+
   ;; The marked pilot needs the upstream tree for its real parity probe, so the
-  ;; offline suite pins the wrapper shape that probe exercises: twelve
-  ;; string-taking wrappers, each with its own fallback, and a refusal test
-  ;; narrow enough that other RangeErrors still reach the caller.
+  ;; offline suite pins the wrapper shapes that probe exercises. The twelve
+  ;; historical one-line wrappers keep their own fallbacks, while the ranges
+  ;; and data wrappers are multiline: each native call below sits beside the
+  ;; upstream body it falls back to, the refusal test stays narrow enough that
+  ;; other RangeErrors reach the caller, and a rule the shim cannot clone with
+  ;; the d flag never crosses at all.
   (def- marked-wrapper-checks () -> bool (!io !fs-ro !try)
     (let* ((text (sh/read-file-or "examples/marked_pilot/run_pilot.aln" ""))
            (r (marked-wrappers-loop (s/split-lines text) t 0)))
       (chk (and (at r 0) (fx= (at r 1) 12)
-                (s/contains text "c.charCodeAt(0) > 127")
-                (s/contains text "function __isLoneSurrogateRefusal(e: unknown)")
-                (s/contains text "e instanceof RangeError")
-                (s/contains text "lone UTF-16 surrogate in string argument")
-                (s/contains text "+ REFUSAL +")
-                (s/contains text "'autolink-paren'")
-                (s/contains text "surrogateEq('backtickRunLength'"))
+                (contains-all text
+                  (list "c.charCodeAt(0) > 127"
+                        "function __isLoneSurrogateRefusal(e: unknown)"
+                        "e instanceof RangeError"
+                        "e.message.startsWith('lone UTF-16 surrogate in ')"
+                        "e.message.includes(': lone UTF-16 surrogate in ')"
+                        "+ SHIM +"
+                        "'autolink-paren'"
+                        "surrogateEq('backtickRunLength'"
+                        "first_line_range" "__js_firstLine(src)"
+                        "backtick_run_range" "__js_backtickRunLength(src, pos)"
+                        "find_code_closer_range" "__js_findCodeCloser(src, pos, length)"
+                        "count_unmatched_range" "__js_countUnmatchedClosing(link, end, opening, closing)"
+                        "closes_fence" "__js_closesFence(line, fence, rules)"
+                        "is_list_text" "__js_isListText(text, other, lazyTable)"
+                        "is_ordered_text" "__js_isOrderedText(line, other)"
+                        "expand_indent" "__js_expandIndent(line, column, other)"
+                        "text_token" "__js_tokenizeText(src, rule, escaped)"
+                        "split_cells" "__js_splitCells(tableRow, count)"
+                        "scan_closers" "__js_scanLastPossibleEmStrongDelClosers(src)"
+                        "closer_runs" "__js_buildCloserRunIndex(src)"
+                        "space_token" "this.__js_space(src)"
+                        "hr_token" "this.__js_hr(src)"
+                        "escape_token" "this.__js_escape(src)"
+                        "br_token" "this.__js_br(src)"
+                        "codespan_token" "this.__js_codespan(src)"
+                        "render_codespan" "this.__js_codespan(token)"
+                        "render_checkbox" "this.__js_checkbox(token)"
+                        "render_tablerow" "this.__js_tablerow(token)"
+                        "rule.global || rule.sticky"
+                        "rule.exec !== RegExp.prototype.exec"
+                        "activeCodeCloserHintFrame(this, src)"
+                        "'custom-' + label")))
            "abi marked pilot: every string-taking wrapper falls back on a lone surrogate")))
 
   ;; Parser checks: the new forms parse, and everything past two returns fails by name.
