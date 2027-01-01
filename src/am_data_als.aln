@@ -73,10 +73,30 @@
   (def- node-native-detail-p ((detail str)) -> bool
     (and (fx> (len detail) 0) (node-native-schema-p (decode-schema detail))))
 
-  ;; True when Node's addon should encode p itself. Substrings and matches use the
+  ;; True when p's shape alone belongs in Node's addon. Substrings and matches use the
   ;; JavaScript codec, since its slice and encoder beat the Node-API window and walk.
-  (def node-native-param-p ((p sp/ParamSpec)) -> bool
+  (def- node-native-shape-p ((p sp/ParamSpec)) -> bool
     (node-native-detail-p (sp/paramspec-detail p)))
+
+  ;; True when p is a data parameter the JavaScript wrapper tapes for its shape.
+  (def- node-js-data-p ((p sp/ParamSpec)) -> bool
+    (and (sp/data-param-p (sp/paramspec-ty p)) (not (node-native-shape-p p))))
+
+  ;; True when any parameter in ps is a data shape the wrapper tapes.
+  (def- node-js-data-later-p ((ps (list sp/ParamSpec))) -> bool
+    (cond
+      ((null ps) nil)
+      ((node-js-data-p (car ps)) t)
+      (t (node-js-data-later-p (cdr ps)))))
+
+  ;; True when Node's addon should encode p itself, given the parameters declared after
+  ;; it in rest. A native shape in front of a JavaScript one goes to JavaScript too,
+  ;; because the wrapper tapes its shapes before the addon runs at all: leaving the
+  ;; earlier shape native would read the later record's getters first, and a getter
+  ;; that edits its neighbor would then change the tape Wasm wouldn't change. A native
+  ;; shape with only native or plain parameters after it stays where it measured faster.
+  (def node-native-param-p ((p sp/ParamSpec) (rest (list sp/ParamSpec))) -> bool
+    (and (node-native-shape-p p) (not (node-js-data-later-p rest))))
 
   ;; True when Node's addon should build f's data return itself.
   (def node-native-ret-p ((f sp/FnSpec)) -> bool
@@ -86,15 +106,14 @@
   (def- node-js-params-p ((ps (list sp/ParamSpec))) -> bool
     (cond
       ((null ps) nil)
-      ((and (sp/data-param-p (sp/paramspec-ty (car ps)))
-            (not (node-native-param-p (car ps)))) t)
+      ((node-js-data-p (car ps)) t)
       (t (node-js-params-p (cdr ps)))))
 
   ;; True when any parameter in ps needs Node's native data codec.
   (def- node-native-params-p ((ps (list sp/ParamSpec))) -> bool
     (cond
       ((null ps) nil)
-      ((node-native-param-p (car ps)) t)
+      ((node-native-param-p (car ps) (cdr ps)) t)
       (t (node-native-params-p (cdr ps)))))
 
   ;; True when f needs a JavaScript wrapper for at least one data shape.

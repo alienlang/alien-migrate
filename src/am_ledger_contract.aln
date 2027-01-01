@@ -332,17 +332,65 @@
                         "only around str, bytes, int, bool, float, a fixed tuple, or a flat "
                         "record whose fields are stated"))))))
 
-  ;; Returns the inner annotation of a Python optional form, or "" when a is not one.
-  (def- py-optional-of ((a str)) -> str
+  ;; Splits s0 at top-level bars, keeping every member (empty ones included, so a
+  ;; trailing bar stays malformed) and stepping over nested brackets whole. A bar
+  ;; inside tuple[int | None, str] or an inline object therefore never reaches this
+  ;; level, which is what lets the ordinary pipe spellings draft without letting a
+  ;; wider union hide behind the same split.
+  (def- split-bars-loop ((s0 str) (i i64) (n i64) (depth i64) (start i64) (acc (list str))) -> (list str)
     (cond
-      ((and (s/starts-with a "Optional[") (s/ends-with a "]"))
-       (sub a 9 (fx- (len a) 1)))
-      ((s/ends-with a "|None")
-       (if (fx= (s/index-of a "|") (fx- (len a) 5)) (sub a 0 (fx- (len a) 5)) ""))
-      ((s/starts-with a "None|")
-       (let ((rest (sub a 5 (len a))))
-         (if (fx< (s/index-of rest "|") 0) rest "")))
-      (t "")))
+      ((fx>= i n) (reverse (cons (sub s0 start n) acc)))
+      ((open-byte-p (at s0 i)) (split-bars-loop s0 (fx+ i 1) n (fx+ depth 1) start acc))
+      ((close-byte-p (at s0 i)) (split-bars-loop s0 (fx+ i 1) n (fx- depth 1) start acc))
+      ((and (fx= depth 0) (fx= (at s0 i) 124))
+       (split-bars-loop s0 (fx+ i 1) n depth (fx+ i 1) (cons (sub s0 start i) acc)))
+      (t (split-bars-loop s0 (fx+ i 1) n depth start acc))))
+
+  ;; The members of a's top-level union, or a one-member list when a is not a union.
+  (def- union-members ((a str)) -> (list str)
+    (split-bars-loop a 0 (len a) 0 0 nil))
+
+  ;; Counts a string list.
+  (def- str-list-len ((xs (list str)) (n i64)) -> i64
+    (if (null xs) n (str-list-len (cdr xs) (fx+ n 1))))
+
+  ;; True when a string list holds x.
+  (def- str-list-has ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (str-list-has (cdr xs) x))))
+
+  ;; Returns the inner annotation of a Python optional form, or "" when a is not one.
+  ;; A pipe optional is exactly one stated type beside None, in either order, so an
+  ;; optional field inside a tuple drafts while str | int | None stays a TODO.
+  (def- py-optional-of ((a str)) -> str
+    (if (and (s/starts-with a "Optional[") (s/ends-with a "]"))
+      (sub a 9 (fx- (len a) 1))
+      (let ((ps (union-members a)))
+        (if (fx= (str-list-len ps 0) 2)
+          (cond
+            ((equal (car ps) "None") (car (cdr ps)))
+            ((equal (car (cdr ps)) "None") (car ps))
+            (t ""))
+          ""))))
+
+  ;; The one stated member of a TypeScript union, or "" when the members state none
+  ;; or several. null and undefined are the nothing side; an empty member counts as
+  ;; a second stated type, because a trailing bar doesn't state a type at all.
+  (def- js-union-stated ((ps (list str)) (acc str) (n i64)) -> str
+    (cond
+      ((null ps) (if (fx= n 1) acc ""))
+      ((or (equal (car ps) "null") (equal (car ps) "undefined"))
+       (js-union-stated (cdr ps) acc n))
+      (t (js-union-stated (cdr ps) (car ps) (fx+ n 1)))))
+
+  ;; Returns the stated type of a TypeScript optional union, or "" when a is not one.
+  ;; Every top-level member has to be that type, null, or undefined, in any order, so
+  ;; null | string drafts and string | bigint | null keeps its bigint as a TODO.
+  (def- js-optional-inner ((a str)) -> str
+    (let ((ps (union-members a)))
+      (if (and (fx> (str-list-len ps 0) 1)
+               (or (str-list-has ps "null") (str-list-has ps "undefined")))
+        (js-union-stated ps "" 0)
+        "")))
 
   ;; True when byte b opens a bracket a top-level split must step over.
   (def- open-byte-p ((b i64)) -> bool
@@ -370,31 +418,36 @@
   (def- inline-object-p ((a str)) -> bool
     (and (fx> (len a) 2) (s/starts-with a "{") (s/ends-with a "}")))
 
-  ;; Maps one inline field type, or "" when number, a list, or a named type leaves it unstated.
-  ;; An optional field may be missing on the way in; a returned optional is always present as null.
-  (def- js-field-type ((a str) (opt bool) (is-ret bool)) -> str
+  ;; Maps one stated TypeScript data type, or "" when it is not one the tape carries.
+  ;; Returned data bytes are a plain Uint8Array copy, so a returned Buffer would lose
+  ;; its methods and Buffer.isBuffer; Buffer on the way in stays fine, and a lone Node
+  ;; bytes-out return really is a Buffer, which is why this check lives here and not
+  ;; in optional-inner.
+  (def- js-plain-field-type ((a str) (is-ret bool)) -> str
     (cond
-      ((inline-object-p a)
-       (let ((r (map-js-inline a is-ret)))
-         (cond
-           ((or (and opt is-ret) (fx= (len (at r 0)) 0)) "")
-           (opt (cat "(optional " (at r 0) ")"))
-           (t (at r 0)))))
-      ((or (s/ends-with a "|null") (s/ends-with a "|undefined")
-           (s/ends-with a "|null|undefined") (s/ends-with a "|undefined|null"))
-       (if (and is-ret (s/contains a "undefined"))
-         ""
-         (let* ((bar (s/index-of a "|"))
-                (inner (sub a 0 bar))
-                (ty (cond ((inline-object-p inner) (at (map-js-inline inner is-ret) 0))
-                          ((js-tuple-p inner) (at (map-js-tuple inner inner is-ret) 0))
-                          (t (optional-inner "node" inner)))))
-           (if (fx> (len ty) 0) (cat "(optional " ty ")") ""))))
-      (opt
-       (let ((ty (if (js-tuple-p a) (at (map-js-tuple a a is-ret) 0) (optional-inner "node" a))))
-         (if (and (not is-ret) (fx> (len ty) 0)) (cat "(optional " ty ")") "")))
+      ((and is-ret (equal a "Buffer")) "")
+      ((inline-object-p a) (at (map-js-inline a is-ret) 0))
       ((js-tuple-p a) (at (map-js-tuple a a is-ret) 0))
       (t (optional-inner "node" a))))
+
+  ;; Maps one inline field type, or "" when number, a list, or a named type leaves it unstated.
+  ;; An optional field may be missing on the way in. A returned field that may be missing
+  ;; stays a TODO even when its type also allows null, because absent always comes back
+  ;; as null with the field present, and a returned undefined has the same problem.
+  (def- js-field-type ((a str) (opt bool) (is-ret bool)) -> str
+    (let ((inner (js-optional-inner a)))
+      (cond
+        ((and opt is-ret) "")
+        ((fx> (len inner) 0)
+         (if (and is-ret (str-list-has (union-members a) "undefined"))
+           ""
+           (let ((ty (js-plain-field-type inner is-ret)))
+             (if (fx> (len ty) 0) (cat "(optional " ty ")") ""))))
+        ((fx> (str-list-len (union-members a) 0) 1) "")
+        (opt
+         (let ((ty (js-plain-field-type a is-ret)))
+           (if (fx> (len ty) 0) (cat "(optional " ty ")") "")))
+        (t (js-plain-field-type a is-ret)))))
 
   ;; Drafts inline fields into manifest field forms, or #( " " problem) at the first unstated one.
   (def- js-inline-fields ((fs (list str)) (is-ret bool) (acc (list str))) -> (vec str)
@@ -410,7 +463,8 @@
         (if (fx= (len ty) 0)
           (vec "" (cat "inline object field " fld " does not state a flat boundary type "
                        "(number does not say integer or float, a returned field that may be missing "
-                       "or undefined would become null, and lists or named types stay in the host)"))
+                       "or undefined would become null, a returned Buffer would become a plain "
+                       "Uint8Array, and lists or named types stay in the host)"))
           (js-inline-fields (cdr fs) is-ret
             (cons (cat "(\"" nm "\""
                        " " ty ")")
@@ -507,7 +561,8 @@
         (if (fx= (len ty) 0)
           (vec "" (cat "tuple field " fld " does not state a flat boundary type "
                        "(fields are scalars, strings, bytes, optionals around those, or a "
-                       "fixed nested tuple, and lists or named types stay in the host)"))
+                       "fixed nested tuple, a returned Buffer would become a plain Uint8Array, "
+                       "and lists or named types stay in the host)"))
           (tuple-fields target (cdr fs) (fx+ i 1) is-ret
             (cons (cat "(f" (str i) " " ty ")") acc))))))
 
@@ -588,7 +643,7 @@
       (t (vec "" (cat "annotation " raw " has no unambiguous migrate.sexp boundary type")))))
 
   ;; Maps one TS annotation to #(boundary-type problem); number stays ambiguous on purpose.
-  (def- map-js-type ((a str) (raw str) (is-ret bool)) -> (vec str)
+  (def- map-js-type ((target str) (a str) (raw str) (is-ret bool)) -> (vec str)
     (cond
       ((fx= (len a) 0) (vec "" "no type annotation, so the boundary type is missing"))
       ((equal a "number")
@@ -596,7 +651,13 @@
       ((equal a "bigint") (vec "i64" ""))
       ((equal a "boolean") (vec "bool" ""))
       ((equal a "string") (vec (if is-ret "str-out" "str") ""))
-      ((or (equal a "Uint8Array") (equal a "Buffer")) (vec (if is-ret "bytes-out" "bytes") ""))
+      ((equal a "Uint8Array") (vec (if is-ret "bytes-out" "bytes") ""))
+      ((equal a "Buffer")
+       (cond
+         ((not is-ret) (vec "bytes" ""))
+         ((equal target "node") (vec "bytes-out" ""))
+         (t (vec "" (cat "annotation " raw " is a returned Buffer, and Wasm returns a plain "
+                         "Uint8Array, so Buffer methods and Buffer.isBuffer checks would not survive")))))
       ((and (not is-ret) (equal a "Float64Array")) (vec "f64-slice" ""))
       ((and (not is-ret) (equal a "Float32Array")) (vec "f32-slice" ""))
       ((and (not is-ret) (equal a "BigInt64Array")) (vec "i64-slice" ""))
@@ -626,13 +687,17 @@
          (if (fx> (len (at r 0)) 0)
            (vec (cat "(record-list" (sub (at r 0) 7 (len (at r 0)))) "")
            r)))
-      ((or (s/ends-with a "|null") (s/ends-with a "|undefined"))
+      ((fx> (str-list-len (union-members a) 0) 1)
        (let ((ty (js-field-type a nil is-ret)))
-         (if (fx> (len ty) 0)
-           (vec ty "")
-           (vec "" (cat "annotation " raw " is nullable, but the boundary carries an optional only "
-                        "around string, bytes, bigint, boolean, or a flat inline record, and a returned "
-                        "undefined would become null")))))
+         (cond
+           ((fx> (len ty) 0) (vec ty ""))
+           ((fx= (len (js-optional-inner a)) 0)
+            (vec "" (cat "annotation " raw " admits more than one boundary type, and the only union "
+                         "the boundary carries is one stated type or nothing")))
+           (t (vec "" (cat "annotation " raw " is nullable, but the boundary carries an optional only "
+                           "around string, bytes, bigint, boolean, a fixed tuple, or a flat inline "
+                           "record, a returned undefined would become null, and a returned Buffer "
+                           "would become a plain Uint8Array"))))))
       ((equal a "RegExpExecArray")
        (vec "" (cat "annotation " raw " does not say whether the regex ran with the d flag, and match "
                     "needs the indices that flag provides; write match by hand once the shim guarantees them")))
@@ -654,7 +719,7 @@
   ;; Dispatches annotation mapping by target.
   (def- map-type ((target str) (raw str) (is-ret bool)) -> (vec str)
     (let ((a (norm-annotation raw)))
-      (if (equal target "python") (map-py-type a raw is-ret) (map-js-type a raw is-ret))))
+      (if (equal target "python") (map-py-type a raw is-ret) (map-js-type target a raw is-ret))))
 
   ;; True when a string vector contains x.
   (def- vec-has-str ((v (vec any)) (x str) (i i64)) -> bool

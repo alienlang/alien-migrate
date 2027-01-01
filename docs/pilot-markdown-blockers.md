@@ -57,7 +57,7 @@ Attribute lists now use the tuple record form that landed later on
 2026-12-31, although the kind field stayed, because upstream returns tuples
 from three handlers and a list from the fourth and a tuple list can't say
 that on its own. With native encode and decode beside it, the node went from
-0.20x to 1.87x on captured inputs, and stage 6 reached 1.00x core and 1.02x
+0.20x to 1.93x on captured inputs, and stage 6 reached 1.01x core and 1.03x
 with extensions. The placeholder search is still a bad crossing at 0.18x.
 
 The remaining groups haven't changed in substance. Mutable receivers,

@@ -28,7 +28,7 @@ ranges and records, arrived.
   don't count either way.
 - **Correctness:** 1,238 upstream tests passed and 52 skipped, out of 1,290 total, the
   same as upstream, at the final stage of each run. Direct comparisons against the
-  original functions grew from 108,046 in the first run to 171,485 in the v0.8.0 rerun.
+  original functions grew from 108,046 in the first run to 171,499 in the v0.8.0 rerun.
 - **The useful gaps then:** `list[str]` blocked 10 nodes and 243 upstream lines, and a single
   return value blocked another 10. Those two groups hold real text transforms, which is
   more than I can say for the 78 nodes that need a host object.
@@ -36,9 +36,9 @@ ranges and records, arrived.
   `str-list` ABI at **1.10x** end to end through Python. The whole converter still
   wasn't faster in that release, which the next section doesn't try to soften.
 - **The v0.8.0 rerun separates the boundary types.** On the shipped native
-  codec, stage 6 ran at **1.00x** on the core converter and **1.02x** with
+  codec, stage 6 ran at **1.01x** on the core converter and **1.03x** with
   extensions, and that's a migration someone could ship. The chatty stage 7
-  ran at **0.97x** core and **1.00x** with extensions, because the
+  ran at **0.97x** core and **1.01x** with extensions, because the
   placeholder search still replays at only **0.18x**. The dated first-codec
   run stays in the report too, where stage 7 had fallen to **0.83x** core,
   because it's the evidence the codec work came from.
@@ -257,8 +257,10 @@ synthetic row that could flatter either side.
 ### The shipped combination, rerun end to end
 
 Later on 2026-12-31 I merged the finished data codec, meaning tuple records,
-per-schema codecs, and native Python encode and decode, then reran every stage
-without retuning the migration. The one natural shape change was attribute
+per-schema codecs, and native Python encode and decode. Review then changed
+the bridge underneath the pilot and a few of its shims, so I reran every stage
+again on 2027-01-01 without retuning the migration, and the run below is
+entirely that new one. The one natural shape change was attribute
 lists, which now cross as a tuple list instead of dict records. Tuples didn't
 remove the kind field, though, because they can't: upstream returns tuples
 from three handlers and a list from `_handle_key_value`, and a homogeneous
@@ -266,29 +268,31 @@ tuple list has no other way to say which entries were lists. The shim no
 longer converts dict keys, but it still rebuilds that one handler's lists.
 
 The published run below is the third of three full runs. Core stage 6 ranged
-from 1.00x to 1.01x and stage 7 from 0.96x to 0.97x, while extensions ranged
-from 1.02x to 1.05x and 1.00x to 1.03x, so I wouldn't read the second decimal
-as a property of the code.
+from 1.00x to 1.01x and stage 7 from 0.97x to 0.98x, while extensions ranged
+from 1.02x to 1.03x and 1.00x to 1.01x, so I wouldn't read the second decimal
+as a property of the code. Other sessions were working on the same unpinned
+machine throughout, with the one-minute load average around 3, which is one
+more reason those ranges matter more than any single median.
 
-- **Core documentation, against 134.695 ms upstream:** stage 1 ran at 1.01x
-  (133.118 ms), stage 2 at 0.98x (137.013 ms), stage 3 at 0.99x (135.811 ms),
-  stage 4 at 1.00x (134.884 ms), stage 5 at 0.99x (135.690 ms), stage 6 at
-  **1.00x** (134.751 ms), and stage 7 at **0.97x** (139.362 ms).
-- **Ten extensions, against 197.520 ms upstream:** stage 1 ran at 1.00x
-  (197.544 ms), stage 2 at 0.99x (200.134 ms), stage 3 at 0.98x (200.761 ms),
-  stage 4 at 0.99x (200.182 ms), stage 5 at 1.02x (194.012 ms), stage 6 at
-  **1.02x** (194.250 ms), and stage 7 at **1.00x** (198.302 ms). The
+- **Core documentation, against 134.115 ms upstream:** stage 1 ran at 1.01x
+  (132.710 ms), stage 2 at 0.99x (136.148 ms), stage 3 at 0.99x (135.700 ms),
+  stage 4 at 1.00x (133.490 ms), stage 5 at 0.99x (135.071 ms), stage 6 at
+  **1.01x** (133.385 ms), and stage 7 at **0.97x** (138.336 ms).
+- **Ten extensions, against 197.546 ms upstream:** stage 1 ran at 1.00x
+  (198.337 ms), stage 2 at 0.98x (201.706 ms), stage 3 at 0.99x (200.327 ms),
+  stage 4 at 0.99x (199.092 ms), stage 5 at 1.02x (193.811 ms), stage 6 at
+  **1.03x** (192.330 ms), and stage 7 at **1.01x** (196.316 ms). The
   delimiter-heavy document improved from 0.68x to 0.92x at stage 7, which is
   where the placeholder crossings were densest.
 - **The record nodes now pay for themselves.** On the same captured inputs,
-  attribute lists went from 0.20x to **1.87x** and list items from 0.37x to
-  **1.09x**. Table splitting stayed at 7.25x and detab at 1.24x, since those
-  boundaries were already native. NormalizeWhitespace also measured 1.20x in
-  this run, although I'd treat that as the shared host and bridge changes
-  together rather than a new claim about the node.
+  attribute lists went from 0.20x to **1.93x** and list items from 0.37x to
+  **1.08x**. Table splitting measured 7.64x and detab 1.24x, since those
+  boundaries were already native and their movement is the shared machine
+  talking. NormalizeWhitespace measured 1.10x in this run, and I'd treat that
+  the same way rather than as a new claim about the node.
 - **Chatty calls got much cheaper without becoming cheap.** The placeholder
-  search replay improved from 0.04x to 0.18x (6.838 ms against 1.230 ms for
-  4,566 calls), and the break check went from 0.16x to 0.37x. The crossing
+  search replay improved from 0.04x to 0.18x (6.604 ms against 1.203 ms for
+  4,566 calls), and the break check went from 0.16x to 0.36x. The crossing
   counts didn't change at all, so 2,308 searches in the core run still cost
   several milliseconds that upstream's regex and tuple never spend.
 
@@ -302,10 +306,13 @@ that remains where a fast version of this library would have to come from.
 
 Correctness didn't move with the numbers. The final stage again had 1,238
 upstream tests passed and 52 skipped of 1,290, with the suite unmodified and
-171,485 direct comparisons matching. The methodology is also the same one
-described above, with the same caveat about three stages interleaving on a
+171,499 direct comparisons matching. The methodology is also the same one
+described above, with the same caveat about stages interleaving on a
 shared, unpinned host. The native codec did grow the extension, from 91,856 B
-to 119,240 B, while the kernel object stayed at 31,688 B.
+to 119,432 B, while the kernel object stayed at 31,688 B. A few hundred of
+those bytes are the bridge's absent-key helper, which this pilot never calls:
+its record shapes only cross on the way back, and its data inputs are matches and
+a substring range.
 
 ## Choosing the Repository
 
@@ -487,9 +494,28 @@ gap for day-to-day use.
   modules, since `from ..util import parseBoolValue` binds a second name the tool doesn't
   track.
 - **Guarding the domain:** the shims fall back to upstream for `str` subclasses, lone
-  surrogates, non-string arguments and out-of-range integers. The generated wrapper
-  accepts subclasses and raises on surrogates, so without those guards the migration
-  would have changed behavior quietly.
+  surrogates, non-string arguments and out-of-range integers, with the one
+  direct-call exception below. The generated wrapper accepts subclasses and
+  raises on surrogates, so without those guards the migration would have
+  changed behavior quietly. Two tag shims were the last to get this right:
+  `isheader` and `set_level` now catch the bridge's `UnicodeEncodeError` for
+  a lone surrogate in an element tag, exactly as the escapers already did.
+  `is_blocked` also falls back when the bridge can't carry its arguments, so
+  a string where a bool belongs, a float run length, or an integer past
+  64 bits gets upstream's answer. Those aren't shapes the processor builds,
+  but a `try` block costs nothing in CPython when the call is accepted, so
+  the hot seam doesn't pay for type checks it doesn't need. Its fallback
+  pairs upstream's one-line test with the original `rule_of_3`, because the
+  upstream `is_blocked` body would dispatch to the migrated leaf and raise
+  the same bridge error.
+- **The one exception is a direct `rule_of_3` call.** That leaf is installed
+  as the generated function itself, so `rule_of_3(1, 2**64)` raises the
+  bridge's `OverflowError` and a float length raises its `TypeError`, where
+  upstream returns a bool. A Python wrapper around it measured about 44
+  percent slower on the leaf in a local probe, and stage 2 exists to show
+  what the uncollapsed seam costs, so I didn't spend that on arguments no
+  delimiter run can produce. Ordinary run lengths are unaffected, and the
+  library's only caller is `is_blocked` itself.
 - **Preparing upstream:** a bare clone doesn't run its own suite, because extensions load
   through entry points that an installer normally writes. The script generates that
   metadata from `pyproject.toml`, and it says so when PyYAML is missing rather than
@@ -513,7 +539,7 @@ CC=/nonexistent/cc "$ALIEN_DIR/build/alien-run" \
 ```
 
 Pass `--markdown-dir` to use a checkout you already have. The run prints the static scan,
-builds `markdown_kernels` (31,688 B object, 119,240 B `.abi3.so`), checks parity against
+builds `markdown_kernels` (31,688 B object, 119,432 B `.abi3.so`), checks parity against
 the original functions, runs the upstream suite at stage 7, prints the
 NormalizeWhitespace number on its own, and writes stages 0 to 7, crossing
 counts, and replayed node timings into `bench.json` beside `scan.json`.

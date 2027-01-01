@@ -239,8 +239,10 @@ Supported constructs:
   A directory of discovered modules without `__init__.py`, where every path
   segment is an identifier, is a namespace package with no functions of its own, so `import ns` has somewhere to land and
   `files_scanned` doesn't claim a file that wasn't read. A real module file of
-  the same name wins, and a skipped `__init__.py` leaves its package broken
-  rather than quietly turning it into a namespace.
+  the same name wins, and a skipped `__init__.py` leaves its whole subtree
+  broken rather than quietly turning any of it into a namespace. The files
+  underneath keep their nodes, but no import spelling reaches them, because
+  importing `bad.sub` or `bad.mod` would run the skipped package first.
 - Guarded module imports inside `if`, `try`, `with`, and `match` count every
   branch, because static scan can't know which branch a deployment takes.
   Re-exports through other in-repo modules resolve up to 32 import hops from
@@ -271,7 +273,10 @@ Supported constructs:
 - Module data the module writes itself resolves the same way when the scanner
   can read the assignment as data, which means a constant or signed number, a
   list, dict, set, or tuple, an f-string, or a comprehension bound to plain
-  names, including annotated, chained, and unpacked names. That's what makes
+  names, including annotated, chained, and unpacked names. A comprehension
+  target doesn't leak into the module, so it isn't a module name either,
+  while a walrus inside the comprehension still binds where Python puts it.
+  That's what makes
   `__all__`, `__version__`, and ordinary constants usable where they're
   defined, while an annotation without a value binds nothing. Reading module
   data or passing it as a plain argument creates no edge and lifts no leaf,
@@ -279,7 +284,9 @@ Supported constructs:
   under the hop rules above, through a module or submodule attribute, or as the
   module's own `__name__` and `__file__`. An explicit definition or import of
   the same name wins over the implicit value, and a star import carries public
-  module data but not a private name.
+  names but not a private one, whether that name is data, a function, or a
+  private name another module re-exported. A public alias for a private origin
+  still carries, because the public name is the one the module answers for.
 - Plain calls, module attribute chains such as `mod.Tool.sm()`, two-part
   `self.` and `cls.` method calls, `super().method()`, constructor calls
   through `__init__` and `__new__`, and `Class().method()` all produce edges.
@@ -306,8 +313,10 @@ Supported constructs:
 Refused with a diagnostic:
 
 - A file with a syntax or encoding error, an unreadable file, or a file over
-  4 MiB gets a `skipped-file` diagnostic. Imports of a skipped module then
-  get their own unresolved diagnostics, so the loss is visible at both ends.
+  4 MiB gets a `skipped-file` diagnostic. Imports of a skipped module, and
+  of anything
+  under a skipped `__init__.py`, then get their own unresolved diagnostics, so
+  the loss is visible at both ends.
 - An import whose module or named symbol can't be found in the repo and can't
   be confirmed external gets an `unresolved-import` diagnostic. That covers
   missing relative modules, a relative level that escapes past the repo or
@@ -321,7 +330,8 @@ Refused with a diagnostic:
   module deletes. The `__getattr__` and `__dir__` functions themselves are
   ordinary definitions when they're written as functions, but the diagnostic
   won't invent the names they return, and a submodule still resolves by import
-  when its file exists. Coverage resolves imported names rather
+  when its file exists and nothing above it was skipped. Coverage resolves
+  imported names rather
   than trusting the first module that mentions them, so a long chain can't
   report 100% while its call refuses. The module in `import m` still counts
   as resolved when only a name reached through it is past the bound, since
@@ -335,8 +345,19 @@ Refused with a diagnostic:
   or passing it as a callback refuses, and the scanner doesn't prove
   attributes or methods on that data, such as `m.__spec__.origin` passed as an
   argument or `m.__doc__.strip()`, or attributes of classes and functions,
-  such as `C.__doc__`, when a call or argument needs them. A partly data
+  such as `C.__doc__`, when a call or argument needs them. A module's own data
+  and functions get exactly that answer too, so `__spec__.origin`,
+  `__doc__.strip()`, and `leaf.__doc__` refuse in the module that owns them,
+  and the last of those earns no edge to `leaf` either. A partly data
   binding is still partly unresolved when it's called.
+- A name a package also defines, assigns, or imports from elsewhere, beside a
+  submodule of the same name, isn't supported as a chain. Python's answer
+  depends on whether anything imported the submodule first, which the scanner
+  doesn't track, so `CONST.leaf()` and `pkg.CONST.leaf()` get an unresolved
+  diagnostic rather than an invented edge, while reading the value stays a
+  plain read. Importing that submodule itself isn't a collision, so
+  `import pkg.CONST` and a package that re-exports its submodule still
+  resolve.
 - Rebound and assignment-aliased names don't keep their original proof.
   `impl = slow`, a star import that may override a name, or a module-level
   assignment to an imported name makes later calls through that name

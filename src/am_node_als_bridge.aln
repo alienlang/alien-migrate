@@ -773,15 +773,54 @@
             (cat "(progn " do-call " " post-stmt ")")
             (cat "(let ((am_res " rty " " rinit ")) " do-call " " post-stmt ")"))))))
 
-  ;; Recursively nests Node-API argument extraction and string buffer cleanup around inner-body.
-  (def- emit-nested-params ((fn-si str) (ps (list sp/ParamSpec)) (idx i64) (mode str) (inner-body str)) -> str
+  ;; Which marshalling pass p belongs to. Data parameters go first in declaration
+  ;; order, the way Wasm's wrapper tapes them; plain scalars, strings, and string
+  ;; lists follow; borrowed typed-array views come last of all.
+  (def- param-phase ((p sp/ParamSpec)) -> i64
+    (let ((ty (sp/paramspec-ty p)))
+      (cond
+        ((sp/data-param-p ty) 0)
+        ((buf-param-p ty) 2)
+        (t 1))))
+
+  ;; Parameters with their declaration indexes and native-routing answers, in order.
+  ;; The routing answer rides along because it depends on what was declared after a
+  ;; parameter, which the phased order below no longer shows.
+  (def- index-params ((ps (list sp/ParamSpec)) (idx i64) (acc (list any))) -> (list any)
     (if (null ps)
+      (reverse acc)
+      (index-params (cdr ps) (fx+ idx 1)
+        (cons (vec idx (car ps) (da/node-native-param-p (car ps) (cdr ps))) acc))))
+
+  ;; The entries in xs that belong to pass phase, keeping declaration order.
+  (def- params-in-phase ((xs (list any)) (phase i64) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (param-phase (at (car xs) 1)) phase)
+       (params-in-phase (cdr xs) phase (cons (car xs) acc)))
+      (t (params-in-phase (cdr xs) phase acc))))
+
+  ;; ps in marshalling order: data, then plain values that may run caller code, then
+  ;; borrowed views. No host code runs between taking a view's pointer and calling
+  ;; the kernel, because a getter that resized or detached the backing buffer would
+  ;; otherwise leave the kernel a pointer and length the buffer no longer has.
+  ;; Holding the Node handle doesn't pin anything against that, and the live extent
+  ;; after every read is also what Wasm copies, so the two routes agree.
+  (def- ordered-params ((ps (list sp/ParamSpec))) -> (list any)
+    (let ((xs (index-params ps 0 nil)))
+      (append (params-in-phase xs 0 nil)
+              (append (params-in-phase xs 1 nil) (params-in-phase xs 2 nil)))))
+
+  ;; Recursively nests Node-API argument extraction and string buffer cleanup around inner-body.
+  (def- emit-nested-params ((fn-si str) (xs (list any)) (mode str) (inner-body str)) -> str
+    (if (null xs)
       inner-body
-      (let* ((p (car ps))
+      (let* ((idx (at (car xs) 0))
+             (p (at (car xs) 1))
              (ty (sp/paramspec-ty p))
              (si (str idx))
              (emsg (cat "am_ep_" fn-si "_" si))
-             (rest (emit-nested-params fn-si (cdr ps) (fx+ idx 1) mode inner-body)))
+             (rest (emit-nested-params fn-si (cdr xs) mode inner-body)))
         (cond
           ((or (equal ty "i64") (equal ty "int"))
            (let ((chk (if (and (equal ty "i64") (equal mode "alien-lib"))
@@ -857,8 +896,10 @@
           ((sp/data-param-p ty)
            ;; The generator chose this shape's codec from the manifest. A native shape
            ;; arrives as the caller's own value and leaves a tape the addon owns, while a
-           ;; JavaScript shape arrives as the wrapper's tape and needs no copy here.
-           (if (da/node-native-param-p p)
+           ;; JavaScript shape arrives as the wrapper's tape and needs no copy here. That
+           ;; tape is the wrapper's own buffer rather than the caller's, so no getter a
+           ;; later read runs can reach it, let alone resize it.
+           (if (at (car xs) 2)
            (if (equal ty "substr")
              (cat "(alloca-fixed lh_" si " (array i64 4) :align 8\n"
                   "  (if (!= (call-leaf am_de_" fn-si "_" si " env a_" si " a_" si "_b a_" si "_e lh_" si ") 0)\n"
@@ -974,7 +1015,7 @@
                (n (da/node-addon-arg-count ps 0))
                (cap (fx+ n 1))
                (kbody (wrap-buf-overlaps (collect-buf-params ps 0 nil) (emit-kernel-call-body f idx mode)))
-               (nested (emit-nested-params si ps 0 mode kbody))
+               (nested (emit-nested-params si (ordered-params ps) mode kbody))
                (body (if (fx= n 0)
                        nested
                        (cat "(let* (" (emit-arg-loads ps 0 nil) ")\n  " nested ")"))))

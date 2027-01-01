@@ -336,7 +336,7 @@
       "        return [array.array('q', []), array.array('q', [0]), array.array('q', [-5, 0, 7, 1024])]\n"
       "    return [0]\n"
       "def rand_val(ty, detail=''):\n"
-      "    if detail or ty == 'substr': return rng.choice(data_pool(ty, detail))\n"
+      "    if detail or ty == 'substr': return _rand_data(ty, detail)\n"
       "    if ty in ('i64', 'int'): return rng.randint(-100000, 100000)\n"
       "    if ty == 'u64': return rng.randint(0, 100000)\n"
       "    if ty == 'i32': return rng.randint(-100000, 100000)\n"
@@ -374,6 +374,48 @@
       "    if type(a) is float:\n"
       "        return struct.pack('<d', a) == struct.pack('<d', b)\n"
       "    return a == b\n"))
+
+  ;; Returns the Python driver's seeded data draws, one independent draw per field.
+  (def- fuzz-script-p2a () -> str
+    (cat
+      "# Random data cases draw every field from the seeded source, independently.\n"
+      "# The edge pool above stays fixed and small on purpose; these draws are what\n"
+      "# make the random case count mean something, so small integers come up often\n"
+      "# enough to catch, the widths' boundaries and full i64 values occur too, and\n"
+      "# lists, strings, and bytes run well past the pool's handful of shapes.\n"
+      "def _rand_i64():\n"
+      "    r = rng.random()\n"
+      "    if r < 0.55: return rng.randint(-8, 8)\n"
+      "    if r < 0.8: return rng.randint(-100000, 100000)\n"
+      "    if r < 0.92: return rng.choice([(1<<31)-1, -(1<<31), (1<<53)-1, -((1<<53)-1), 1<<53, -(1<<53), (1<<63)-1, -(1<<63), 123456789012345])\n"
+      "    return rng.randint(-(1<<63), (1<<63)-1)\n"
+      "def _rand_f64():\n"
+      "    r = rng.random()\n"
+      "    if r < 0.85: return rng.uniform(-1000.0, 1000.0)\n"
+      "    if r < 0.95: return rng.choice([0.0, -0.0, 1.5, -2.25, 1e12, 1e-12, -1e12])\n"
+      "    return rng.choice([float('nan'), float('inf'), float('-inf')])\n"
+      "def _rand_str():\n"
+      "    alphabet = 'abcXYZ0123 \\t\\n#\"\\'=_-' + chr(0xe9) + chr(0x4e2d) + chr(0x1f680)\n"
+      "    n = rng.randint(65, 300) if rng.random() < 0.1 else rng.randint(0, 64)\n"
+      "    return ''.join(rng.choice(alphabet) for _ in range(n))\n"
+      "def _rand_substr():\n"
+      "    s = _rand_str(); a = rng.randint(0, len(s)); b = rng.randint(0, len(s))\n"
+      "    return (s, min(a, b), max(a, b))\n"
+      "def _rand_schema(sch):\n"
+      "    k = sch[0]\n"
+      "    if k == 'i64': return _rand_i64()\n"
+      "    if k == 'bool': return rng.choice([False, True])\n"
+      "    if k == 'f64': return _rand_f64()\n"
+      "    if k == 'str': return _rand_str()\n"
+      "    if k == 'bytes': return rng.randbytes(rng.randint(65, 256) if rng.random() < 0.1 else rng.randint(0, 64))\n"
+      "    if k == 'substr': return _rand_substr()\n"
+      "    if k == 'optional': return None if rng.random() < 0.25 else _rand_schema(sch[1])\n"
+      "    if k == 'record': return {n: _rand_schema(x) for n, x in sch[2]}\n"
+      "    if k == 'tuple': return tuple(_rand_schema(x) for n, x in sch[2])\n"
+      "    if k == 'record-list': return [_rand_schema(sch[1]) for _ in range(rng.randint(7, 16) if rng.random() < 0.15 else rng.randint(0, 6))]\n"
+      "    return 0\n"
+      "def _rand_data(ty, detail):\n"
+      "    return _rand_substr() if ty == 'substr' else _rand_schema(json.loads(detail))\n"))
 
   ;; Returns part 3 of the inline Python semantic-cliff differential fuzzer script.
   (def- fuzz-script-p3 () -> str
@@ -701,11 +743,63 @@
       "          await definitionSite(q, obj, runtime)];\n"
       "}\n"))
 
+  ;; Returns the Node driver's seeded data draws, one independent draw per field.
+  (def- fuzz-node-script-p1b () -> str
+    (cat
+      "// Random data cases draw every field from the seeded source, independently,\n"
+      "// in the host form the codec itself answers with. A small bigint would come\n"
+      "// back as a number and mismatch an honest echo, so i64 draws are numbers\n"
+      "// while they're safe and bigints past that, boundaries included.\n"
+      "function _randI64() {\n"
+      "  const r = nextRand();\n"
+      "  if (r < 0.55) return randInt(-8, 8);\n"
+      "  if (r < 0.8) return randInt(-100000, 100000);\n"
+      "  if (r < 0.92) { const p = [2147483647, -2147483648, 9007199254740991, -9007199254740991, 9007199254740992n, -9007199254740992n, 9223372036854775807n, -9223372036854775808n, 123456789012345]; return p[randInt(0, p.length - 1)]; }\n"
+      "  let v = 0n; for (let i = 0; i < 4; i++) v = (v << 16n) | BigInt(randInt(0, 65535));\n"
+      "  v = BigInt.asIntN(64, v);\n"
+      "  return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v;\n"
+      "}\n"
+      "function _randF64() {\n"
+      "  const r = nextRand();\n"
+      "  if (r < 0.85) return (nextRand() - 0.5) * 2000;\n"
+      "  if (r < 0.95) { const p = [0, -0, 1.5, -2.25, 1e12, 1e-12, -1e12]; return p[randInt(0, p.length - 1)]; }\n"
+      "  const p = [NaN, Infinity, -Infinity]; return p[randInt(0, p.length - 1)];\n"
+      "}\n"
+      "function _randStrParts() {\n"
+      "  // Parts, not code units: indexing a string could split a surrogate pair and\n"
+      "  // hand the codec a lone surrogate it quite rightly refuses.\n"
+      "  const al = ['a','b','c','X','Y','Z','0','1','2','3',' ','\\t','\\n','#','\"',\"'\",'=','_','-','\\u00e9','\\u4e2d','\\u{1f680}'];\n"
+      "  const n = nextRand() < 0.1 ? randInt(65, 300) : randInt(0, 64);\n"
+      "  return Array.from({length: n}, () => al[randInt(0, al.length - 1)]);\n"
+      "}\n"
+      "function _randSubstr() {\n"
+      "  const ps = _randStrParts(), off = [0];\n"
+      "  ps.forEach(x => off.push(off[off.length - 1] + x.length));\n"
+      "  let a = randInt(0, ps.length), b = randInt(0, ps.length);\n"
+      "  if (a > b) [a, b] = [b, a];\n"
+      "  return [ps.join(''), off[a], off[b]];\n"
+      "}\n"
+      "function _randSchema(sch) {\n"
+      "  const k = sch[0];\n"
+      "  if (k === 'i64') return _randI64();\n"
+      "  if (k === 'bool') return nextRand() >= 0.5;\n"
+      "  if (k === 'f64') return _randF64();\n"
+      "  if (k === 'str') return _randStrParts().join('');\n"
+      "  if (k === 'bytes') { const a = new Uint8Array(nextRand() < 0.1 ? randInt(65, 256) : randInt(0, 64)); for (let i = 0; i < a.length; i++) a[i] = randInt(0, 255); return a; }\n"
+      "  if (k === 'substr') return _randSubstr();\n"
+      "  if (k === 'optional') return nextRand() < 0.25 ? null : _randSchema(sch[1]);\n"
+      "  if (k === 'record') { const o = {}; sch[2].forEach(([n, x]) => { o[n] = _randSchema(x); }); return o; }\n"
+      "  if (k === 'tuple') return sch[2].map(([n, x]) => _randSchema(x));\n"
+      "  if (k === 'record-list') return Array.from({length: nextRand() < 0.15 ? randInt(7, 16) : randInt(0, 6)}, () => _randSchema(sch[1]));\n"
+      "  return 0;\n"
+      "}\n"
+      "function _randData(ty, detail) { return ty === 'substr' ? _randSubstr() : _randSchema(JSON.parse(detail)); }\n"))
+
   ;; Returns part 2 of the inline Node.js semantic-cliff differential fuzzer script.
   (def- fuzz-node-script-p2 () -> str
     (cat
       "function randVal(ty, detail) {\n"
-      "  if (detail || ty === 'substr') { const p = dataPool(ty, detail); return p[randInt(0, p.length - 1)]; }\n"
+      "  if (detail || ty === 'substr') return _randData(ty, detail);\n"
       "  if (ty === 'i64' || ty === 'int') return randInt(-100000, 100000);\n"
       "  if (ty === 'u64') return BigInt(randInt(0, 100000));\n"
       "  if (ty === 'i32') return randInt(-100000, 100000);\n"
@@ -731,6 +825,16 @@
       "  return v;\n"
       "}\n"
       "const fb64 = new DataView(new ArrayBuffer(8)), gb64 = new DataView(new ArrayBuffer(8));\n"
+      "// Types stay intact, and in JavaScript that includes the prototype: returned\n"
+      "// records are plain objects and returned data bytes are a plain Uint8Array, so\n"
+      "// a class instance or a Buffer with the same fields and bytes is a different\n"
+      "// answer, not the same one. Own keys cover extra, non-enumerable, and symbol\n"
+      "// properties for the same reason. Python's driver compares exact types first.\n"
+      "function _sameShape(a, b) {\n"
+      "  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;\n"
+      "  const ka = Reflect.ownKeys(a), kb = Reflect.ownKeys(b);\n"
+      "  return ka.length === kb.length && ka.every(k => kb.includes(k) && (k === 'length' || sameVal(a[k], b[k])));\n"
+      "}\n"
       "function sameVal(a, b) {\n"
       "  if (typeof a !== typeof b) return false;\n"
       "  if (typeof a === 'number') {\n"
@@ -738,12 +842,9 @@
       "    fb64.setFloat64(0, a, true); gb64.setFloat64(0, b, true);\n"
       "    return fb64.getBigUint64(0, true) === gb64.getBigUint64(0, true);\n"
       "  }\n"
-      "  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
-      "  if (a instanceof Uint8Array || b instanceof Uint8Array) return a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((x,i)=>x===b[i]);\n"
-      "  if (a instanceof Float32Array && b instanceof Float32Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
-      "  if (a instanceof Float64Array && b instanceof Float64Array) return a.length === b.length && a.every((x,i)=>sameVal(x,b[i]));\n"
-      "  if (a instanceof BigInt64Array && b instanceof BigInt64Array) return a.length === b.length && a.every((x,i)=>x===b[i]);\n"
-      "  if (a !== null && b !== null && typeof a === 'object') { const ka = Object.keys(a), kb = Object.keys(b); return ka.length === kb.length && ka.every(k => k in b && sameVal(a[k], b[k])); }\n"
+      "  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && _sameShape(a, b);\n"
+      "  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) return ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && typeof a.length === 'number' && a.length === b.length && _sameShape(a, b);\n"
+      "  if (a !== null && b !== null && typeof a === 'object') return _sameShape(a, b);\n"
       "  return a === b;\n"
       "}\n"
       "let total = 0, domainRejected = 0, mismatchCount = 0; const mismatches = [];\n"
@@ -829,11 +930,11 @@
         (let* ((out-j (sh/path-join tmp "verify.json"))
                (r (if (or (equal tgt "node") (equal tgt "wasm"))
                     (sh/exec-env (list (cons "NODE_V8_COVERAGE" (sh/path-join tmp "coverage")))
-                      (list bin "-e" (cat (fuzz-node-script-p1) (fuzz-node-script-p1a) (fuzz-node-script-p2))
+                      (list bin "-e" (cat (fuzz-node-script-p1) (fuzz-node-script-p1a) (fuzz-node-script-p1b) (fuzz-node-script-p2))
                             alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j tgt is-esm)
                       "")
                     (sh/exec-env (list (cons "PYTHONPYCACHEPREFIX" (sh/path-join tmp "pycache")))
-                      (list bin "-c" (cat (fuzz-script-p1) (fuzz-script-p1a) (fuzz-script-p2) (fuzz-script-p3))
+                      (list bin "-c" (cat (fuzz-script-p1) (fuzz-script-p1a) (fuzz-script-p2) (fuzz-script-p2a) (fuzz-script-p3))
                             alien-dir host-mod ref-dir ref-mod mode desc-j (str n-rand) fb-env out-j)
                       "")))
                (raw-j (if (and (fx= (at r 0) 0) (sh/file-p out-j)) (sh/read-file-or out-j "") ""))

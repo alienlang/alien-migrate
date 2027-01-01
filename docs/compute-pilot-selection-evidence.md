@@ -133,14 +133,14 @@ carries the parts that bear on the selection.
 - **Computation really did dominate, and only the collapse showed it.** Upstream's
   speed test stayed at about 1.00x through the leaves and through cleanup, half
   match, and Bitap, since Python still owned the Myers loop in both stages. Moving
-  the whole recursion cycle behind two strings and a tuple list ran it 23.22x to
-  23.49x faster across three runs, with exact output, and exact line mode ran
-  21.57x to 21.69x faster. Static loop lines pointed at the right component here,
+  the whole recursion cycle behind two strings and a tuple list ran it 22.68x to
+  23.43x faster across three runs, with exact output, and exact line mode ran
+  21.32x to 21.92x faster. Static loop lines pointed at the right component here,
   although they still didn't prove a runtime share in general.
 - **The default timeout isn't a speedup, and the report doesn't call it one.**
   Upstream spent its full second on the same texts and returned 4 diffs without line
   mode, or a count that moved between runs on the plain default call. The migrated
-  seam finished the diff in 280 to 285 ms and 114 to 115 ms. Finite deadlines run
+  seam finished the diff in 285 to 290 ms and 115 to 116 ms. Finite deadlines run
   natively through a work budget the host calibrates, since a certified kernel still
   has no clock, while expired and infinite deadlines stay exact.
 - **Unicode came from the running interpreter.** The shim passes classes for the
@@ -150,8 +150,8 @@ carries the parts that bear on the selection.
   intermediate strings contain lone surrogates.
 - **The tuple boundary got cheaper, and trivial record work still loses.** The native
   codec brought a similar 2,187-tuple echo from 2.1 ms to 0.41 ms, semantic and
-  efficiency cleanup won at 2.31x to 2.34x and 1.73x, and cleanup merge and the tuple
-  readers still ran at about 0.19x on an already-merged diff. Real work per coarse
+  efficiency cleanup won at 2.32x to 2.33x and 1.74x, while cleanup merge ran at
+  0.18x and the tuple readers at 0.19x on an already-merged diff. Real work per coarse
   crossing is still the requirement this section named; the codec lowered how much
   work that takes rather than removing the question.
 - **The conditional pick stays conditional.** All 28 upstream tests passed at every

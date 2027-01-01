@@ -5,8 +5,8 @@ at `04718dbabea66c3cc156684656f6651160cb148d`, the conditional pick from the
 [selection evidence](compute-pilot-selection-evidence.md). Correctness and the
 measurement procedure came first, while the data boundary was still moving, and
 the numbers below were run afterward on the native Python bridge that ships.
-Python-Markdown's coarse stage at 1.00x core and 1.02x with extensions, and
-marked's data stage at 0.22x with ranges at 0.59x, remain the evidence for
+Python-Markdown's coarse stage at 1.01x core and 1.03x with extensions, and
+marked's data stage at 0.22x with ranges at 0.58x, remain the evidence for
 ordinary libraries. This repository was deliberately selected for the
 opposite shape, so its result isn't representative and nobody should quote
 it as one.
@@ -18,23 +18,23 @@ in, a list of `(operation, text)` tuples comes out, and the Myers loop between t
 is Python all the way down. That still doesn't make the seam simple, because the
 loop reads a wall clock the generated kernel can't see.
 
-- **The collapsed seam ran 23.22x to 23.49x faster on upstream's speed test**
-  (6,529 to 6,569 ms upstream, 279 to 283 ms migrated, across three runs of five
+- **The collapsed seam ran 22.68x to 23.43x faster on upstream's speed test**
+  (6,490 to 6,671 ms upstream, 285 to 286 ms migrated, across three runs of five
   interleaved rounds). The output matched upstream exactly in every run, at 2,187
-  diffs, and exact line mode ran 21.57x to 21.69x faster.
+  diffs, and exact line mode ran 21.32x to 21.92x faster.
 - **Stages 1 and 2 stayed at about 1.00x.** Migrating the leaves, then cleanup,
   half match, and Bitap, changed almost nothing end to end, because upstream's
   recursion still owned the Myers loop. The seam collapse isn't a refinement here;
   it's the whole result.
 - **The default timeout doesn't have a speedup, because the two sides didn't do
   the same job.** Upstream spent its full second and returned 4 diffs without line
-  mode, or 903 to 1,143 diffs on the plain default call, depending on the run. The
+  mode, or 1,107 to 1,117 diffs on the plain default call, depending on the run. The
   migrated seam finished the diff upstream was on its way to, at 2,177 and 2,210
-  diffs, in 280 to 285 ms and 114 to 115 ms. Those times belong beside the
+  diffs, in 285 to 290 ms and 115 to 116 ms. Those times belong beside the
   headline, and they aren't ratios over comparable work.
 - **Record kernels split cleanly by how much work they contain.** Semantic and
-  efficiency cleanup won at 2.31x to 2.34x and 1.73x, while cleanup merge ran at
-  0.18x to 0.19x and the tuple readers at 0.19x on an already-merged diff. A
+  efficiency cleanup won at 2.32x to 2.33x and 1.74x, while cleanup merge ran at
+  0.18x and the tuple readers at 0.19x on an already-merged diff. A
   native tuple codec made the boundary much cheaper, but it didn't make trivial
   record work cheap enough to cross it.
 - **Finite deadlines run natively, with an approximation named plainly.** The host
@@ -133,8 +133,15 @@ untouched tuple, and code that depends on that identity isn't in this scope.
   buffer cap go upstream. The kernel also returns a fallback signal if its explicit
   task stack or diff list fills, rather than trapping or truncating a diff.
 
-Initialization and null-input exceptions also remain as they were. The import
-that made the pick conditional deserves its dates kept apart. At selection
+Call signatures aren't a fallback case, because Python raises before a shim
+gets to run. Each shim therefore carries upstream's parameter names, arity,
+and qualified name, so an extra or missing argument and an unexpected keyword
+raise upstream's own `TypeError` wording, while an ordinary keyword call such
+as `diff_xIndex(diffs, loc=1)` works. The harness compares those outcomes
+with stage 0 directly. Initialization and null-input exceptions also remain
+as they were.
+
+The import that made the pick conditional deserves its dates kept apart. At selection
 time, 8 of 9 imports resolved against a preregistered 90% floor, because the
 scanner couldn't resolve the implicit `__doc__` import. It has since learned
 the module data Python itself provides and resolves all nine in the
@@ -162,12 +169,19 @@ The pilot passes the deadline in as work instead:
    that has already passed into a budget of zero. Those cases match upstream exactly,
    including the half match that a positive timeout enables even when the deadline
    itself has passed.
-2. For a future deadline, the shim first runs the kernel with a budget sized to the
-   time remaining. The kernel marks a
-   result whose budget ran out. If the deadline hasn't actually passed yet, the shim
-   scales the budget from the run it just measured on this call and this machine,
-   rather than from a constant somebody tuned once, and runs it again. A run
-   therefore won't report a deadline early, although a retry can overshoot one.
+2. For a future deadline, the shim first runs the kernel with a budget sized
+   to the time remaining, at a deliberately rough 60 million steps a second
+   and with a floor of 200,000 steps. The kernel marks a result whose budget
+   ran out. If the deadline hasn't actually passed yet, the shim sizes the
+   next run to the time that's left at the rate it just measured on this call
+   and this machine, with no margin and no floor at the old budget. That
+   detail matters more than it sounds. The first version floored the retry
+   at the old budget plus one step, so it reran the whole diff for one extra
+   step and overshot by most of a second run. A retry now can be smaller
+   than the best run so far, which is why the shim keeps that run, and an
+   estimate that lands early simply earns one more, smaller run. A run
+   therefore won't report a deadline early, although setup the budget
+   doesn't count can still push it a little past one.
 3. The kernel counts Myers steps and checks the budget at the start of every outer
    bisect iteration, which is where upstream reads `time.time()`. A spent budget breaks that bisect into a deletion and an insertion, and every later
    bisect does the same, while prefix trims, half matches, line mode's rediffing, and
@@ -330,20 +344,27 @@ pinned commit, and it finished green.
   Verify refused `diff_commonPrefix` as an instance method, and the runner saves
   that refusal instead of treating it as a failure to work around.
 
-One honest limit belongs here rather than in a footnote. The parity harness proves
-the deadline's exact cases and the validity of its approximate ones, but it can't
-prove how closely the calibrated budget lands on a deadline across machines. The
-shim retries when a budget runs out before the deadline does, so a run won't report
-a deadline that hasn't passed, while a retry can still overshoot one. The default
-calls below finished in their first budget, so they don't measure that overshoot.
+One honest limit belongs here rather than in a footnote. The parity harness
+proves the deadline's exact cases and the validity of its approximate ones,
+and a fake clock now checks the retry arithmetic deterministically, because
+a real timing assertion on a shared machine never is. Neither proves how
+closely the calibrated budget lands on a deadline across machines. I did
+measure that overshoot on this machine, and the numbers sit with the default
+timeout below rather than behind a claim that they don't exist.
 
 ## The Numbers, on the Native Bridge
 
-I ran the whole benchmark three times, with five interleaved rounds in each run and
-the stage order reversed on alternate rounds. The ranges below cover the three run
-medians, so the second decimal doesn't pretend to be stable when it moved. It's one
-shared, unpinned Linux x86-64 machine running CPython 3.14, and the absolutes belong
-to that machine. Every run rebuilt the pilot and passed parity and the suite first.
+I ran the whole benchmark three times on 2027-01-01, after review changed
+the bridge underneath the pilot and a few of its shims, with five interleaved
+rounds in each run and the stage order reversed on alternate rounds. The
+ranges below cover the three run medians, so the second decimal doesn't
+pretend to be stable when it moved. It's one shared, unpinned Linux x86-64
+machine running CPython 3.14, other sessions were working on it throughout
+with the one-minute load average around 2 to 3, and the absolutes belong to
+that machine. Every run rebuilt the pilot and passed parity and the suite
+first. The kernel object stayed at 47,832 B, while the extension measured
+126,080 B; a few hundred of those bytes are the bridge's absent-key helper,
+which tuple lists never call.
 
 ### Upstream's speed test, at every stage
 
@@ -351,16 +372,18 @@ The frozen pair is 12,979 and 11,918 bytes, the timeout is disabled, a reverse d
 warms each stage up, and the call is `diff_main(text1, text2, False)` end to end
 through Python. All four stages produced upstream's 2,187 diffs exactly.
 
-- **Stage 0, upstream:** 6,529.453 to 6,569.085 ms.
-- **Stage 1, leaves:** 6,511.971 to 6,572.413 ms, or 1.00x to 1.01x. Common prefixes
+- **Stage 0, upstream:** 6,490.115 to 6,671.340 ms.
+- **Stage 1, leaves:** 6,524.606 to 6,693.206 ms, or 0.99x to 1.00x. Common prefixes
   and tuple readers weren't where six and a half seconds were going.
-- **Stage 2, plus cleanup, half match, and Bitap:** 6,541.837 to 6,566.028 ms, or
-  about 1.00x. This stage crosses the tuple boundary on every cleanup during the
+- **Stage 2, plus cleanup, half match, and Bitap:** 6,542.342 to 6,738.719 ms, or
+  0.99x to 1.00x. This stage crosses the tuple boundary on every cleanup during the
   diff, and it still neither won nor lost anything worth naming, because the Python
   Myers loop dwarfed everything around it.
-- **Stage 3, the collapsed seam:** 279.350 to 282.937 ms, or **23.22x to 23.49x
+- **Stage 3, the collapsed seam:** 284.743 to 286.203 ms, or **22.68x to 23.43x
   faster**. Shim, native tuple codec, scratch layout, and the 2,187 tuples coming
-  back are all inside that time.
+  back are all inside that time. Most of that range is upstream moving between
+  runs on a shared machine, since the migrated medians stayed within 1.5 ms of
+  each other.
 
 That progression is more informative than the headline alone. Piecemeal leaves were
 honest work and they bought nothing end to end, which is the same lesson Markdown
@@ -378,41 +401,68 @@ gets a complete answer sooner than upstream gives up on one, but the work isn't
 comparable and a ratio would hide exactly that.
 
 - **Only the clock changed** (`diff_main(text1, text2, False)`): stages 0 through 2
-  all spent 1,000.3 to 1,000.9 ms and returned the same 4 diffs. Stage 3 finished in
-  279.594 to 285.224 ms and returned 2,177 diffs every time. That count differs from
+  all spent 1,000.4 to 1,001.1 ms and returned the same 4 diffs. Stage 3 finished in
+  285.137 to 290.488 ms and returned 2,177 diffs every time. That count differs from
   the speed test's 2,187 because a positive timeout enables the half match, not
   because anything was cut short.
 - **The plain default call** (`diff_main(text1, text2)`, so line mode is on): upstream
-  spent 1,000.456 to 1,000.473 ms and returned 903, 1,143, and 1,107 diffs in the
+  spent 1,000.466 to 1,000.490 ms and returned 1,117, 1,107, and 1,117 diffs in the
   three runs, which is a good reminder that its deadline result isn't reproducible
-  either. Stage 1 spent about a second and stage 2 spent 1,001.607 to 1,002.338 ms,
-  with counts that also moved between runs. Stage 3 finished in 114.202 to 115.146 ms
+  either. Stage 1 spent about a second and stage 2 spent 1,001.607 to 1,002.108 ms,
+  with counts that also moved between runs. Stage 3 finished in 115.369 to 115.961 ms
   and returned 2,210 diffs every time.
 
-A finite-deadline call that needs calibration pays for an extra run, and these calls
-didn't need one: the first budget held the whole diff. The parity harness covers the
-cases where a budget does run out, and upstream's own timeout test passes, but I
-haven't measured deadline overshoot across machines. The claim here is that default
-calls run natively and finish this workload, not that the calibrated budget lands on
-a second everywhere.
+A finite-deadline call that needs calibration pays for an extra run, and
+these calls didn't need one, because the first budget held the whole diff. So
+I measured the overshoot separately on the same texts and the same machine,
+at stage 3, taking the median of three runs at each timeout. Every diff
+rebuilt both texts.
+
+- **Mid-range deadlines now land close.** Without line mode, 5 ms took
+  5.13 ms (1.03x), 20 ms took 20.37 ms (1.02x), 100 ms took 100.37 ms
+  (1.00x), and 500 ms took 500.53 ms (1.00x). With line mode, 5 ms took
+  5.53 ms (1.11x), 10 ms took 10.31 ms (1.03x), and 50 and 100 ms each took
+  1.01x their deadline. Before the retry fix, the same matrix ran at 1.13x
+  to 1.18x without line mode and up to 1.42x with it, because the retry
+  reran the whole diff for one extra step.
+- **The floor still dominates below a millisecond, by design.** A 0.1 ms
+  timeout took 2.22 ms without line mode (22.25x) and 2.71 ms with it
+  (27.06x), and a 1 ms timeout took 2.11 and 2.77 ms. One whole
+  200,000-step floor run is the minimum unit of work here, plus the setup,
+  encoding, and cleanup that no budget counts. An already-expired deadline
+  is a different case, and it returned its exact zero-budget answer in
+  0.37 ms.
+- **Landing on time isn't the same as spending the time well.** The best run
+  is usually the first one, whose budget came from the rough initial rate,
+  so a 500 ms timeout without line mode returned 1,890 diffs even though a
+  single uncut run finishes these texts in about 289 ms. Calibration from a
+  small probe would use the deadline better, but it would also make every
+  ordinary finite-deadline diff that needs more than the probe pay for a
+  second setup, and I didn't want that trade in a pilot shim.
+
+Those are one machine's numbers, and a slower or busier machine will move
+them, especially the small deadlines where setup is most of the run. The
+claim here is that default calls run natively and finish this workload, and
+that the calibrated budget lands near a mid-range deadline on the machine I
+measured. It isn't a promise about a second everywhere.
 
 ### Exact line mode and the record kernels
 
-- **Line mode with the timeout disabled** ran **21.57x to 21.69x faster**, from
-  2,462.476 to 2,482.364 ms upstream down to 113.934 to 114.454 ms, with exact output.
+- **Line mode with the timeout disabled** ran **21.32x to 21.92x faster**, from
+  2,477.110 to 2,519.519 ms upstream down to 114.966 to 116.167 ms, with exact output.
   Integer line identifiers, the line diff, semantic cleanup, and the character
   rediff all stayed inside the one crossing.
 - **Semantic cleanup** over ten copies of the 2,187-record speed-test diff ran
-  **2.31x to 2.34x faster** (93.428 to 93.970 ms down to 40.056 to 40.693 ms), and
-  **efficiency cleanup** ran **1.73x faster** (61.553 to 62.218 ms down to 35.594 to
-  35.931 ms). The shim's domain guard and classes are included.
-- **Cleanup merge lost, at 0.18x to 0.19x** (5.993 to 6.068 ms upstream, 32.096 to
-  32.420 ms migrated over ten copies). The diff is already merged, so upstream mostly
+  **2.32x to 2.33x faster** (93.017 to 93.347 ms down to 40.003 to 40.311 ms), and
+  **efficiency cleanup** ran **1.74x faster** (62.096 to 62.911 ms down to 35.690 to
+  36.182 ms). The shim's domain guard and classes are included.
+- **Cleanup merge lost, at 0.18x** (5.968 to 6.038 ms upstream, 32.523 to
+  32.781 ms migrated over ten copies). The diff is already merged, so upstream mostly
   walks a list it already has, while the kernel pays the guard, the tape in both
   directions, scratch, and building the two sequences before it can agree that
   nothing needs doing.
 - **The tuple readers lost the same way, at 0.19x.** Fifty `diff_text1` and
-  `diff_levenshtein` pairs took 8.168 to 8.263 ms upstream and 43.484 to 44.186 ms
+  `diff_levenshtein` pairs took 8.182 to 8.254 ms upstream and 43.920 to 44.255 ms
   migrated. Reading 2,187 tuples in Python is cheap, and crossing with them to add up
   their lengths isn't, native codec or not.
 

@@ -85,10 +85,29 @@
          (cons (cat "    const " pn " = __am_pushBytes(" an ", \"" nm "\");\n") acc))
         (t acc))))
 
-  (def- emit-params-marshal ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> (list str)
+  ;; Which marshalling pass a parameter belongs to, matching the Node addon: data
+  ;; tapes first, plain values that may run caller code next, typed-array views last.
+  (def- param-phase ((ty str)) -> i64
+    (cond
+      ((sp/data-param-p ty) 0)
+      ((slice-ty-p ty) 2)
+      (t 1)))
+
+  ;; Marshalling lines for one pass over ps, keeping declaration order inside it.
+  ;; Views come last so a string-list getter that resizes an earlier view is seen the
+  ;; same way Node sees it, where the borrowed pointer has to be taken after every
+  ;; caller read or it may not describe the buffer any more.
+  (def- emit-phase-marshal ((ps (list sp/ParamSpec)) (idx i64) (phase i64) (acc (list str))) -> (list str)
     (if (null ps)
       acc
-      (emit-params-marshal (cdr ps) (fx+ idx 1) (emit-param-marshal (car ps) idx acc))))
+      (emit-phase-marshal (cdr ps) (fx+ idx 1) phase
+        (if (fx= (param-phase (sp/paramspec-ty (car ps))) phase)
+          (emit-param-marshal (car ps) idx acc)
+          acc))))
+
+  ;; All three marshalling passes, in the order the kernel's inputs are acquired.
+  (def- emit-params-marshal ((ps (list sp/ParamSpec)) (acc (list str))) -> (list str)
+    (emit-phase-marshal ps 0 2 (emit-phase-marshal ps 0 1 (emit-phase-marshal ps 0 0 acc))))
 
   (def- wasm-call-args ((ps (list sp/ParamSpec)) (idx i64) (acc (list str))) -> str
     (if (null ps)
@@ -116,16 +135,16 @@
         (cond
           ((equal ty "mut-bytes")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    new Uint8Array(" an ".buffer, " an ".byteOffset, " an ".byteLength).set(new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) new Uint8Array(__am_taBuffer.call(" an "), __am_taByteOffset.call(" an "), " pn ".len).set(new Uint8Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-f32-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    " an ".set(new Float32Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) " an ".set(new Float32Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-f64-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    " an ".set(new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) " an ".set(new Float64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           ((equal ty "mut-i64-slice")
            (emit-mut-writebacks (cdr ps) (fx+ idx 1)
-             (cons (cat "    " an ".set(new BigInt64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
+             (cons (cat "    if (" pn ".len > 0) " an ".set(new BigInt64Array(__am_mem.buffer, " pn ".ptr, " pn ".len));\n") acc)))
           (t (emit-mut-writebacks (cdr ps) (fx+ idx 1) acc))))))
 
   (def- emit-ret-expr ((ty str)) -> str
@@ -174,7 +193,7 @@
                           "    if (arguments.length !== " (str np) ") throw new TypeError(\"" nm " expects " (str np) " argument(s), got \" + arguments.length);\n"
                           "    const __am_mark = __am_bump;\n"
                           "    try {\n") nil))
-           (a2 (emit-params-marshal ps 0 a1))
+           (a2 (emit-params-marshal ps a1))
            (a2b (if (fx> (len ov-line) 0) (cons ov-line a2) a2))
            (a3b (if is-out
                   (let ((c1 (if (fx> (len cargs) 0) (cat cargs ", __am_o0, 4096n") "__am_o0, 4096n"))
@@ -234,7 +253,6 @@
     (cat
       "const __am_enc = new TextEncoder();\n"
       "const __am_dec = new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true });\n"
-      "const __am_toTag = Object.prototype.toString;\n"
       "const __am_MIN_SAFE = -9007199254740991n;\n"
       "const __am_MAX_SAFE = 9007199254740991n;\n"
       "const __am_MIN_I64 = -(1n << 63n);\n"
@@ -296,25 +314,31 @@
       "function __am_fromI64(v) {\n"
       "  return (v >= __am_MIN_SAFE && v <= __am_MAX_SAFE) ? Number(v) : v;\n"
       "}\n"
-      "function __am_isByteView(v) {\n"
-      "  if (!ArrayBuffer.isView(v)) return false;\n"
-      "  const tag = __am_toTag.call(v);\n"
-      "  return tag === \"[object Uint8Array]\" || tag === \"[object Int8Array]\";\n"
-      "}\n"
-      "function __am_isF32View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float32Array]\"; }\n"
-      "function __am_isF64View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object Float64Array]\"; }\n"
-      "function __am_isI64View(v) { return ArrayBuffer.isView(v) && __am_toTag.call(v) === \"[object BigInt64Array]\"; }\n"
+      "// Intrinsic typed-array getters, so a view's real type and extent come from its\n"
+      "// own slots rather than a Symbol.toStringTag or buffer accessor a caller wrote.\n"
+      "const __am_taProto = Object.getPrototypeOf(Uint8Array.prototype);\n"
+      "const __am_taTag = Object.getOwnPropertyDescriptor(__am_taProto, Symbol.toStringTag).get;\n"
+      "const __am_taBuffer = Object.getOwnPropertyDescriptor(__am_taProto, \"buffer\").get;\n"
+      "const __am_taByteLength = Object.getOwnPropertyDescriptor(__am_taProto, \"byteLength\").get;\n"
+      "const __am_taByteOffset = Object.getOwnPropertyDescriptor(__am_taProto, \"byteOffset\").get;\n"
+      "const __am_taLength = Object.getOwnPropertyDescriptor(__am_taProto, \"length\").get;\n"
+      "function __am_viewTag(v) { return ArrayBuffer.isView(v) ? __am_taTag.call(v) : undefined; }\n"
+      "function __am_isByteView(v) { const t = __am_viewTag(v); return t === \"Uint8Array\" || t === \"Int8Array\"; }\n"
+      "function __am_isF32View(v) { return __am_viewTag(v) === \"Float32Array\"; }\n"
+      "function __am_isF64View(v) { return __am_viewTag(v) === \"Float64Array\"; }\n"
+      "function __am_isI64View(v) { return __am_viewTag(v) === \"BigInt64Array\"; }\n"
       "function __am_checkOverlap(items) {\n"
       "  for (let i = 0; i < items.length; i++) {\n"
       "    const a = items[i][0], am = items[i][1];\n"
-      "    if (__am_toTag.call(a.buffer) === \"[object SharedArrayBuffer]\") {\n"
+      "    if (typeof SharedArrayBuffer !== \"undefined\" && __am_taBuffer.call(a) instanceof SharedArrayBuffer) {\n"
       "      throw new RangeError(\"SharedArrayBuffer views are not permitted when calling a Wasm function with mutable slices\");\n"
       "    }\n"
       "    for (let j = i + 1; j < items.length; j++) {\n"
       "      const b = items[j][0], bm = items[j][1];\n"
-      "      if ((am || bm) && a.buffer === b.buffer && a.byteLength > 0 && b.byteLength > 0) {\n"
-      "        const a0 = a.byteOffset, a1 = a0 + a.byteLength;\n"
-      "        const b0 = b.byteOffset, b1 = b0 + b.byteLength;\n"
+      "      const an = __am_taByteLength.call(a), bn = __am_taByteLength.call(b);\n"
+      "      if ((am || bm) && __am_taBuffer.call(a) === __am_taBuffer.call(b) && an > 0 && bn > 0) {\n"
+      "        const a0 = __am_taByteOffset.call(a), a1 = a0 + an;\n"
+      "        const b0 = __am_taByteOffset.call(b), b1 = b0 + bn;\n"
       "        if (a0 < b1 && b0 < a1) {\n"
       "          throw new RangeError(\"overlapping TypedArray views are not supported across Wasm linear memory\");\n"
       "        }\n"
@@ -340,15 +364,19 @@
       "  if (cnt > 16777216) throw __am_layoutErr();\n"
       "  const hdr = 16 + cnt * 8;\n"
       "  if (hdr > bytes.byteLength || __am_smallWord(dv, 8) !== 0) throw __am_layoutErr();\n"
-      "  const tape = bytes.byteLength - hdr, out = new Array(cnt);\n"
+      "  const tape = bytes.byteLength - hdr;\n"
       "  let prev = 0;\n"
       "  for (let i = 0; i < cnt; i++) {\n"
       "    const a = __am_smallWord(dv, 8 + i * 8), b = __am_smallWord(dv, 16 + i * 8);\n"
       "    if (a !== prev || b < a || b > tape) throw __am_layoutErr();\n"
-      "    out[i] = __am_dec.decode(bytes.subarray(hdr + a, hdr + b));\n"
       "    prev = b;\n"
       "  }\n"
       "  if (prev !== tape) throw __am_layoutErr();\n"
+      "  const out = new Array(cnt);\n"
+      "  for (let i = 0; i < cnt; i++) {\n"
+      "    const a = __am_smallWord(dv, 8 + i * 8), b = __am_smallWord(dv, 16 + i * 8);\n"
+      "    out[i] = __am_dec.decode(bytes.subarray(hdr + a, hdr + b));\n"
+      "  }\n"
       "  return out;\n"
       "}\n"
       "function __am_pairComp(bytes, dv, kind, word, off, slen) {\n"
@@ -395,28 +423,33 @@
         "  }\n"
         "  function __am_pushBytes(v, name) {\n"
         "    if (!__am_isByteView(v)) throw new TypeError(name + \" must be Buffer, Uint8Array, or Int8Array\");\n"
-        "    const src = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);\n"
-        "    const ptr = __am_alloc(src.byteLength, 16);\n"
-        "    new Uint8Array(__am_mem.buffer, ptr, src.byteLength).set(src);\n"
-        "    return { ptr, len: src.byteLength };\n"
+        "    const n = __am_taByteLength.call(v);\n"
+        "    const ptr = __am_alloc(n, 16);\n"
+        "    // A detached or out-of-bounds view holds no bytes, and building one over its\n"
+        "    // buffer would throw where the Node addon simply reads an empty view.\n"
+        "    if (n > 0) new Uint8Array(__am_mem.buffer, ptr, n).set(new Uint8Array(__am_taBuffer.call(v), __am_taByteOffset.call(v), n));\n"
+        "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushF32(v, name) {\n"
         "    if (!__am_isF32View(v)) throw new TypeError(name + \" must be Float32Array\");\n"
-        "    const ptr = __am_alloc(v.byteLength, 16);\n"
-        "    new Float32Array(__am_mem.buffer, ptr, v.length).set(v);\n"
-        "    return { ptr, len: v.length };\n"
+        "    const n = __am_taLength.call(v);\n"
+        "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
+        "    if (n > 0) new Float32Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushF64(v, name) {\n"
         "    if (!__am_isF64View(v)) throw new TypeError(name + \" must be Float64Array\");\n"
-        "    const ptr = __am_alloc(v.byteLength, 16);\n"
-        "    new Float64Array(__am_mem.buffer, ptr, v.length).set(v);\n"
-        "    return { ptr, len: v.length };\n"
+        "    const n = __am_taLength.call(v);\n"
+        "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
+        "    if (n > 0) new Float64Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushI64(v, name) {\n"
         "    if (!__am_isI64View(v)) throw new TypeError(name + \" must be BigInt64Array\");\n"
-        "    const ptr = __am_alloc(v.byteLength, 16);\n"
-        "    new BigInt64Array(__am_mem.buffer, ptr, v.length).set(v);\n"
-        "    return { ptr, len: v.length };\n"
+        "    const n = __am_taLength.call(v);\n"
+        "    const ptr = __am_alloc(__am_taByteLength.call(v), 16);\n"
+        "    if (n > 0) new BigInt64Array(__am_mem.buffer, ptr, n).set(v);\n"
+        "    return { ptr, len: n };\n"
         "  }\n"
         "  function __am_pushStr(v, name) {\n"
         "    __am_checkStr(v, name);\n"

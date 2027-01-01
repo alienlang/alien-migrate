@@ -400,7 +400,7 @@ jobs:
         env:
           CC: /nonexistent/cc
           AM_HOST_PROBE: ${{ matrix.probe }}
-          AM_EXPECT_NODE: ${{ matrix.node_major }}
+          AM_EXPECT_NODE: ${{ matrix.node_spec }}
           AM_EXPECT_PYTHON: ${{ matrix.python }}
         run: |
           set -euo pipefail

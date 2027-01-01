@@ -676,6 +676,90 @@
       "assert not doc['diagnostics'] and nd(doc)['go']['wave'] == 0, doc['diagnostics']\n"
       "print('PY_DATA_UNIT_OK')\n"))
 
+  ;; Returns part 7a of the scan driver (star boundaries, own data, and broken packages).
+  (def- scan-support-p7a () -> str
+    (cat
+      "# A star import doesn't carry a private name of any kind. The re-export is\n"
+      "# the case that matters, because the private name used to regain its proof\n"
+      "# one hop later, while a public alias for the same origin still carries.\n"
+      "for tag, init in [('star-priv', 'from .mod import _CONST, _leaf\\n'),\n"
+      "                  ('star-priv-direct', '_CONST = 1\\ndef _leaf():\\n    return 1\\n')]:\n"
+      "    doc, _ = scan(tag, {'pkg/__init__.py': init,\n"
+      "      'pkg/mod.py': '_CONST = 1\\ndef _leaf():\\n    return 1\\n',\n"
+      "      'm1.py': 'from pkg import *\\n',\n"
+      "      'main.py': 'from m1 import _CONST, _leaf\\n'\n"
+      "        'def go():\\n    return print(_CONST)\\ndef call():\\n    return _leaf()\\n'}, 'python')\n"
+      "    assert len(diags(doc, 'unresolved-import')) == 2, (tag, doc['diagnostics'])\n"
+      "    n = {c['id']: c for c in doc['nodes']}\n"
+      "    assert n['main.py:call']['unresolved_calls'] and not n['main.py:call']['callees'], (tag, n)\n"
+      "doc, _ = scan('star-alias', {'pkg/__init__.py': 'from .mod import _CONST as CONST, _leaf as leaf\\n',\n"
+      "  'pkg/mod.py': '_CONST = 1\\ndef _leaf():\\n    return 1\\n', 'm1.py': 'from pkg import *\\n',\n"
+      "  'main.py': 'from m1 import CONST, leaf\\ndef go():\\n    return print(CONST)\\n'\n"
+      "    'def call():\\n    return leaf()\\n'}, 'python')\n"
+      "assert not doc['diagnostics'] and nd(doc)['call']['callees'] == ['pkg/mod.py:_leaf'], doc\n"
+      "# A module's own data proves no more than another module's does, and an\n"
+      "# attribute's base isn't a reference to the base, so leaf.__doc__ earns no\n"
+      "# edge to leaf. Plain references and class methods still do.\n"
+      "doc, _ = scan('own-attrs', {'m.py': 'CONST = \"x\"\\ndef leaf():\\n    return 1\\n'\n"
+      "  'class C:\\n    def m(self):\\n        return 1\\n'\n"
+      "  'def a():\\n    return print(__spec__.origin)\\n'\n"
+      "  'def b():\\n    return print(leaf.__doc__)\\n'\n"
+      "  'def c():\\n    return print(CONST.strip)\\n'\n"
+      "  'def e():\\n    return print(__doc__.strip())\\n'\n"
+      "  'def f(xs):\\n    return list(map(leaf.__doc__, xs))\\n'\n"
+      "  'def g():\\n    return leaf\\ndef h():\\n    return print(C.m)\\n'}, 'python')\n"
+      "n = {c['id']: c for c in doc['nodes']}\n"
+      "assert all(n['m.py:' + k]['unresolved_calls'] and not n['m.py:' + k]['callees']\n"
+      "           for k in 'abcef'), n\n"
+      "assert n['m.py:g']['callees'] == ['m.py:leaf'] and n['m.py:h']['callees'] == ['m.py:C.m'], n\n"
+      "for needle in ('__spec__.origin', 'leaf.__doc__', 'CONST.strip', '__doc__.strip'):\n"
+      "    assert diags(doc, 'unresolved-call', needle), needle\n"
+      "doc, _ = scan('own-doc-none', {'m.py': '__doc__ = None\\n'\n"
+      "  'def a():\\n    return print(__doc__.strip())\\n'}, 'python')\n"
+      "assert nd(doc)['a']['unresolved_calls'], doc['diagnostics']\n"
+      "# Comprehension targets don't leak into the module, so coverage can't report\n"
+      "# imports of them as resolved. A walrus inside one still binds.\n"
+      "doc, _ = scan('comp-vars', {'m.py': 'XS = [item for item in (1, 2)]\\n'\n"
+      "  'YS: list = [thing for thing in (3,)]\\nZS = {k: k for k in (4,)}\\n'\n"
+      "  'WS = [y for x in (1,) if (y := x)]\\n',\n"
+      "  'main.py': 'from m import XS, y, item, thing, k, x\\n'\n"
+      "    'def go():\\n    return print(XS)\\n'}, 'python')\n"
+      "assert doc['resolver_coverage']['in_repo'] == 2, doc['resolver_coverage']\n"
+      "assert doc['resolver_coverage']['unresolved'] == 4, doc['resolver_coverage']\n"
+      "# A skipped __init__.py breaks its whole subtree rather than leaving a\n"
+      "# resolvable namespace or sibling module underneath it. The files keep\n"
+      "# their nodes, and imports from inside the subtree refuse too.\n"
+      "doc, _ = scan('skipped-subtree', {'bad/__init__.py': 'def x(:\\n',\n"
+      "  'bad/sub/mod.py': 'def leaf():\\n    return 1\\n',\n"
+      "  'bad/mod.py': 'import other\\ndef leaf():\\n    return 1\\n',\n"
+      "  'bad/other.py': 'def leaf():\\n    return 1\\n',\n"
+      "  'main.py': 'import bad.sub\\nimport bad.mod\\nfrom bad.sub import __path__\\n'\n"
+      "    'def go():\\n    return print(bad.sub.__path__, __path__)\\n'}, 'python')\n"
+      "assert doc['resolver_coverage']['in_repo'] == 0, doc['resolver_coverage']\n"
+      "assert len(diags(doc, 'unresolved-import')) == 4 and diags(doc, 'skipped-file', 'bad/__init__.py')\n"
+      "n = {c['id']: c for c in doc['nodes']}\n"
+      "assert 'bad/mod.py:leaf' in n and n['main.py:go']['unresolved_calls'], n\n"
+      "# Package data beside a submodule of the same name is documented and\n"
+      "# diagnosed, because Python's answer depends on import order. Importing\n"
+      "# that submodule itself, or re-exporting it, isn't a collision.\n"
+      "doc, _ = scan('data-collision', {'pkg/__init__.py': 'CONST = \"data\"\\n',\n"
+      "  'pkg/CONST.py': 'def leaf():\\n    return 1\\n',\n"
+      "  'main.py': 'import pkg\\nfrom pkg import CONST\\n'\n"
+      "    'def go():\\n    return print(CONST, pkg.CONST)\\n'\n"
+      "    'def a():\\n    return CONST.leaf()\\ndef b():\\n    return pkg.CONST.leaf()\\n'}, 'python')\n"
+      "n = {c['id']: c for c in doc['nodes']}\n"
+      "assert not n['main.py:go']['unresolved_calls'], doc['diagnostics']\n"
+      "assert all(n['main.py:' + k]['unresolved_calls'] and not n['main.py:' + k]['callees'] for k in 'ab'), n\n"
+      "for tag, init, main in [('collision-explicit', 'CONST = \"data\"\\n',\n"
+      "                          'import pkg.CONST\\ndef a():\\n    return pkg.CONST.leaf()\\n'),\n"
+      "                         ('collision-reexport', 'from . import CONST\\n',\n"
+      "                          'import pkg\\nfrom pkg import CONST\\ndef a():\\n    return pkg.CONST.leaf()\\n'\n"
+      "                          'def b():\\n    return CONST.leaf()\\n')]:\n"
+      "    doc, _ = scan(tag, {'pkg/__init__.py': init, 'pkg/CONST.py': 'def leaf():\\n    return 1\\n',\n"
+      "                        'main.py': main}, 'python')\n"
+      "    assert not doc['diagnostics'], (tag, doc['diagnostics'])\n"
+      "    assert all(c['callees'] == ['pkg/CONST.py:leaf'] for c in doc['nodes'] if c['file'] == 'main.py'), (tag, doc['nodes'])\n"))
+
   ;; Returns part 8 of the scan driver (the real Python module-data corpus and its coverage).
   (def- scan-support-p8 () -> str
     (cat
@@ -792,7 +876,7 @@
   (def test-scan-support ((py str) (nd str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
     (let* ((d (sh/path-join tmp "scan_support"))
            (_mk (sh/mkdir-p d))
-           (r (sh/exec-cmd (list py "-I" "-c" (cat (scan-support-p1) (scan-support-p2) (scan-support-p3) (scan-support-p4) (scan-support-p5) (scan-support-p6) (scan-support-p7) (scan-support-p8)) "./build/alien-migrate" d py nd) ""))
+           (r (sh/exec-cmd (list py "-I" "-c" (cat (scan-support-p1) (scan-support-p2) (scan-support-p3) (scan-support-p4) (scan-support-p5) (scan-support-p6) (scan-support-p7) (scan-support-p7a) (scan-support-p8)) "./build/alien-migrate" d py nd) ""))
            (_out (write-stdout (at r 1)))
            (_err (if (fx= (at r 0) 0) 0 (progn (print-err (at r 2)) 1))))
       (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "SCAN_SUPPORT_OK")

@@ -276,9 +276,9 @@
                 ind "}\n"))))))
 
   ;; True when this JavaScript runtime should encode p, rather than pass its value through.
-  (def- js-param-p ((p sp/ParamSpec) (node-p bool)) -> bool
+  (def- js-param-p ((p sp/ParamSpec) (rest (list sp/ParamSpec)) (node-p bool)) -> bool
     (and (sp/data-param-p (sp/paramspec-ty p))
-         (or (not node-p) (not (da/node-native-param-p p)))))
+         (or (not node-p) (not (da/node-native-param-p p rest)))))
 
   ;; True when this JavaScript runtime should decode f's return from a tape.
   (def- js-ret-p ((f sp/FnSpec) (node-p bool)) -> bool
@@ -291,7 +291,7 @@
       (join-rev acc)
       (let* ((p0 (car ps))
              (detail (sp/paramspec-detail p0))
-             (fn (if (and (fx> (len detail) 0) (js-param-p p0 node-p))
+             (fn (if (and (fx> (len detail) 0) (js-param-p p0 (cdr ps) node-p))
                    (cat "function __amDE" (str i) "_" (str j) "(v) {\n"
                         "  const w = __amDWriter();\n"
                         (js-enc (decode-schema detail) "v"
@@ -309,12 +309,12 @@
              (ty (sp/paramspec-ty p0))
              (nm (sp/paramspec-name p0))
              (arg (cond
-                    ((and (equal ty "substr") (js-param-p p0 node-p))
+                    ((and (equal ty "substr") (js-param-p p0 (cdr ps) node-p))
                      (cat "__amDSubstrTape(args[" (str at) "], args[" (str (fx+ at 1))
                           "], args[" (str (fx+ at 2)) "], \"" nm "\")"))
-                    ((and (equal ty "match") (js-param-p p0 node-p))
+                    ((and (equal ty "match") (js-param-p p0 (cdr ps) node-p))
                      (cat "__amDMatchTape(args[" (str at) "], \"" nm "\")"))
-                    ((and (fx> (len (sp/paramspec-detail p0)) 0) (js-param-p p0 node-p))
+                    ((and (fx> (len (sp/paramspec-detail p0)) 0) (js-param-p p0 (cdr ps) node-p))
                      (cat "__amDE" (str i) "_" (str j) "(args[" (str at) "])"))
                     (t (cat "args[" (str at) "]")))))
         (js-call-args (cdr ps) i (fx+ j 1)
@@ -408,16 +408,35 @@
       "// and booleans all compare correctly without a BigInt.\n"
       "function __amDNum(dv, p) { return dv.getUint32(p, true) + dv.getInt32(p + 4, true) * 4294967296; }\n"
       "function __amDI64(dv, p) { const v = __amDNum(dv, p); return Number.isSafeInteger(v) ? v : dv.getBigInt64(p, true); }\n"
-      "// UTF-8 proof for the checking pass. Short pure-ASCII strings, which is most of a\n"
-      "// token, scan faster than the decoder runs; anything longer or higher goes to the\n"
-      "// strict decoder, whose result nobody keeps.\n"
+      "// UTF-8 proof for the checking pass, with the same rules the native bridges use:\n"
+      "// no overlong forms, no surrogates, and nothing past U+10FFFF. It reads bytes and\n"
+      "// builds nothing, because a string decoded here would exist before the rest of\n"
+      "// the tape had been proven, which is the one thing this pass promises not to do.\n"
+      "// The strict decoder still runs in the building pass, once the layout is known.\n"
       "function __amDCkStr(buf, p, n) {\n"
-      "  if (n <= 64) {\n"
-      "    let ascii = true;\n"
-      "    for (let i = 0; i < n; i++) if (buf[p + i] > 127) { ascii = false; break; }\n"
-      "    if (ascii) return;\n"
+      "  const z = p + n;\n"
+      "  let i = p;\n"
+      "  while (i < z) {\n"
+      "    const b0 = buf[i];\n"
+      "    if (b0 < 128) { i++; continue; }\n"
+      "    if (b0 >= 194 && b0 <= 223) {\n"
+      "      if (i + 1 >= z || (buf[i + 1] & 192) !== 128) throw __amDLayout();\n"
+      "      i += 2; continue;\n"
+      "    }\n"
+      "    if (b0 >= 224 && b0 <= 239) {\n"
+      "      if (i + 2 >= z) throw __amDLayout();\n"
+      "      const b1 = buf[i + 1], b2 = buf[i + 2];\n"
+      "      if ((b1 & 192) !== 128 || (b2 & 192) !== 128 || (b0 === 224 && b1 < 160) || (b0 === 237 && b1 >= 160)) throw __amDLayout();\n"
+      "      i += 3; continue;\n"
+      "    }\n"
+      "    if (b0 >= 240 && b0 <= 244) {\n"
+      "      if (i + 3 >= z) throw __amDLayout();\n"
+      "      const b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];\n"
+      "      if ((b1 & 192) !== 128 || (b2 & 192) !== 128 || (b3 & 192) !== 128 || (b0 === 240 && b1 < 144) || (b0 === 244 && b1 >= 144)) throw __amDLayout();\n"
+      "      i += 4; continue;\n"
+      "    }\n"
+      "    throw __amDLayout();\n"
       "  }\n"
-      "  try { __amDDec.decode(buf.subarray(p, p + n)); } catch { throw __amDLayout(); }\n"
       "}\n"))
 
   ;; Shared JavaScript helpers, part 2: ranges, whose shape isn't a schema either.
@@ -429,19 +448,32 @@
       "  return __amDUtf8(v);\n"
       "}\n"
       "function __amDPutStr(w, v, where) { const bs = __amDStrBytes(v, where); __amDWord(w, bs.byteLength); __amDPut(w, bs); }\n"
+      "// The intrinsic typed-array getters, taken once. They answer from the view's own\n"
+      "// slots, so a subclass that names itself with Symbol.toStringTag is still the\n"
+      "// Uint8Array it is, and no accessor a caller wrote runs to say otherwise.\n"
+      "const __amDTaProto = Object.getPrototypeOf(Uint8Array.prototype);\n"
+      "const __amDTaTag = Object.getOwnPropertyDescriptor(__amDTaProto, Symbol.toStringTag).get;\n"
+      "const __amDTaBytes = Object.getOwnPropertyDescriptor(__amDTaProto, \"byteLength\").get;\n"
       "function __amDRawBytes(v, where) {\n"
-      "  const tag = ArrayBuffer.isView(v) ? Object.prototype.toString.call(v) : \"\";\n"
-      "  if (tag !== \"[object Uint8Array]\" && tag !== \"[object Int8Array]\") throw new TypeError(where + \": expected Uint8Array or Int8Array\");\n"
+      "  const tag = ArrayBuffer.isView(v) ? __amDTaTag.call(v) : undefined;\n"
+      "  if (tag !== \"Uint8Array\" && tag !== \"Int8Array\") throw new TypeError(where + \": expected Uint8Array or Int8Array\");\n"
+      "  // A detached view, and one a resize left out of bounds, holds no bytes. Copying\n"
+      "  // it would throw on the detached buffer, while the addon reads an empty view.\n"
+      "  if (__amDTaBytes.call(v) === 0) return new Uint8Array(0);\n"
       "  // A copy from the view itself, so a Buffer doesn't bring its pool, an own\n"
       "  // buffer or byteLength property can't lie about it, and signed bytes stay raw.\n"
       "  return new Uint8Array(v);\n"
       "}\n"
       "function __amDIndex(v, where) {\n"
+      "  // An integer past the safe range is out of range rather than the wrong type,\n"
+      "  // whichever spelling it arrived in. The safe bound still comes before any\n"
+      "  // indexing, and a fraction, NaN, or an infinity isn't an index at all.\n"
       "  if (typeof v === \"bigint\") {\n"
-      "    if (v < -9007199254740991n || v > 9007199254740991n) throw new RangeError(where + \": substring offset is outside the usable range\");\n"
+      "    if (v < -9007199254740991n || v > 9007199254740991n) throw new RangeError(where + \": substring offset is outside any string, counted in UTF-16 code units\");\n"
       "    return Number(v);\n"
       "  }\n"
-      "  if (typeof v !== \"number\" || !Number.isSafeInteger(v)) throw new TypeError(where + \": substring offsets must be integer UTF-16 code-unit indices\");\n"
+      "  if (typeof v !== \"number\" || !Number.isInteger(v)) throw new TypeError(where + \": substring offsets must be integer UTF-16 code-unit indices\");\n"
+      "  if (!Number.isSafeInteger(v)) throw new RangeError(where + \": substring offset is outside any string, counted in UTF-16 code units\");\n"
       "  return v;\n"
       "}\n"
       "function __amDSubstr(v, lo0, hi0, where) {\n"
@@ -529,7 +561,8 @@
   (def js-data-runtime ((spec sp/SliceSpec)) -> str
     (js-runtime spec nil))
 
-  ;; Node's JavaScript codec for only the shapes that measured faster there.
+  ;; Node's JavaScript codec for the shapes that measured faster there, plus any
+  ;; native shape declared in front of one of those, so getter order doesn't change.
   (def node-js-data-runtime ((spec sp/SliceSpec)) -> str
     (js-runtime spec t))
 )

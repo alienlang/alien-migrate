@@ -406,6 +406,71 @@
       "    assert not dr['complete'] and any(needle in n for n in dr['notes']), (nid, dr)\n"
       ""))
 
+  ;; Returns part 3b of the ledger fixture script: unions, missing fields, and returned Buffers.
+  (def- ledger-script-p3b () -> str
+    (cat
+      "# Every member of a union has to be the one stated type or nothing. The\n"
+      "# top-level split is what lets the ordinary pipe spellings draft without\n"
+      "# letting string | bigint | null drop its bigint in any position, and a\n"
+      "# returned field that may be missing or a returned Buffer stays a TODO\n"
+      "# beside them, because the boundary can't carry either shape back.\n"
+      "ut = os.path.join(d, 'unionts')\n"
+      "write(ut, 'x.ts',\n"
+      "  'export function unionNull(v: string | bigint | null): string { return \"\"; }\\n'\n"
+      "  'export function unionRet(v: string): string | bigint | null { return v; }\\n'\n"
+      "  'export function unionField(v: { a: string | bigint | null }): string { return \"\"; }\\n'\n"
+      "  'export function unionTuple(v: [string | bigint | null, string]): string { return \"\"; }\\n'\n"
+      "  'export function unionUndef(v: string | bigint | undefined): string { return \"\"; }\\n'\n"
+      "  'export function unionList(v: { a: string | bigint | null }[]): string { return \"\"; }\\n'\n"
+      "  'export function missingNull(v: string): { a?: string | null } { return {}; }\\n'\n"
+      "  'export function missingNested(v: string): { a?: { b: string } | null } { return {}; }\\n'\n"
+      "  'export function bufferRet(v: string): [Buffer, string, bigint] { return [Buffer.from(v), v, 0n]; }\\n'\n"
+      "  'export function bufferField(v: string): { raw: Buffer } { return { raw: Buffer.from(v) }; }\\n'\n"
+      "  'export function bufferOpt(v: string): Buffer | null { return Buffer.from(v); }\\n'\n"
+      "  'export function bufferList(v: string): { raw: Buffer }[] { return []; }\\n'\n"
+      "  'export function nullFirst(v: null | string): string { return \"\"; }\\n'\n"
+      "  'export function nullRec(v: null | { a: string }): string { return \"\"; }\\n'\n"
+      "  'export function nullTuple(v: null | [bigint, string]): string { return \"\"; }\\n'\n"
+      "  'export function bothIn(v: string | null | undefined): string { return \"\"; }\\n'\n"
+      "  'export function retNull(v: string): null | string { return v; }\\n'\n"
+      "  'export function optInNull(v: { a?: string | null }): string { return \"\"; }\\n'\n"
+      "  'export function bufIn(v: { raw: Buffer }): Buffer { return v.raw; }\\n'\n"
+      "  'export function u8Ret(v: string): { raw: Uint8Array } { return { raw: new Uint8Array(0) }; }\\n')\n"
+      "run('plan', '--repo', ut, '--target', 'node', '--node', ndb)\n"
+      "for nid in ('unionNull', 'unionRet', 'unionField', 'unionTuple', 'unionUndef', 'unionList',\n"
+      "            'missingNull', 'missingNested', 'bufferRet', 'bufferField', 'bufferOpt', 'bufferList'):\n"
+      "    dr = draft(ut, 'x.ts:' + nid, 'node')['draft']\n"
+      "    assert not dr['complete'] and 'TODO-type' in dr['contract'] and dr['notes'], (nid, dr)\n"
+      "assert any('more than one boundary type' in n for n in draft(ut, 'x.ts:unionNull', 'node')['draft']['notes'])\n"
+      "assert any('may be missing' in n for n in draft(ut, 'x.ts:missingNull', 'node')['draft']['notes'])\n"
+      "assert any('plain Uint8Array' in n for n in draft(ut, 'x.ts:bufferField', 'node')['draft']['notes'])\n"
+      "for nid in ('nullFirst', 'nullRec', 'nullTuple', 'bothIn', 'retNull', 'optInNull', 'bufIn', 'u8Ret'):\n"
+      "    dr = draft(ut, 'x.ts:' + nid, 'node')['draft']\n"
+      "    assert dr['complete'], (nid, dr)\n"
+      "assert '(return bytes-out)' in draft(ut, 'x.ts:bufIn', 'node')['draft']['contract']\n"
+      "# The lone Buffer return is a Node fact rather than a JavaScript one.\n"
+      "wt = os.path.join(d, 'unionwasm')\n"
+      "write(wt, 'x.ts', 'export function buf(v: Buffer): Buffer { return v; }\\n'\n"
+      "  'export function u8(v: Uint8Array): Uint8Array { return v; }\\n')\n"
+      "run('plan', '--repo', wt, '--target', 'wasm', '--node', ndb)\n"
+      "dr = draft(wt, 'x.ts:buf', 'wasm')['draft']\n"
+      "assert not dr['complete'] and any('plain Uint8Array' in n for n in dr['notes']), dr\n"
+      "assert draft(wt, 'x.ts:u8', 'wasm')['draft']['complete']\n"
+      "# Python gets the same top-level split, so an optional field inside a tuple\n"
+      "# no longer defeats the optional around the tuple, in either order or nested.\n"
+      "up = os.path.join(d, 'unionpy')\n"
+      "write(up, 'm.py',\n"
+      "  'def a(v: tuple[int | None, str] | None) -> int:\\n    return 0\\n\\n'\n"
+      "  'def b(v: None | tuple[int | None, str]) -> int:\\n    return 0\\n\\n'\n"
+      "  'def d(v: tuple[tuple[int | None, str] | None, int]) -> int:\\n    return 0\\n\\n'\n"
+      "  'def e(v: str | int | None) -> int:\\n    return 0\\n')\n"
+      "run('plan', '--repo', up, '--python', pyb)\n"
+      "for nid in 'abd':\n"
+      "    assert draft(up, 'm.py:' + nid)['draft']['complete'], nid\n"
+      "dr = draft(up, 'm.py:a')['draft']\n"
+      "assert '(optional (tuple Tuple (f0 (optional i64)) (f1 str)))' in dr['contract'], dr\n"
+      "assert not draft(up, 'm.py:e')['draft']['complete']\n"))
+
   ;; Returns part 4 of the ledger fixture script: mutating arguments, empty plans, and cycles.
   (def- ledger-script-p4 () -> str
     (cat
@@ -1024,7 +1089,7 @@
     (let* ((d (sh/path-join tmp "ledger"))
            (_mk (sh/mkdir-p d))
            (r (sh/exec-cmd
-                (list py "-I" "-c" (cat (ledger-script-p1) (ledger-script-p2) (ledger-script-p3) (ledger-script-p3a) (ledger-script-p4) (ledger-script-p5) (ledger-script-p6) (ledger-script-p7) (ledger-script-p8))
+                (list py "-I" "-c" (cat (ledger-script-p1) (ledger-script-p2) (ledger-script-p3) (ledger-script-p3a) (ledger-script-p3b) (ledger-script-p4) (ledger-script-p5) (ledger-script-p6) (ledger-script-p7) (ledger-script-p8))
                       "./build/alien-migrate" d py nd adir)
                 "")))
       (if (not (fx= (at r 0) 0))

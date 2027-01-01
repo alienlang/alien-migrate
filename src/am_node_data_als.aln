@@ -46,7 +46,8 @@
       "    (if (= (call-leaf am-d-np-ok env (np_typeof env v ty)) 0) (return -1))\n"
       "    (return (ptr-load-i32 ty 0))))\n"
       "\n"
-      ";; True when v is an array, a proxy for one included, and -1 when asking threw.\n"
+      ";; True when v is a plain array, and -1 when asking threw. A proxy isn't one here,\n"
+      ";; so a native tuple refuses it by type rather than walking somebody's traps.\n"
       "(def- am-d-is-array ((env i64) (v i64)) -> i64\n"
       "  (alloca-fixed fl (array u8 1) :align 1\n"
       "    (if (= (call-leaf am-d-np-ok env (np_is_array env v fl)) 0) (return -1))\n"
@@ -351,12 +352,12 @@
               (b-field-fns (at sch 2) 0 prefix nil))))))
 
   ;; One data parameter's encoder, named by export and parameter the way the bridge calls it.
-  (def- param-codec ((p sp/ParamSpec) (i i64) (j i64)) -> str
+  (def- param-codec ((p sp/ParamSpec) (rest (list sp/ParamSpec)) (i i64) (j i64)) -> str
     (let* ((nm (cat "am_de_" (str i) "_" (str j)))
            (ty (sp/paramspec-ty p))
            (detail (sp/paramspec-detail p)))
       (cond
-        ((da/node-native-param-p p)
+        ((da/node-native-param-p p rest)
          (let ((sch (da/decode-schema detail)))
            (cat (da/als-const (cat nm "_s") (sp/paramspec-name p))
                 "(def- " nm " ((ctx i64) (v i64) (out (ptr i64 mut) :borrowed)) -> i64\n"
@@ -371,7 +372,7 @@
   (def- params-codec ((ps (list sp/ParamSpec)) (i i64) (j i64) (acc (list str))) -> str
     (if (null ps)
       (s/join-nonempty (reverse acc) "")
-      (params-codec (cdr ps) i (fx+ j 1) (cons (param-codec (car ps) i j) acc))))
+      (params-codec (cdr ps) i (fx+ j 1) (cons (param-codec (car ps) (cdr ps) i j) acc))))
 
   ;; One export's data return: validate the whole tape, land exactly on its end, and only
   ;; then build anything. The second pass trusts the first, because the buffer is the

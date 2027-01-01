@@ -271,8 +271,9 @@ test-mcp: build
 	  tests/test_mcp.aln
 
 # Run the bounded host-version probe with the hosts PYTHON3 and NODE name.
-# AM_HOST_PROBE selects node, python, or all (the default), and AM_EXPECT_NODE
-# plus AM_EXPECT_PYTHON make a leg fail when it was handed another version.
+# AM_HOST_PROBE selects node, python, or all (the default). AM_EXPECT_NODE takes
+# a major or the range the matrix configured (such as >=22.18 <23), and it plus
+# AM_EXPECT_PYTHON make a leg fail when it was handed another version.
 test-host-versions: build
 	@set -eu; \
 	ALIEN_DIR="$(ALIEN_DIR)" PYTHON3="$${PYTHON3:-python3}" NODE="$${NODE:-node}" CC="$${CC:-cc}" \

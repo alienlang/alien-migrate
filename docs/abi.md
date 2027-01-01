@@ -199,6 +199,9 @@ Offsets at the host boundary are never bytes:
 There's no clamping and no negative indexing. Offsets must be integers with
 `0 <= start <= end <= length`, and anything else raises `IndexError` in
 Python or `RangeError` in Node and Wasm, with the units named in the message.
+An integer too large for a JavaScript number to name safely is out of range in
+the same way, whether it arrived as a number or a bigint. A fraction, `NaN`,
+or an infinity isn't an index at all, so those stay `TypeError`.
 A lone surrogate inside the range also refuses loudly, through
 `UnicodeEncodeError` in Python and `RangeError` in JavaScript, while one
 outside the range isn't looked at. Invalid text never becomes replacement
@@ -241,14 +244,23 @@ What the host sees does change, and the manifest is where that choice lives:
   accepts as absent and every other field refuses by type. Results are
   ordinary arrays, and the TypeScript declarations say
   `Array<[number | bigint, string]>` rather than marking an optional element
-  with `?`, because that marker would promise a caller may leave it out.
+  with `?`, because that marker would promise a caller may leave it out. A
+  `Proxy` around an array isn't a plain array, and it isn't a supported tuple
+  either. Node's addon refuses one by type, while JavaScript has no reliable
+  way to tell a proxy from its target, so nobody should rely on what the
+  JavaScript codec happens to read through its traps.
 
 A `bytes` field is the one genuinely new piece of tape. Python accepts `bytes`
 or `bytearray` and returns plain `bytes`, taking the real buffer rather than
 whatever a subclass's `__bytes__` claims. Node and Wasm accept a
 `Uint8Array`, a Node `Buffer` included, or an `Int8Array`, and they return a
 plain `Uint8Array` copy, so a signed view keeps its bytes and a Buffer doesn't
-bring its pool along. A `memoryview`, a `DataView`, and a `Uint16Array` don't
+bring its pool along. The JavaScript codec asks the intrinsic typed-array
+getters what a view is, so a subclass that names itself with
+`Symbol.toStringTag` is still the `Uint8Array` it is, and no accessor a
+caller wrote runs to say otherwise. A detached view, and one a resize left
+out of bounds, holds no bytes and crosses empty rather than throwing on its
+buffer. A `memoryview`, a `DataView`, and a `Uint16Array` don't
 qualify, because a field shouldn't have to guess which view or element width
 the caller meant. The bytes never become text, and invalid UTF-8 crosses
 exactly as it arrived.
@@ -287,9 +299,10 @@ Returned tapes get validated whole before any host value is built. The
 codec walks the entire layout first, checking tags, booleans, counts,
 lengths against the remaining buffer, each string's UTF-8, and that the walk
 ends exactly at the end, and only then does it walk again to build values.
-That check builds nothing, since it doesn't need to. The native check reads
-only the words that decide the layout and validates UTF-8 strictly in the
-bridge. A Python string that already failed that check goes to CPython's
+That check builds nothing, since it doesn't need to. Every check reads only
+the words that decide the layout and validates UTF-8 strictly as bytes, with
+the same rules on all three bridges, so a tape that's malformed at its very
+end doesn't leave a decoded string behind it. A Python string that already failed that check goes to CPython's
 decoder for the error alone, so callers still get its position and reason. A
 malformed tape raises `RuntimeError` in Python or `Error` in Node and Wasm,
 and invalid UTF-8 raises `UnicodeDecodeError` in Python. Input tapes share
@@ -304,7 +317,13 @@ reference to every field it is encoding, so a nested getter that edits its
 parent can't free the value early. Node's addon reads flat tuples by position,
 and its JavaScript codec reads records, lists, ranges, and matches the same
 way Wasm does. An exception caller code raised stays that exception on both
-hosts. Error paths still name the whole field, such as `toks[1].span.lo`, and
+hosts. Python's absent field is the one narrow exception, because absence
+itself arrives as an exception there: only a plain `KeyError` carrying the
+requested field alone counts, which is what CPython raises for a key a dict
+doesn't hold. A `KeyError` for another key, a subclass, or one with extra
+arguments reaches the caller unchanged, for required and optional fields
+alike. A plain `KeyError(field)` raised by hand can't be told from absence,
+so it reads as absence. Error paths still name the whole field, such as `toks[1].span.lo`, and
 the tape and any spilled heap output buffer are freed on every path the bridge
 owns. The tests compare Node's mixed routing with Wasm's whole JavaScript codec
 on shared shapes, including exact error types and messages.
@@ -313,13 +332,37 @@ Node's split is per parameter and return, not per function and not at runtime.
 Optional scalars, strings, and bytes stay in the addon, as do flat tuples and
 optionals around them, because those calls don't walk named properties.
 Records, record and tuple lists, nested tuples, substring ranges, and matches
-go to JavaScript. A mixed call therefore passes native shapes through its
-wrapper untouched while the wrapper tapes the rest, which is how a JavaScript
-match can still return an optional string built by the addon. Plain string
+go to JavaScript. One routing rule sits on top of the shapes, and it's about
+order rather than speed. The wrapper tapes its shapes before the addon runs at
+all, so a native shape declared in front of a JavaScript one goes to
+JavaScript too. Leaving it native would read the later record's getters
+first, and a getter that edits its neighbor would change a tape Wasm wouldn't
+change. A native shape with only native or plain parameters after it stays in
+the addon, which is how a JavaScript match can still return an optional string
+built there. Plain string
 lists stay native: the addon won small lists and list returns, while a
 JavaScript prototype won only large joins, so I didn't add a second string-list
 codec for a size the manifest can't know. List items were within noise, and I
 sent them to JavaScript with the other record lists for simplicity.
+
+Both JavaScript bridges acquire a call's inputs in the same three passes, and
+the routing above doesn't change what a caller can observe. Data-boundary
+parameters come first in declaration order, then plain scalars, strings, and
+string lists in declaration order, and typed-array views come last. The first
+error in that order is the one a caller sees. A getter can therefore edit a
+neighbor the bridge hasn't read yet and have that edit counted, while nothing
+it does reaches a value already snapshotted onto a tape.
+
+Views come last because Node borrows their backing pointer instead of copying
+them. No caller code runs between taking a view's pointer and length and
+calling the kernel, since holding the Node handle doesn't pin a buffer
+against a getter that resizes it or detaches it with `transfer()`. The kernel
+sees the live extent after every read, empty when the view is detached or out
+of bounds, and the overlap check for mutable slices judges that same extent.
+Wasm copies its views at the same point, so the two routes hand a kernel the
+same bytes. Python keeps plain declaration order instead, because exporting a
+buffer pins it against resizing while a later accessor runs, and the attempt
+raises `BufferError` rather than stranding a pointer.
 
 ## A Match Tape, With the Regex Staying on the Host
 
@@ -540,7 +583,7 @@ didn't come out the same way.
   took **2.20x less time** (14.8 ms to 6.7 ms) while remaining only 0.19x,
   because upstream still needs 1.3 ms and the host regex plus shim haven't
   gone anywhere. Markdown has since been rerun end to end on this shipped
-  codec, where stage 6 reached 1.00x core and 1.02x with extensions and the
+  codec, where stage 6 reached 1.01x core and 1.03x with extensions and the
   chatty stage 7 ran at 0.97x core, so nobody has to guess the converter's
   answer from these nodes. See `docs/pilot-markdown.md`.
 - **The token floor is about a microsecond now.** Raising 1,000 tokens took
@@ -568,7 +611,8 @@ didn't come out the same way.
   the evidence for the routing below rather than the shipped result. Marked has since been rerun on the shipped combination, where its data
   stage reached 0.22x beside the dated 0.10x first-codec result in
   `docs/pilot-marked.md`, so nobody has to update it by guessing from these shapes.
-- **The shipped Node combination keeps the wins without paying for the rest.**
+- **The Node combination kept the wins without paying for the rest, in the
+  synthetic run that chose the routing.**
   I checked the close shapes on their own first. Substrings were roughly even
   for a 60-unit range and fell to 0.45x native speed at 60,000 units, so they
   went to JavaScript. Optional strings, integers, booleans, floats, and bytes
@@ -586,10 +630,23 @@ didn't come out the same way.
   at 0.665 ms. Public Node-API charges per property where the JIT touched
   objects directly; Python's C API doesn't pay an interpreter to walk fields,
   which is why the same move has opposite answers on the two hosts.
-- **Wasm didn't move, which is what you'd expect.** It still runs the generated
-  JavaScript codec, and the same token list measured 0.741 ms before against
-  0.745 ms after. There's no native bridge in a Wasm slice, so pretending the
-  three targets now share one implementation would be false uniformity.
+- **Wasm didn't move in that run, which is what you'd expect.** It still runs
+  the generated JavaScript codec, and the same token list measured 0.741 ms
+  before against 0.745 ms after. There's no native bridge in a Wasm slice, so
+  pretending the three targets now share one implementation would be false
+  uniformity.
+- **Those synthetic routing numbers are dated now, and the pilots carry the
+  shipped claim.** Review later found that the JavaScript checking pass
+  decoded longer and non-ASCII strings before it had proven the whole tape,
+  so that pass validates UTF-8 as bytes now, and a flat tuple declared in
+  front of a record routes to JavaScript whole so getter order can't change
+  the tape. Returned token records, diff tuples, and the Wasm token list all
+  pass through that checking pass, which means I won't present the synthetic
+  absolutes above as what the shipped codec costs today. They stay here as
+  the evidence that chose the routing, in the same way the first codec's
+  pilot numbers do. Every pilot stage those changes could touch got rerun
+  under its published methodology instead, and the pilot reports carry the
+  current numbers.
 - **Two faster paths stay on the table, deliberately.** A single-pass decoder
   would have to build host values before it knew the tape was valid, so the
   tape still gets two passes and the first one just stopped building things.
@@ -644,24 +701,37 @@ path that skips that entirely.
 
 `verify` fuzzes the shapes it can draw honestly. Its drivers build ranges,
 records, tuples, bytes fields, their lists, and optionals from the manifest
-schema, and they compare dicts, tuples, and objects field by field with types
-intact, which keeps `True` from passing as `1`. It refuses a `match` export
+schema, starting from a fixed edge pool and then drawing every field of each
+random case independently from the seeded source. Small integers come up
+often enough to catch, the widths' boundaries and full `i64` values occur
+too, and JavaScript draws those integers as numbers while they're safe and
+bigints past that, which is the form the codec itself answers with. The
+drivers compare dicts, tuples, and objects field by field with types
+intact, which keeps `True` from passing as `1`. In JavaScript that includes
+the prototype and the own keys, so a class instance doesn't pass as the plain
+object the boundary returns, and a `Buffer` doesn't pass as its plain
+`Uint8Array` copy, or the other way around. It refuses a `match` export
 by name, because it doesn't know the caller's regex, so that node needs a
 domain harness that runs the real pattern.
 
 The contract drafter follows the same line, and fixed tuples are honest to
 draft because the annotation states every position. Python
 `list[tuple[int, str]]`, nested tuples, bytes, and optionals around those
-draft, as do TypeScript `[bigint, string]` tuples, lists of them, and a tuple
-or bytes field inside an inline object. The annotation doesn't name the
+draft, in the ordinary pipe spellings and in either order, as do TypeScript
+`[bigint, string]` tuples, lists of them, and a tuple
+or bytes field inside an inline object. Every member of a union still has to
+be the one stated type or nothing, so `string | bigint | null` keeps its
+bigint as a TODO rather than drafting the string alone. The annotation
+doesn't name the
 positions, though, so the draft calls them `f0`, `f1`, and so on, and its
 note says you may rename them. A variadic or empty tuple, a list inside a
 tuple, `Any`, a named type, TS `number`, a labeled tuple, and an optional TS
 element such as `string?` stay TODOs. That last one matters: `string | null`
 owns its position, while `string?` promises a caller may leave it out, and
 this boundary needs every position it declared. Named tokens, dicts,
-elements, regexes, and a returned `undefined` also stay TODOs with the reason
-attached.
+elements, regexes, a returned `undefined`, a returned field that may be
+missing even when `null` is also allowed, and a `Buffer` anywhere in returned
+data also stay TODOs with the reason attached.
 ## Where the Kernel Signature Is Checked
 
 The header check expands `str-list` to `const uint8_t *`, its length,

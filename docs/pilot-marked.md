@@ -18,7 +18,7 @@ replaced, and the newest stage runs slowest of all.
 ## At a Glance
 
 - **The data ABI, measured in place:** on the shipped codec, ranges ran at
-  **0.59x** on the 79 KB document and the full data stage at **0.22x**,
+  **0.58x** on the 79 KB document and the full data stage at **0.22x**,
   beside **0.50x** for v0.7.0. The 2026-12-31 first-host-codec run had put
   those stages at **0.44x** and **0.10x**, and both sets stay below with
   their crossing counts. Thirty-one nodes cross exactly, and I'd still keep
@@ -47,7 +47,7 @@ replaced, and the newest stage runs slowest of all.
   string-taking wrapper now has a fallback.
 - **Correctness:** 452 unmodified upstream unit tests passed at every
   stage in this release too, and ranges and data each matched baseline on
-  all 2,228 upstream spec inputs. The data tree also passed 322,152
+  all 2,228 upstream spec inputs. The data tree also passed 322,167
   differential and custom-rule checks plus 19 lone-surrogate checks.
 
 ## What v0.7.0 Integration Changed
@@ -235,6 +235,25 @@ related reason: marked snapshots prototype identity to decide whether its
 default fast paths are safe, and a wrapper added afterwards would look
 like a custom tokenizer.
 
+One fallback needed a guard in a different wrapper than the one that wrote
+it. `Renderer.codespan` falls back to its upstream body when `token.text`
+isn't a string, but that body calls the migrated `escapeHtmlEntities`, which
+used to hand the value to the bridge and throw where upstream returns
+`<code>123</code>`. The escaper now checks `typeof html` before its
+lone-surrogate test and leaves anything that isn't a string to upstream,
+since only upstream's coercion through `RegExp.test` can answer for one.
+That guard sits in the chatty stage, so it covers every later stage too,
+including the stages where the renderer itself is still upstream code.
+
+The other string helpers don't promise the same thing. Their TypeScript
+signatures say `string`, internal callers pass strings, and no upstream
+fallback path reaches them with anything else. Handing one a number or
+`null` from plain JavaScript may throw the bridge's `TypeError` instead of
+whatever coercion or error the upstream body would have produced. I didn't
+add a type check to every hot wrapper for a caller the types already rule
+out, and the parity checks now pin the codespan and escaper cases that the
+pilot does claim.
+
 ### Numbers, crossings, and what isn't comparable
 
 This run used five whole passes, one fresh process per stage per pass, with
@@ -312,37 +331,39 @@ than thousands of small decisions.
 ## The Shipped Codec, Rerun Without Retuning Anything
 
 The shipped combination recovered a lot of that loss, and marked still
-doesn't beat upstream. I reran exactly the same six stages, kernels,
-wrappers, documents, and crossing counts later on 2026-12-31, after the
-generator learned to write the JavaScript codec per schema and route each
-Node shape to whichever side had measured faster. Nothing in the migration
-changed to flatter it.
+doesn't beat upstream. The generator learned to write the JavaScript codec
+per schema and route each Node shape to whichever side had measured faster,
+and review later changed the bridge underneath the pilot along with one of
+its guards. I therefore reran exactly the same six stages, kernels,
+documents, and crossing counts on 2027-01-01, and everything below comes
+from that one run. Nothing in the migration changed to flatter it.
 
 Ranges now do the job they were supposed to do against native strings.
-They took the 79 KB document to **0.59x**, up from **0.44x** in the
+They took the 79 KB document to **0.58x**, up from **0.44x** in the
 2026-12-31 first-host-codec run above and ahead of the old collapsed tree's
-**0.49x** in this rerun. Tables and lists reached **0.50x** rather than
+**0.48x** in this rerun. Tables and lists reached **0.50x** rather than
 **0.31x**, and code closers got another **2.8x faster**. The data stage
-improved more in absolute terms, by **2.2x** on the main document, but it
+improved more in absolute terms, by **2.1x** on the main document, but it
 started too far behind: **0.22x** now, beside **0.10x** in the first-codec
 run and **0.50x** in v0.7.0.
 
-- **79 KB document:** baseline `5.486 ms`, Wave 0 `5.658 ms` (0.97x),
-  chatty `11.324 ms` (0.48x), collapsed `11.186 ms` (0.49x), ranges
-  `9.310 ms` (0.59x), and data `24.519 ms` (0.22x). The first codec had put
+- **79 KB document:** baseline `5.443 ms`, Wave 0 `5.594 ms` (0.97x),
+  chatty `11.227 ms` (0.48x), collapsed `11.246 ms` (0.48x), ranges
+  `9.354 ms` (0.58x), and data `25.141 ms` (0.22x). The first codec had put
   ranges at `12.288 ms` and data at `53.768 ms` on 2026-12-31.
-- **Autolinks, escapes, and tables:** data reached **0.20x**, **0.24x**, and
-  **0.14x**, against 0.11x, 0.11x, and 0.06x before. Ranges didn't move
+- **Autolinks, escapes, and tables:** data reached **0.19x**, **0.23x**, and
+  **0.13x**, against 0.11x, 0.11x, and 0.06x before. Ranges didn't move
   autolinks or escapes, which makes sense because neither document calls
   `firstLine`.
 - **Code closers and coarse work:** ranges cut the closer search to
-  `0.432 ms` from `10.676 ms` for native strings, although JavaScript still
+  `0.436 ms` from `10.665 ms` for native strings, although JavaScript still
   needs only `0.005 ms`. One coarse 73 KB escape remains the clear win at
-  **1.41x**, while a coarse decode stays at **0.91x**.
+  **1.45x**, while a coarse decode stays at **0.90x**.
 
-This rerun wasn't especially quiet either. Pass spans ran from 0.7 to 13.8
-percent, and 24 of 48 exceeded 3 percent, so I'd still ignore small
-neighbouring differences. Crossing counts didn't change at all, though:
+This rerun wasn't especially quiet either, since other sessions were working
+on the same unpinned machine and the one-minute load average sat around 3.
+Pass spans ran from 0.9 to 10.2 percent, and 29 of 48 exceeded 3 percent,
+so I'd still ignore small neighbouring differences. Crossing counts didn't change at all, though:
 8,764 on the main document through ranges and 11,405 on data, with 7,600 and
 11,200 for tables and lists. That's what makes the comparison useful. The
 codec changed the price of the same crossings, and the shape of the answer
@@ -364,7 +385,7 @@ hr, escape, br, code-span, and text tokens mostly rearrange a match the host
 already found, while checkbox, table row, and code-span rendering do a few
 string operations V8 handles directly. The escape document shows that
 cleanly, since adding those crossings took a stage that ranges hadn't changed
-from 0.82x to 0.24x. The same advice covers `closesFence`, `isListText`, and
+from 0.82x to 0.23x. The same advice covers `closesFence`, `isListText`, and
 `isOrderedText`, whose whole computation is a comparison after a host regex,
 along with the closer scan and run index on ordinary inline text and
 `splitCells` on ordinary rows. A row is a batch in shape, but it isn't enough
@@ -381,7 +402,7 @@ has.
 
 Correctness stayed boring, which is what I wanted. Every stage passed the
 same 452 unmodified upstream tests, ranges and data matched baseline on all
-2,228 spec inputs, and the data tree passed the same 322,152 differential
+2,228 spec inputs, and the data tree passed 322,167 differential
 and custom-rule checks plus 19 lone-surrogate checks. The data boundary is
 therefore a real expressibility tool with a much better codec than it had
 earlier that day. It just isn't a reason to move thousands of tiny decisions out

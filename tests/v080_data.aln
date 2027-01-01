@@ -296,6 +296,14 @@
       "       (put-u64! out 0 71)\n"
       "       (while (< i 69) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
       "       (put! out 77 195) (put! out 78 169) (put-u64! out 79 1) (put-u64! out 87 0) (return 95)))\n"
+      "    ((= mode 13) ;; a long valid string, then a boolean that isn't one\n"
+      "     (let ((i i64 0))\n"
+      "       (put-u64! out 0 71)\n"
+      "       (while (< i 71) (put! out (+ 8 i) 120) (set! i (+ i 1)))\n"
+      "       (put-u64! out 79 4294967297) (put-u64! out 87 0) (return 95)))\n"
+      "    ((= mode 14) ;; and a short non-ASCII one, which took the same old path\n"
+      "     (progn (put-u64! out 0 2) (put! out 8 195) (put! out 9 169)\n"
+      "            (put-u64! out 10 4294967297) (put-u64! out 18 0) (return 26)))\n"
       "    (t\n"
       "     (progn (put-u64! out 0 1) (put! out 8 97) (put-u64! out 9 1)\n"
       "            (put-u64! out 17 1) (put-u64! out 25 2) (put! out 33 98)\n"
@@ -365,11 +373,69 @@
       "    ((= mode 0) (progn (put-u64! out 0 16777216) (return 8)))\n"
       "    ((= mode 1) (progn (put-u64! out 0 -1) (return 8)))\n"
       "    ((= mode 2) (progn (put-u64! out 0 9007199254740993) (return 8)))\n"
-      "    (t (progn (put-u64! out 0 1) (put-u64! out 8 0) (return 16)))))\n"))
+      "    (t (progn (put-u64! out 0 1) (put-u64! out 8 0) (return 16)))))\n"
+      "\n"
+      ";; One i64 field, so verify's seeded draws have a small integer to find.\n"
+      "(def depth_of ((tape (slice u8))) -> i64\n"
+      "  (return (call-leaf word tape 0)))\n"))
+
+  ;; Shared data test kernels, part 5: borrowed views and acquisition order.
+  (def- kernel-p5 () -> str
+    (cat
+      "\n"
+      ";; Length of a borrowed view beside a tuple whose element may run caller code.\n"
+      "(def view_len ((b (slice u8)) (tape (slice u8))) -> i64\n"
+      "  (return (len b)))\n"
+      "\n"
+      ";; Sum of a borrowed view, so a check can see the kernel read live bytes.\n"
+      "(def view_sum ((b (slice u8)) (tape (slice u8))) -> i64\n"
+      "  (let ((i i64 0) (n i64 0))\n"
+      "    (while (< i (len b)) (set! n (+ n (at b i))) (set! i (+ i 1)))\n"
+      "    (return n)))\n"
+      "\n"
+      ";; Length of a view beside a string list, whose elements may be getters too.\n"
+      "(def view_len_list ((b (slice u8)) (xs (slice u8)) (offs (ptr i64)) (noffs i64)) -> i64\n"
+      "  (return (len b)))\n"
+      "\n"
+      ";; Length of a mutable view beside a tuple.\n"
+      "(def view_len_mut ((b (slice u8 mut)) (tape (slice u8))) -> i64\n"
+      "  (return (len b)))\n"
+      "\n"
+      ";; Length of a view beside a record, which is where Python's pin gets tested.\n"
+      "(def view_len_rec ((b (slice u8)) (tape (slice u8))) -> i64\n"
+      "  (return (len b)))\n"
+      "\n"
+      ";; The tuple from a tuple-first mixed call, unchanged.\n"
+      "(def mixed_order ((tape (slice u8)) (opts (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; The tuple from a record-first mixed call, unchanged.\n"
+      "(def mixed_order2 ((opts (slice u8)) (tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      ";; The tuple from a call with a string list in front of both data shapes.\n"
+      "(def order3 ((xs (slice u8)) (offs (ptr i64)) (noffs i64) (tape (slice u8))\n"
+      "             (opts (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"
+      "\n"
+      "\n"
+      ";; Fills a mutable view with nines and answers its length.\n"
+      "(def view_fill ((b (slice u8 mut)) (tape (slice u8))) -> i64\n"
+      "  (let ((i i64 0))\n"
+      "    (while (< i (len b)) (put! b i 9) (set! i (+ i 1)))\n"
+      "    (return (len b))))\n"
+      "\n"
+      ";; Lengths of two views beside a tuple, for the overlap check.\n"
+      "(def view_pair ((b (slice u8 mut)) (c (slice u8)) (tape (slice u8))) -> i64\n"
+      "  (return (+ (* (len b) 1000) (len c))))\n"
+      "\n"
+      ";; Bytes tape handed back as a string, so UTF-8 checks face exactly the input.\n"
+      "(def utf8_echo ((tape (slice u8)) (out (slice u8 mut))) -> i64\n"
+      "  (return (call-leaf copy-out tape out)))\n"))
 
   ;; Shared data test kernels, whole.
   (def- kernel () -> str
-    (cat (kernel-p1) (kernel-p2) (kernel-p3) (kernel-p4)))
+    (cat (kernel-p1) (kernel-p2) (kernel-p3) (kernel-p4) (kernel-p5)))
 
   ;; Python data checks, part 1.
   (def- py-checks-p1 () -> str
@@ -642,9 +708,105 @@
       "assert r.returncode == 0, r.stderr\n"
       "print(\"DATA_PY_OK\")\n"))
 
+  ;; Python data checks, part 4: absent fields against a caller's KeyError.
+  (def- py-checks-p4 () -> str
+    (cat
+      "# Only CPython's own absent-key signal means a field is missing. A dict\n"
+      "# subclass that raises KeyError for something else keeps its exception,\n"
+      "# identity included, whether the field was optional or required.\n"
+      "sentinel = KeyError(\"custom field exception\")\n"
+      "class RaisingBase(dict):\n"
+      "    def __getitem__(self, key):\n"
+      "        if key == \"base\":\n"
+      "            raise sentinel\n"
+      "        return super().__getitem__(key)\n"
+      "try:\n"
+      "    m.options_score(RaisingBase(breaks=True, gfm=False))\n"
+      "    raise AssertionError(\"custom KeyError was swallowed\")\n"
+      "except KeyError as e:\n"
+      "    assert e is sentinel, e\n"
+      "class RaisingBreaks(dict):\n"
+      "    def __getitem__(self, key):\n"
+      "        if key == \"breaks\":\n"
+      "            raise sentinel\n"
+      "        return super().__getitem__(key)\n"
+      "try:\n"
+      "    m.options_score(RaisingBreaks(gfm=False))\n"
+      "    raise AssertionError(\"custom KeyError was replaced\")\n"
+      "except KeyError as e:\n"
+      "    assert e is sentinel, e\n"
+      "class SubKey(KeyError):\n"
+      "    pass\n"
+      "def raising(exc):\n"
+      "    class D(dict):\n"
+      "        def __getitem__(self, key):\n"
+      "            if key == \"base\":\n"
+      "                raise exc\n"
+      "            return super().__getitem__(key)\n"
+      "    return D(breaks=True, gfm=False)\n"
+      "for exc in (SubKey(\"other\"), KeyError(), KeyError(\"base\", \"extra\"), KeyError(\"other\")):\n"
+      "    try:\n"
+      "        m.options_score(raising(exc))\n"
+      "        raise AssertionError((\"swallowed\", exc))\n"
+      "    except KeyError as e:\n"
+      "        assert e is exc, (e, exc)\n"
+      "# A plain KeyError naming the field can't be told from absence, and\n"
+      "# ordinary absence still works for exact dicts and subclasses alike.\n"
+      "assert m.options_score(raising(KeyError(\"base\"))) == 100\n"
+      "class Plain(dict):\n"
+      "    pass\n"
+      "assert m.options_score(Plain(breaks=True, gfm=False)) == 100\n"
+      "assert m.options_score({\"breaks\": True, \"gfm\": False}) == 100\n"
+      "for bad in (Plain(gfm=False), {\"gfm\": False}):\n"
+      "    try:\n"
+      "        m.options_score(bad); raise AssertionError(\"missing required field\")\n"
+      "    except TypeError as e:\n"
+      "        assert \"opts.breaks: missing field\" in str(e), e\n"
+      "class Missing(dict):\n"
+      "    def __missing__(self, key):\n"
+      "        raise KeyError(\"from __missing__\")\n"
+      "try:\n"
+      "    m.options_score(Missing(breaks=True, gfm=False)); raise AssertionError(\"__missing__\")\n"
+      "except KeyError as e:\n"
+      "    assert e.args == (\"from __missing__\",), e\n"
+      "class Supplies(dict):\n"
+      "    def __missing__(self, key):\n"
+      "        return \"/x\"\n"
+      "assert m.options_score(Supplies(breaks=True, gfm=False)) == 102\n"
+      "# Those paths don't leak references, including the restored exception.\n"
+      "import gc as _gc\n"
+      "_watched = [sentinel, RaisingBase(breaks=True, gfm=False), Plain(breaks=True, gfm=False)]\n"
+      "def _run():\n"
+      "    try:\n"
+      "        m.options_score(_watched[1])\n"
+      "    except KeyError:\n"
+      "        sentinel.__traceback__ = None\n"
+      "    assert m.options_score(_watched[2]) == 100\n"
+      "_run(); _gc.collect()\n"
+      "_before = [sys.getrefcount(x) for x in _watched]\n"
+      "for _ in range(2000):\n"
+      "    _run()\n"
+      "_gc.collect()\n"
+      "assert [sys.getrefcount(x) for x in _watched] == _before\n"
+      "# Exporting a bytearray pins it, so a later record accessor can't resize\n"
+      "# it under the kernel the way a JavaScript getter can.\n"
+      "ba = bytearray(b\"abcdef\")\n"
+      "seen = []\n"
+      "class Clearing(dict):\n"
+      "    def __getitem__(self, key):\n"
+      "        if key == \"base\":\n"
+      "            try:\n"
+      "                ba.clear(); seen.append(\"cleared\")\n"
+      "            except BufferError:\n"
+      "                seen.append(\"pinned\")\n"
+      "            return None\n"
+      "        return super().__getitem__(key)\n"
+      "assert m.view_len_rec(ba, Clearing(breaks=True, gfm=False)) == 6\n"
+      "assert len(ba) == 6 and seen == [\"pinned\"], seen\n"))
+
   ;; Python data checks, whole.
   (def- py-checks () -> str
-    (cat (py-checks-p1) (py-checks-p2) (py-checks-p3)))
+    (cat (py-checks-p1) (py-checks-p2) (py-checks-p4) (py-checks-p3)))
 
   ;; Node and Wasm data checks, part 1.
   (def- js-checks-p1 () -> str
@@ -846,8 +1008,8 @@
       "  \"const m = require(process.argv[1]); if (m.BACKEND !== 'js-fallback') process.exit(2); if (m.first_line('ab\\\\ncd', 0, 5) !== 'fallback:ab') process.exit(3);\",\n"
       "  process.argv[2]], {env: {...process.env, DATA_FALLBACK: \"1\"}, encoding: \"utf8\"});\n"
       "assert.strictEqual(r.status, 0, r.stderr);\n"
-      "// Node-API reports a detached view as zero bytes; Wasm's codec lets the\n"
-      "// engine throw instead, so this part deliberately isn't shared.\n"
+      "// A detached view is empty on both routes now; check() covers Wasm, and\n"
+      "// this keeps the addon honest beside it.\n"
       "const nodeM = require(process.argv[2]);\n"
       "const dab = new ArrayBuffer(4); const dview = new Uint8Array(dab);\n"
       "structuredClone(dab, {transfer: [dab]});\n"
@@ -912,9 +1074,120 @@
       "  console.log(\"DATA_JS_OK\");\n"
       "});\n"))
 
+  ;; Node and Wasm data checks, part 3: borrowed views, getter order, and the
+  ;; checking pass. It sits inside check(), so both routes answer for it.
+  (def- js-checks-p3 () -> str
+    (cat
+      "  // A borrowed view is taken after every caller read, so a getter that\n"
+      "  // resizes or detaches it can't leave the kernel an extent that's gone.\n"
+      "  // The length-only kernels keep these checks safe on the old code too.\n"
+      "  const resized = (fn) => {\n"
+      "    const ab = new ArrayBuffer(64, {maxByteLength: 64});\n"
+      "    const tuple = [7, \"x\"];\n"
+      "    Object.defineProperty(tuple, 0, {get() { ab.resize(0); return 7; }});\n"
+      "    return fn(new Uint8Array(ab), tuple);\n"
+      "  };\n"
+      "  assert.strictEqual(resized((v, t) => m.view_len(v, t)), 0, label);\n"
+      "  assert.strictEqual(resized((v, t) => m.view_len_mut(v, t)), 0, label);\n"
+      "  const dab2 = new ArrayBuffer(64); const dview2 = new Uint8Array(dab2);\n"
+      "  const detacher = [7, \"x\"];\n"
+      "  Object.defineProperty(detacher, 0, {get() { dab2.transfer(); return 7; }});\n"
+      "  assert.strictEqual(m.view_len(dview2, detacher), 0, label);\n"
+      "  const listAb = new ArrayBuffer(64, {maxByteLength: 64});\n"
+      "  const getterList = [\"a\"];\n"
+      "  Object.defineProperty(getterList, 0, {get() { listAb.resize(0); return \"a\"; }});\n"
+      "  assert.strictEqual(m.view_len_list(new Uint8Array(listAb), getterList), 0, label);\n"
+      "  const growAb = new ArrayBuffer(4, {maxByteLength: 64});\n"
+      "  const growView = new Uint8Array(growAb); growView.set([1, 2, 3, 4]);\n"
+      "  const grower = [7, \"x\"];\n"
+      "  Object.defineProperty(grower, 0, {get() { growAb.resize(6); new Uint8Array(growAb).set([5, 6], 4); return 7; }});\n"
+      "  assert.strictEqual(m.view_sum(growView, grower), 21, label); // live bytes, both routes\n"
+      "  // A mutable view the getter shrank gets written at its live length,\n"
+      "  // and the overlap check judges the extent the kernel would really see.\n"
+      "  const fillAb = new ArrayBuffer(64, {maxByteLength: 64});\n"
+      "  const fillView = new Uint8Array(fillAb);\n"
+      "  const shrinker = [7, \"x\"];\n"
+      "  Object.defineProperty(shrinker, 0, {get() { fillAb.resize(3); return 7; }});\n"
+      "  assert.strictEqual(m.view_fill(fillView, shrinker), 3, label);\n"
+      "  assert.deepStrictEqual(Array.from(fillView), [9, 9, 9], label);\n"
+      "  const pairAb = new ArrayBuffer(64, {maxByteLength: 64});\n"
+      "  const pairMut = new Uint8Array(pairAb, 0, 32);\n"
+      "  const pairView = new Uint8Array(pairAb, 16, 32);\n"
+      "  assert.throws(() => m.view_pair(pairMut, pairView, [0, \"x\"]), RangeError, label);\n"
+      "  const unoverlap = [7, \"x\"];\n"
+      "  Object.defineProperty(unoverlap, 0, {get() { pairAb.resize(16); return 7; }});\n"
+      "  assert.strictEqual(m.view_pair(pairMut, pairView, unoverlap), 0, label);\n"
+      "  // Data parameters are read in declaration order, whichever codec tapes\n"
+      "  // them, and a string list waits for the plain pass behind them.\n"
+      "  const traced = (fn) => {\n"
+      "    const trace = [], x = [7, \"before\"];\n"
+      "    Object.defineProperty(x, 0, {get() { trace.push(\"tuple\"); return 7; }});\n"
+      "    const y = {breaks: true, gfm: false,\n"
+      "               get base() { trace.push(\"record\"); x[1] = \"after\"; return \"v\"; }};\n"
+      "    return [fn(x, y, trace), trace];\n"
+      "  };\n"
+      "  assert.deepStrictEqual(traced((x, y) => m.mixed_order(x, y)),\n"
+      "                         [[7, \"before\"], [\"tuple\", \"record\"]], label);\n"
+      "  assert.deepStrictEqual(traced((x, y) => m.mixed_order2(y, x)),\n"
+      "                         [[7, \"after\"], [\"record\", \"tuple\"]], label);\n"
+      "  assert.deepStrictEqual(traced((x, y, trace) => {\n"
+      "    const xs = [\"a\"];\n"
+      "    Object.defineProperty(xs, 0, {get() { trace.push(\"list\"); return \"a\"; }});\n"
+      "    return m.order3(xs, x, y);\n"
+      "  }), [[7, \"before\"], [\"tuple\", \"record\", \"list\"]], label);\n"
+      "  const throwX = [7, \"x\"];\n"
+      "  Object.defineProperty(throwX, 0, {get() { throw new Error(\"tuple error\"); }});\n"
+      "  assert.throws(() => m.mixed_order(throwX,\n"
+      "    {breaks: true, gfm: false, get base() { throw new Error(\"record error\"); }}),\n"
+      "    /tuple error/, label);\n"
+      "  // The checking pass decodes no string, even one that sits before the\n"
+      "  // malformed word. Wrapping decode just counts what the codec really built.\n"
+      "  for (const [mode, len] of [[13, 71], [14, 1]]) {\n"
+      "    let decodes = 0; const old = TextDecoder.prototype.decode;\n"
+      "    TextDecoder.prototype.decode = function (...a) {\n"
+      "      const out = old.apply(this, a); if (out.length === len) decodes++; return out;\n"
+      "    };\n"
+      "    try { assert.throws(() => m.bad_data(mode), /malformed data tape/, label); }\n"
+      "    finally { TextDecoder.prototype.decode = old; }\n"
+      "    assert.strictEqual(decodes, 0, label);\n"
+      "  }\n"
+      "  // That byte check agrees with the strict decoder, boundaries included.\n"
+      "  const strict = new TextDecoder(\"utf-8\", {fatal: true, ignoreBOM: true});\n"
+      "  const trial = (bs) => {\n"
+      "    const u = new Uint8Array(bs); let want = null;\n"
+      "    try { want = strict.decode(u); } catch {}\n"
+      "    if (want === null) assert.throws(() => m.utf8_echo(u), /malformed data tape/, label);\n"
+      "    else assert.strictEqual(m.utf8_echo(u), want, label);\n"
+      "  };\n"
+      "  for (let a = 0; a < 256; a++) { trial([a]); for (const b of [0, 0x7f, 0x80, 0x90, 0xa0, 0xbf, 0xc0]) trial([a, b]); }\n"
+      "  for (const a of [0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5])\n"
+      "    for (const b of [0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0])\n"
+      "      for (const c of [0x7f, 0x80, 0xbf, 0xc0]) { trial([a, b, c]); trial([97, a, b, c, 0x80, 98]); }\n"
+      "  // An integer past the safe range is out of range in either spelling,\n"
+      "  // while a fraction or an infinity isn't an index at all.\n"
+      "  for (const v of [2 ** 53, -(2 ** 53), 2n ** 53n, 2n ** 100n])\n"
+      "    assert.throws(() => m.first_line(\"abc\", 0, v),\n"
+      "      (e) => e instanceof RangeError && /UTF-16 code units/.test(e.message), label);\n"
+      "  for (const v of [1.5, NaN, Infinity, -Infinity, \"1\", null])\n"
+      "    assert.throws(() => m.first_line(\"abc\", 0, v), TypeError, label);\n"
+      "  // A subclass that names itself is still the view it is, and its tag\n"
+      "  // accessor doesn't run. Faking the tag doesn't make an object a view.\n"
+      "  class Bytes extends Uint8Array { get [Symbol.toStringTag]() { return \"Bytes\"; } }\n"
+      "  class Loud extends Uint8Array { get [Symbol.toStringTag]() { throw new Error(\"tag ran\"); } }\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(new Bytes([255, 1])), Uint8Array.from([255, 1]), label);\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(new Loud([3, 4])), Uint8Array.from([3, 4]), label);\n"
+      "  assert.strictEqual(m.view_len(new Bytes([1, 2, 3]), [0, \"x\"]), 3, label);\n"
+      "  assert.deepStrictEqual(\n"
+      "    m.entry_dict_echo({op: 1, raw: new Bytes([9, 9]), span: [0, 1], ok: true, score: 0, text: null}).raw,\n"
+      "    Uint8Array.from([9, 9]), label);\n"
+      "  assert.throws(() => m.maybe_bytes({get [Symbol.toStringTag]() { return \"Uint8Array\"; }}), TypeError, label);\n"
+      "  const goneAb = new ArrayBuffer(4); const gone = new Uint8Array(goneAb); goneAb.transfer();\n"
+      "  assert.deepStrictEqual(m.maybe_bytes(gone), new Uint8Array(0), label);\n"
+      "  assert.strictEqual(m.view_len(gone, [0, \"x\"]), 0, label);\n"))
+
   ;; Node and Wasm data checks, whole.
   (def- js-checks () -> str
-    (cat (js-checks-p1) (js-checks-p2)))
+    (cat (js-checks-p1) (js-checks-p3) (js-checks-p2)))
 
   ;; Python verify reference, part 1.
   (def- py-ref-p1 () -> str
@@ -942,7 +1215,9 @@
       "def entry_echo(v):\n"
       "    return v\n"
       "def maybe_diff(v):\n"
-      "    return v\n"))
+      "    return v\n"
+      "def depth_of(t):\n"
+      "    return t[\"depth\"]\n"))
 
   ;; Python verify reference, whole.
   (def- py-ref () -> str
@@ -968,7 +1243,8 @@
       "function diffs_echo(diffs) { return diffs.map((d) => d.slice()); }\n"
       "function entry_echo(v) { return v; }\n"
       "function maybe_diff(v) { return v; }\n"
-      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token, diffs_echo, entry_echo, maybe_diff};\n"))
+      "function depth_of(t) { return t.depth; }\n"
+      "module.exports = {first_line, token_bump, tokens_bump, clean_value, maybe_count, options_score, space_token, diffs_echo, entry_echo, maybe_diff, depth_of};\n"))
 
   ;; JavaScript verify reference, whole.
   (def- js-ref () -> str
@@ -1034,7 +1310,18 @@
            "    (fn \"bad_entry\" (params (mode i64)) (return (tuple Raw (raw bytes))))\n"
            "    (fn \"bad_data\" (params (mode i64)) (return (record Bad (name str) (ok bool) (maybe (optional str)))))\n"
            "    (fn \"bad_list\" (params (mode i64)) (return " toks "))\n"
-           "    (fn \"maybe_bytes\" (params (v (optional bytes))) (return (optional bytes)))))\n")))
+           "    (fn \"maybe_bytes\" (params (v (optional bytes))) (return (optional bytes)))\n"
+           "    (fn \"view_len\" (params (b bytes) (diff " diff ")) (return i64))\n"
+           "    (fn \"view_sum\" (params (b bytes) (diff " diff ")) (return i64))\n"
+           "    (fn \"view_len_list\" (params (b bytes) (xs str-list)) (return i64))\n"
+           "    (fn \"view_len_mut\" (params (b mut-bytes) (diff " diff ")) (return i64))\n"
+           "    (fn \"view_len_rec\" (params (b bytes) (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return i64))\n"
+           "    (fn \"mixed_order\" (params (diff " diff ") (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return " diff "))\n"
+           "    (fn \"mixed_order2\" (params (opts (record Options (breaks bool) (gfm bool) (base (optional str)))) (diff " diff ")) (return " diff "))\n"
+           "    (fn \"order3\" (params (xs str-list) (diff " diff ") (opts (record Options (breaks bool) (gfm bool) (base (optional str))))) (return " diff "))\n"
+           "    (fn \"view_fill\" (params (b mut-bytes) (diff " diff ")) (return i64))\n"
+           "    (fn \"view_pair\" (params (b mut-bytes) (c bytes) (diff " diff ")) (return i64))\n"
+           "    (fn \"utf8_echo\" (params (v (optional bytes))) (return (optional str)))))\n")))
 
   ;; The subset verify can fuzz honestly: matches need the caller's regex, so they are not here.
   (def- verify-spec-text ((name str) (tgt str)) -> str
@@ -1053,7 +1340,8 @@
            "    (fn \"diffs_echo\" (params (diffs (tuple-list Diff (op i64) (text str)))) (return (tuple-list Diff (op i64) (text str))))\n"
            "    (fn \"entry_echo\" (params (v " entry ")) (return " entry "))\n"
            "    (fn \"maybe_diff\" (params (v (optional " diff "))) (return (optional " diff ")))\n"
-           "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))))\n")))
+           "    (fn \"space_token\" (params (src substr)) (return (optional " tok ")))\n"
+           "    (fn \"depth_of\" (params (t (record D (depth i64)))) (return i64))))\n")))
 
   ;; A fallback that answers in the public signature, so the wrapper must not touch it.
   (def- fallback-py () -> str
@@ -1063,7 +1351,9 @@
          "options_score = tokens_bump = clean_value = maybe_count = frame_score = _none\n"
          "match_info = match_group = match_span = match_name = space_token = spilled = bad_data = _none\n"
          "diffs_echo = diff_echo = entry_echo = entry_dict_echo = entry_tape = dict_tape = _none\n"
-         "maybe_diff = frame_tuple_score = bad_entry = bad_list = maybe_bytes = _none\n"))
+         "maybe_diff = frame_tuple_score = bad_entry = bad_list = maybe_bytes = _none\n"
+         "view_len = view_sum = view_len_list = view_len_mut = view_len_rec = _none\n"
+         "mixed_order = mixed_order2 = order3 = utf8_echo = view_fill = view_pair = _none\n"))
 
   ;; The Node fallback, in the same public signature.
   (def- fallback-js () -> str
@@ -1192,6 +1482,26 @@
                (v-py (vrf/run-diff-fuzz py sp-vp vp-out d "data_ref" 40))
                (v-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "data_ref" 40))
                (v-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "data_ref" 40))
+               ;; A reference that's wrong only at depth 2 isn't in the edge pool, so
+               ;; only seeded field draws can catch it. The class and Buffer
+               ;; references differ in prototype alone, with every field right.
+               (_wbd1 (sh/write-atomic (sh/path-join d "bad_depth.py")
+                        (cat (py-ref) "def depth_of(t):\n    return 99 if t[\"depth\"] == 2 else t[\"depth\"]\n") nil))
+               (_wbd2 (sh/write-atomic (sh/path-join d "bad_depth.js")
+                        (cat (js-ref) "module.exports.depth_of = (t) => t.depth === 2 ? 99 : t.depth;\n") nil))
+               (_wbc (sh/write-atomic (sh/path-join d "bad_class.js")
+                       (cat (js-ref) "class Token { constructor(o) { Object.assign(this, o); } }\n"
+                            "const _tb = module.exports.token_bump;\n"
+                            "module.exports.token_bump = (t, by) => new Token(_tb(t, by));\n") nil))
+               (_wbb (sh/write-atomic (sh/path-join d "bad_buffer.js")
+                       (cat (js-ref) "module.exports.entry_echo = (v) => { const o = v.slice(); o[1] = Buffer.from(v[1]); return o; };\n") nil))
+               (v-bad-py (vrf/run-diff-fuzz py sp-vp vp-out d "bad_depth" 200))
+               (v-bad-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_depth" 200))
+               (v-bad-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_depth" 200))
+               (v-cls-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_class" 0))
+               (v-cls-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_class" 0))
+               (v-buf-nd (vrf/run-diff-fuzz nd sp-vn vn-out d "bad_buffer" 0))
+               (v-buf-wm (vrf/run-diff-fuzz nd sp-vw vw-out d "bad_buffer" 0))
                (sp-full (at (sp/parse-slice-spec (spec-text "data_py" "python")) 1))
                (v-match (vrf/run-diff-fuzz py sp-full py-out d "data_ref" 5))
                (pyi (sh/read-file-or (sh/path-join py-out "data_py.pyi") ""))
@@ -1217,9 +1527,16 @@
                (chk (and (fx= (at r-js 0) 0) (s/contains (at r-js 1) "DATA_JS_OK"))
                     (cat "data node+wasm+esm: UTF-16 ranges, tuple arrays at real size, bytes, getters read once, "
                          "matches with indices, malformed tapes, fallback " (at r-js 2)))
-               (chk (and (at v-py 0) (at v-nd 0) (at v-wm 0))
-                    (cat "data verify: fuzzers draw ranges, records, tuples, bytes, and optionals from their schemas "
-                         (at v-py 1) " / " (at v-nd 1) " / " (at v-wm 1)))
+               (chk (and (at v-py 0) (at v-nd 0) (at v-wm 0)
+                         (not (at v-bad-py 0)) (not (at v-bad-nd 0)) (not (at v-bad-wm 0))
+                         (s/contains (at v-bad-py 1) "mismatch")
+                         (not (at v-cls-nd 0)) (not (at v-cls-wm 0))
+                         (not (at v-buf-nd 0)) (not (at v-buf-wm 0)))
+                    (cat "data verify: fuzzers draw every field of ranges, records, tuples, bytes, and optionals "
+                         "from the seeded source, a wrong-at-2 field fails, and a class instance or Buffer "
+                         "doesn't pass as the plain value the boundary returns "
+                         (at v-py 1) " / " (at v-nd 1) " / " (at v-wm 1)
+                         " bad: " (at v-bad-py 1) " / " (at v-bad-nd 1) " / " (at v-bad-wm 1)))
                (chk (and (not (at v-match 0)) (s/contains (at v-match 1) "does not know the caller's regex"))
                     "data verify: a match export is refused by name, since its regex is the caller's")
                (chk (and (s/contains pyi "src_start: int") (s/contains pyi "re.Match[str] | None")

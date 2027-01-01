@@ -239,14 +239,21 @@ the parameters, while the type parameter itself stays a TODO.
 
 Only unambiguous annotations become boundary types. Python `int`, `float`,
 `bool`, `bytes`, `str`, and `list[str]` map cleanly, as do TS `string`,
-`string[]`, `boolean`, `bigint`, `Uint8Array`, `Buffer`, and the typed arrays
-that match a slice type. A two-component tuple return fits the pair ABI when
+`string[]`, `boolean`, `bigint`, `Uint8Array`, `Buffer` on the way in, and the
+typed arrays that match a slice type. A lone Node `Buffer` return maps too,
+because `bytes-out` really is a Buffer there, while Wasm and every returned
+data shape answer with a plain `Uint8Array`, as the TODO list below says. A
+two-component tuple return fits the pair ABI when
 both components do, so `tuple[str, str]` drafts
 `(return (pair str-out str-out))` and `[string, bigint]` drafts
 `(return (pair str-out i64))`. Fixed tuples draft as positional records when
 the pair doesn't fit, including `list[tuple[int, str]]` in Python and
 `[bigint, string][]` in TypeScript, with `f0` and `f1` standing in for names
-the annotation never gave. A stated optional drafts too, as do a Python
+the annotation never gave. A stated optional drafts too, in the ordinary
+pipe spellings and in either order, so `tuple[int | None, str] | None` and
+`null | string` are no different from `Optional[...]` and `string | null`.
+The split behind that only looks at top-level bars, and every member still
+has to be the one stated type or nothing. The same goes for a Python
 `re.Match[str]` and an inline TypeScript object type whose fields are flat
 and stated, including bytes, a tuple field, and a list of those. Drafting `match` doesn't make that
 node acceptable, though, since `verify` still refuses it for the reason
@@ -261,7 +268,11 @@ with a plain note, because the drafter would rather stop you than guess:
 - A compiled regex, which stays in the host, and a TypeScript exec result,
   which doesn't say whether the regex ran with the `d` flag that provides
   group spans. A returned `undefined` also stays a TODO, because it would
-  become `null`, and an omittable parameter needs a shim to fill it in.
+  become `null`, and so does a returned field that may be missing, even when
+  its type also allows `null`, along with a `Buffer` in any returned record,
+  tuple, list, or optional, because those bytes come back as a plain
+  `Uint8Array` without Buffer methods or `Buffer.isBuffer`. An omittable
+  parameter needs a shim to fill it in.
 - TS `number`, which doesn't say integer or float, let alone the width.
 - `bytearray` and `memoryview`, which don't say whether the buffer is read
   or mutated, or which format a view holds.
